@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "generated": "2026-07-17",
+  "artifacts": {
+    "gromacs_source": {
+      "version": "2026.3",
+      "url": "https://ftp.gromacs.org/gromacs/gromacs-2026.3.tar.gz",
+      "filename": "gromacs-2026.3.tar.gz",
+      "sha256": "1094b7bbc6a3960223827114626657110b40096cdf9598a727935fc84ebf8aa0",
+      "official_md5": "7987af0c6ab939ab6e639f32d0dd260f"
+    },
+    "micromamba": {
+      "version": "2.8.1-0",
+      "release_api": "https://api.github.com/repos/mamba-org/micromamba-releases/releases/tags/2.8.1-0",
+      "assets": {
+        "linux-64": "micromamba-linux-64",
+        "linux-aarch64": "micromamba-linux-aarch64",
+        "osx-64": "micromamba-osx-64",
+        "osx-arm64": "micromamba-osx-arm64",
+        "win-64": "micromamba-win-64"
+      },
+      "sha256": {
+        "micromamba-linux-64": "9689782d863c05a1bf5d2d371ba527104e7a4eb4310c1637d8653b751aed9c82",
+        "micromamba-linux-aarch64": "e5ba23b5945aa49dfd11022e592a510d2686a8feee810e00140b73c9fdf0ba2a",
+        "micromamba-osx-64": "b2bd613791c0a524883d7cb66505d630bf15badd1f492bc93ba78550a3a1a94b",
+        "micromamba-osx-arm64": "de71a646b73af92dd663e6ddc78993a6a4d47ea28b5d8908c3cc2b9c3077e528",
+        "micromamba-win-64": "8a51f88ec02600488ea20c3acd93fbd4da6c0f03fc499aa53fd234c6749b94b0"
+      },
+      "checksum_policy": "Pinned SHA256 values were cross-checked against the digest fields of the pinned GitHub release API."
+    },
+    "miniforge": {
+      "version": "26.3.2-3",
+      "base_url": "https://github.com/conda-forge/miniforge/releases/download/26.3.2-3",
+      "fallback_base_urls": [
+        "https://mirrors.ustc.edu.cn/github-release/conda-forge/miniforge/LatestRelease"
+      ],
+      "assets": {
+        "linux-64": "Miniforge3-26.3.2-3-Linux-x86_64.sh",
+        "linux-aarch64": "Miniforge3-26.3.2-3-Linux-aarch64.sh"
+      },
+      "sha256": {
+        "Miniforge3-26.3.2-3-Linux-x86_64.sh": "848194851a98903134187fbb4ab50efe87b003e0c0f808f97644b7524a62bf2c",
+        "Miniforge3-26.3.2-3-Linux-aarch64.sh": "2c113a69297e612b01ca0f320c22a3107a11f2ab9b573d79ac868a175945ce29"
+      },
+      "checksum_policy": "Pinned SHA256 values are from the official Miniforge 26.3.2-3 GitHub release digest fields and were cross-checked against the USTC mirror .sha256 files."
+    }
+  }
+}

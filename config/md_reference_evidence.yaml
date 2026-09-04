@@ -1,0 +1,62 @@
+schema_version: 1
+reviewed_at: "2026-07-25"
+policy: >-
+  计算化学公社帖子只作为实践故障案例和待验证建议；参数语义、版本兼容性和安全边界
+  以当前 GROMACS 官方文档及目标力场文献为准。
+
+evidence:
+  - topic: 多链蛋白轨迹看似断裂与 RMSD 剧烈波动
+    source_type: forum-case
+    url: "https://bbs.keinsci.com/thread-53952-1-1.html"
+    adopted: true
+    decision: >-
+      把 PBC/居中/拟合视为按分析目标选择的流程，不把论坛中的一组 trjconv 命令无条件套到所有体系；
+      原始轨迹始终保留。
+    project_validation: covered-by-PBC-regression-tests
+
+  - topic: 金属蛋白配体拓扑缺失 improper dihedral
+    source_type: forum-case
+    url: "https://bbs.keinsci.com/forum.php?mod=viewthread&tid=57683"
+    adopted: true
+    decision: >-
+      金属、共价配体和非标准中心检测为专用人工参数化问题；缺失二面角不得用 maxwarn 或零参数掩盖。
+    project_validation: covered-by-structure-and-topology-blocking-policy
+
+  - topic: 不同体系可能需要多轮 NVT/NPT 才能得到可用平衡区间
+    source_type: forum-experience
+    url: "https://bbs.keinsci.com/thread-11343-1-1.html"
+    adopted: true
+    decision: >-
+      不按固定时长宣布平衡；比较 NPT 后半段相邻窗口的温度、密度和体积，输出候选窗口和有效样本数。
+    project_validation: deterministic-window-and-ESS-tests
+
+  - topic: 已有 GRO/TOP 后用 grompp 生成 TPR
+    source_type: forum-basic-guidance
+    url: "https://bbs.keinsci.com/thread-23704-1-1.html"
+    adopted: partially
+    decision: >-
+      保留标准 grompp→mdrun 流程，但增加拓扑、坐标、MDP、质量门禁和断点完整性检查；
+      不把“能生成 TPR”视为体系可靠。
+    project_validation: command-and-checkpoint-regression-tests
+
+  - topic: grompp maxwarn safety
+    source_type: official
+    url: "https://manual.gromacs.org/2024.6/onlinehelp/gmx-grompp.html"
+    adopted: true
+    decision: 固定使用 -maxwarn 0；不自动绕过警告。
+    project_validation: command-regression-tests
+
+  - topic: 4 fs 与氢质量重分配
+    source_type: official
+    url: "https://manual.gromacs.org/current/user-guide/mdrun-performance.html"
+    adopted: true
+    decision: 仅在显式 mass-repartition-factor 和含氢键约束时允许大于 2.5 fs。
+    project_validation: md-policy-and-MDP-tests
+
+  - topic: checkpoint 续跑与 append 完整性
+    source_type: official
+    url: "https://manual.gromacs.org/current/user-guide/managing-simulations.html"
+    adopted: true
+    decision: 使用 CPT、保持 deffnm、校验已有输出并拒绝破坏性覆盖。
+    project_validation: checkpoint-and-resume-tests
+

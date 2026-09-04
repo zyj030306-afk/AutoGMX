@@ -1,0 +1,266 @@
+project:
+  name: protein_ligand_md
+  input_structure: ""
+  output_directory: md_project
+  # Parameterization, MD, analysis and reports share this one project root.
+
+components:
+  selected: []
+  proteins: []
+  ligands: []
+  protein: null
+  ligand: null
+  primary_ligand: null
+  allow_multiple_ligands: false
+  mode: protein-ligand
+  component_1: null
+  component_2: null
+  charge_estimates: {}
+
+environment:
+  ph: 7.4
+  system_type: protein-ligand
+  buffer:
+    name: none
+    concentration_mM: 0
+    explicit: false
+    rationale: "Fixed protonation states plus target salt; buffer recorded but not inserted"
+    ratio_mode: target-ph
+    parameterization: acpype
+    pka2: 7.20
+    manual_k2hpo4_fraction: 0.5
+    forcefield_family: null
+    confirmed: false
+    forms:
+      KH2PO4: {smiles: "O=P(O)(O)[O-]", itp: null, gro: null, prm: null}
+      K2HPO4: {smiles: "O=P(O)([O-])[O-]", itp: null, gro: null, prm: null}
+    explicit_model:
+      parameterization: acpype
+      ratio_mode: target-ph
+      pka: 7.0
+      counter_cation: NA
+      counter_anion: CL
+      forcefield_family: null
+      confirmed: false
+      forms: []
+  salt:
+    component: NaCl
+    amount_mM: 150
+    neutralize: true
+  protonation:
+    method: gromacs-default-fixed
+    allow_default_protonation: true
+    manual_overrides: {}
+  solution:
+    category: ion
+    component: NaCl
+    # No extra molecular ion by default. Bulk NaCl/KCl is configured
+    # independently in environment.salt so it can coexist with NH4Cl or an
+    # organic co-solvent without being counted twice.
+    amount: 0
+    unit: mM
+    incorporation: automatic
+    parameterization: import
+    smiles: null
+    # For a non-zero organic-solvent composition use automatic-reviewed and
+    # provide a force-field-compatible single-molecule ITP/GRO pair.  The
+    # application inserts it first, fills remaining volume with water, and
+    # reports the achieved composition.
+    # NH4Cl and custom multi-atom ions also use automatic-reviewed.  Provide a
+    # reviewed single-molecule ITP/GRO and declare the molecular-ion and
+    # monatomic-counterion formal charges below.
+    itp: null
+    gro: null
+    prm: null
+    molar_mass_g_mol: null
+    density_g_ml: null
+    forcefield_family: null
+    molecular_ion_charge: null
+    counterion: null
+    counterion_charge: null
+  special_components:
+    structural_water: remove
+    structural_water_cutoff_nm: 0.5
+    retain_metals: false
+    retain_cofactors: true
+    metal_model: manual-review-required
+forcefield:
+  protein: amber99sb-ildn
+  ligand: gaff2
+  water: tip3p
+  ligand_charge_method: am1-bcc
+
+ligand:
+  parameterization: import
+  # Required for imported parameters: amber, charmm, or opls.  This is the
+  # parameter package's provenance and must be confirmed independently.
+  forcefield_family: null
+  residue_name: null
+  net_charge: null
+  itp: null
+  gro: null
+  prm: null
+  top: null
+
+ligands: {}
+
+# HEM/HEME/HEC are never sent through the ordinary ACPYPE ligand route.
+# GUI projects create one reviewed entry per detected Fe-porphyrin center.
+heme:
+  enabled: false
+  centers: {}
+
+ligand_identification:
+  # Sends only canonical SMILES/InChIKey, never the coordinate file.
+  rcsb_reverse_search: true
+
+qm:
+  enabled: false
+  engine: xtb
+  task: single-point
+  target_component: null
+  method: gfn2
+  charge: null
+  unpaired_electrons: 0
+  solvent: water
+
+box:
+  selection_mode: auto
+  type: dodecahedron
+  distance_nm: 1.2
+  allow_cutoff_override: false
+  cutoff_override_reason: ""
+
+simulation:
+  temperature_K: 300
+  pressure_bar: 1.0
+  equilibration_pressure_coupling: auto
+  timestep_fs: 2
+  mass_repartition_factor: 1
+  minimization_steps: 50000
+  em_force_tolerance_kj_mol_nm: 1000
+  nvt_time_ps: 1000
+  npt_time_ps: 2000
+  production_time_ns: 100
+  trajectory_interval_ps: 10
+  energy_interval_ps: 2
+  position_restraints: true
+  position_restraint_k: 1000
+  production_position_restraints: false
+  allow_production_restraints: false
+  production_restraint_reason: ""
+  constraints: h-bonds
+  replicas: 3
+  random_seed: -1
+
+equilibration:
+  # Compare adjacent windows in the latter half of each NPT energy trace.
+  # If assessable traces remain unstable, production MD is stopped for review.
+  require_stable_before_production: true
+
+hardware:
+  use_gpu: false
+  gpu_priority: false
+  gpu_id: null
+  # CPU requests become mdrun -ntomp.  RAM is a monitored soft ceiling because
+  # GROMACS has no supported hard memory-percentage switch.  GPU percentage is
+  # translated to a deterministic mixed/full task-offload policy.
+  cpu_limit_mode: threads       # percent | threads
+  cpu_limit_value: 8
+  cpu_target_percent: null
+  gpu_target_percent: 100
+  gpu_offload_policy: gpu-priority
+  memory_limit_mode: percent    # percent | gib
+  memory_limit_value: 80
+  memory_limit_percent: 80
+  memory_limit_gib: null
+  mpi_ranks: 1
+  openmp_threads: 8
+  max_hours: null
+  checkpoint_interval_minutes: 5
+  # Optional real-system speed test performed after NPT and before production.
+  # Each candidate uses the same production TPR and only changes runtime task
+  # placement/thread parameters.  The fastest successful ns/day result is used.
+  # Kept off for legacy/CLI projects so upgrading never adds extra compute
+  # silently.  The desktop wizard explicitly enables it for newly saved runs.
+  auto_benchmark: false
+  benchmark_steps: 1000
+  benchmark_timeout_seconds: 60
+  # single ranks one trajectory by ns/day. throughput may also test two
+  # independent replicas on one GPU and adopts it only above a 5% total gain.
+  benchmark_goal: single
+  max_parallel_replicas: 2
+  production_parallel_jobs: 1
+  # CUDA Graphs is experimental in GROMACS and therefore opt-in for trials.
+  benchmark_cuda_graphs: false
+  cuda_graphs: false
+  gpu_task_assignment: null
+
+analysis:
+  # Shared project-level setting for all-protein/all-ligand PBC aggregation.
+  # It changes trajectory post-processing only; it never adds MD restraints.
+  multimer_mode: false
+  multimer_detection_source: unavailable
+  detected_protein_chain_count: null
+  # Independent replicas are analyzed separately first.  For two or more
+  # replicas this optional second stage uses the same time window and equal
+  # frame count per replica; it never treats replica boundaries as continuous
+  # dynamics.
+  combine_replicates: true
+  generate_combined_replica_trajectory: true
+  replica_weighting: equal
+  max_analysis_frames: 5000
+  cpu_threads: 0
+  max_parallel_analysis_jobs: 1
+  generate_complex_only_trajectory: false
+  prefer_batch_distance: true
+  prefer_batch_mindist: true
+  # Null means use the complete production trajectory from 0 ns.  The
+  # equilibration diagnostic may propose a later, user-confirmed start.
+  start_time_ns: null
+  end_time_ns: null
+  rmsd: true
+  rmsf: true
+  gyration: true
+  hbond: true
+  sasa: true
+  distance: true
+  secondary_structure: true
+  clustering: true
+  pca: true
+  contacts: true
+  free_energy_landscape: true
+  free_energy_basins: true
+  dccm: true
+  residue_contact_matrix: true
+  trajectory_animation: false
+  animation_max_frames: 180
+  animation_fps: 20
+
+free_energy:
+  enabled: false
+  method: MMGBSA
+  executable: null              # optional explicit gmx_MMPBSA executable/wrapper
+  start_time_ns: null
+  end_time_ns: null
+  interval_ps: 100
+  residue_decomposition: true
+  entropy: false
+
+execution:
+  # 混合运行模式：Windows 原生跑 GROMACS/GPU；Linux-only 的配体工具
+  # （AmberTools/ACPYPE/Open Babel）可在 WSL2 中运行。
+  platform_mode: auto            # auto | windows | wsl | hybrid
+  gromacs_backend: windows       # GROMACS 后端（Windows 上默认原生）
+  ligand_backend: auto           # auto | windows | wsl | disabled
+
+wsl:
+  enabled: true
+  distribution: null             # 留空用 WSL 默认发行版；自动检测已安装发行版与版本
+  shell: bash
+  conda_enabled: true
+  conda_root: ~/miniforge3
+  conda_environment: autogmx-ligand
+  # 不用 Conda 时可直接指定 WSL 内绝对路径，例如：
+  #   executable_paths: {acpype: /usr/local/bin/acpype, antechamber: /opt/amber/bin/antechamber}
+  executable_paths: {}

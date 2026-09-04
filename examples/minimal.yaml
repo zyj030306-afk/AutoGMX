@@ -1,0 +1,44 @@
+project:
+  name: minimal_two_peptide_test
+  input_structure: two_peptide_complex.pdb
+  output_directory: demo_project
+components:
+  selected: [component_1, component_2]
+  component_1: component_1
+  component_2: component_2
+environment:
+  ph: 7.4
+  solution:
+    category: ion
+    component: NaCl
+    amount: 50
+    unit: mM
+    incorporation: automatic
+    neutralize: true
+forcefield:
+  protein: amber99sb-ildn
+  ligand: gaff2
+  water: tip3p
+simulation:
+  temperature_K: 300
+  pressure_bar: 1.0
+  timestep_fs: 2
+  minimization_steps: 1000
+  nvt_time_ps: 2 ps
+  npt_time_ps: 2 ps
+  production_time_ns: 10 ps
+  trajectory_interval_ps: 0.2
+  energy_interval_ps: 0.2
+  replicas: 1
+hardware:
+  use_gpu: false
+  mpi_ranks: 1
+  openmp_threads: 2
+analysis:
+  start_time_ns: 0
+  secondary_structure: false
+  clustering: false
+  pca: false
+  free_energy_landscape: false
+free_energy:
+  enabled: false

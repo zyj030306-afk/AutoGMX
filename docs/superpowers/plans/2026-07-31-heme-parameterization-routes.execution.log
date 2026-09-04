@@ -1,0 +1,9 @@
+2026-07-31T17:35:00+08:00 Task 1 complete; Git unavailable in supplied source tree; 25 focused tests passed.
+2026-07-31T17:44:00+08:00 Task 2 complete; tri-state CP2K and MCPB/ParmEd requirements; 25 focused tests passed.
+2026-07-31T17:55:00+08:00 Task 3 complete; route cards and per-center settings; 9 GUI/heme tests passed.
+2026-07-31T18:08:00+08:00 Task 4 complete; isolated template resolver and evidence; 10 tests passed.
+2026-07-31T18:22:00+08:00 Task 5 complete; MCPB manual-QM block/resume and complete-system conversion; 11 tests passed.
+2026-07-31T18:38:00+08:00 Task 6 complete; base-topology-gated CP2K single-point/smoke workflow; 8 tests passed.
+2026-07-31T18:52:00+08:00 Task 7 complete; CLI/preflight/post-system dispatch and MCPB complete-topology adoption; 31 integration/compatibility tests passed.
+2026-07-31T19:03:00+08:00 Task 8 complete; per-route progress, measured ETA interval and persistent GUI display; 9 focused tests passed.
+2026-07-31T20:12:00+08:00 Task 9 complete; production QM/MM TPR, MCPB scientific gates, complete-base adoption, diagnostics and release metadata; compiled 291 Python files; 943 tests and 12 subtests passed.

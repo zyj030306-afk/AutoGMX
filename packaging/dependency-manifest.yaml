@@ -1,0 +1,56 @@
+# AutoGMX dependency manifest — single source of component versions.
+#
+# The installer and build scripts read versions from HERE; do not hardcode them
+# in multiple scripts. Fill the "sha256"/"url" fields when preparing an offline
+# or online build. Downloads must use a pinned version + an official/trusted
+# mirror, be SHA256-verified, and prefer a valid digital signature.
+schema_version: 1
+product: AutoGMX
+
+components:
+  autogmx:
+    required: true
+    source: bundled            # frozen by PyInstaller into dist/AutoGMX
+    provides: [AutoGMX.exe, autogmx-cli.exe]
+
+  gromacs:
+    required: true
+    platforms: [windows-x64]
+    install_mode: [existing, download, bundled]   # reuse first, then fetch
+    min_version: "2020"
+    # For a bundled/offline build, pin a redistributable Windows GROMACS:
+    version: ""
+    url: ""
+    sha256: ""
+
+  miniforge:
+    required_for: [wsl-ligand-backend]
+    install_mode: [download]
+    version: ""                # e.g. "24.x"
+    url: ""                    # official conda-forge/Miniforge release
+    sha256: ""
+
+  autogmx_ligand_environment:
+    backend: [wsl, ssh-vm]
+    conda_environment: autogmx-ligand
+    channels: [conda-forge]
+    dependencies:
+      - python=3.11
+      - ambertools
+      - acpype
+      - openbabel
+    verify_tools: [acpype, antechamber, parmchk2, tleap, obabel]
+
+  linux_vm_image:              # optional dedicated Linux VM (section 11)
+    required: false
+    version: ""
+    url: ""
+    sha256: ""
+    min_resources: {cpu_cores: 4, memory_gib: 8, disk_gib: 30}
+
+installer:
+  output: AutoGMX-Setup-x64.exe
+  offline_output: AutoGMX-Offline-Setup-x64.exe
+  program_dir: "{autopf}\\AutoGMX"
+  user_data_dir: "%LOCALAPPDATA%\\AutoGMX"
+  user_config_dir: "%APPDATA%\\AutoGMX\\config"

@@ -1,0 +1,20 @@
+schema_version: 1
+protein_forcefields:
+  amber99sb-ildn:
+    water_models: [tip3p]
+    ligand_routes: [gaff, gaff2, imported-compatible]
+    notes: "Imported ligand parameters must use compatible combination rules and atom types."
+  charmm36-jul2022:
+    water_models: [tip3p]
+    ligand_routes: [cgenff, imported-compatible]
+    notes: "Do not mix GAFF/AMBER ligand terms into a CHARMM topology without validated conversion."
+  oplsaa:
+    water_models: [tip3p, tip4p]
+    ligand_routes: [imported-compatible]
+review_required:
+  - metals
+  - covalent_ligands
+  - nonstandard_residues
+  - glycans
+  - membrane_systems
+  - explicit_buffer_molecules

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {"versions": "2020-2023", "status": "version-too-old", "tested": false, "unit_tested": true, "action": "Detected and reported, but not reused by the current AutoGMX policy."},
+    {"versions": "2024-2026", "status": "capability-test-required", "tested": false, "unit_tested": true, "action": "Require --version, help commands and every used subcommand; no real GROMACS binary was available in this local audit."},
+    {"versions": "2027+", "status": "future-version-isolation-required", "tested": false, "unit_tested": true, "action": "Run command capabilities and a minimal smoke test before reuse."}
+  ]
+}

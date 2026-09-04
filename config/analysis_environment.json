@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "environment_name": "AutoGMX core analysis environment",
+  "conda_channel": "conda-forge",
+  "conda_packages": [
+    "numpy>=1.23",
+    "scipy>=1.10",
+    "pandas>=1.5",
+    "matplotlib>=3.6",
+    "seaborn>=0.13",
+    "plotly>=5",
+    "pillow>=10",
+    "jinja2>=3.1",
+    "markdown>=3.4",
+    "mdanalysis>=2.7",
+    "imageio>=2.31",
+    "imageio-ffmpeg>=0.5"
+  ],
+  "python_modules": {
+    "numpy": {"package": "numpy", "required": true, "purpose": "数值统计、FEL、DCCM 与矩阵处理"},
+    "scipy": {"package": "scipy", "required": true, "purpose": "科学统计与后续算法扩展"},
+    "pandas": {"package": "pandas", "required": true, "purpose": "表格与 CSV 结果整理"},
+    "matplotlib": {"package": "matplotlib", "required": true, "purpose": "PNG、SVG 与 PDF 图表和报告"},
+    "seaborn": {"package": "seaborn", "required": true, "purpose": "论文图形统计样式"},
+    "plotly": {"package": "plotly", "required": true, "purpose": "交互式图形扩展"},
+    "PIL": {"package": "pillow", "required": true, "purpose": "图像与 PDF 报告处理"},
+    "jinja2": {"package": "jinja2", "required": true, "purpose": "HTML 报告模板"},
+    "markdown": {"package": "markdown", "required": true, "purpose": "Markdown/HTML 报告转换"},
+    "MDAnalysis": {"package": "mdanalysis", "required": true, "purpose": "外部轨迹读取与分析扩展"},
+    "imageio": {"package": "imageio", "required": true, "purpose": "轨迹动画帧读取与 MP4 写入"},
+    "imageio_ffmpeg": {"package": "imageio-ffmpeg", "required": true, "purpose": "私有 FFmpeg 动画编码器，无需系统安装 FFmpeg"}
+  },
+  "gromacs_required_commands": [
+    "trjconv",
+    "rms",
+    "rmsf",
+    "gyrate",
+    "distance",
+    "mindist",
+    "sasa",
+    "energy",
+    "covar",
+    "anaeig",
+    "cluster",
+    "mdmat"
+  ],
+  "gromacs_alternative_commands": [
+    ["hbond", "hbond-legacy"],
+    ["dssp", "do_dssp"]
+  ],
+  "gromacs_optional_commands": ["sham", "xpm2ps"],
+  "third_party_optional_tools": {
+    "gmx_MMPBSA": {
+      "managed_by_core_environment": false,
+      "reason": "第三方端点自由能工具依赖独立 AmberTools/版本组合；不属于 GROMACS 官方发行包。",
+      "compatibility_note": "上游当前安装说明使用 GROMACS <2026；GROMACS 2026 项目不得静默套用。",
+      "documentation": "https://valdes-tresanco-ms.github.io/gmx_MMPBSA/dev/installation/"
+    }
+  }
+}

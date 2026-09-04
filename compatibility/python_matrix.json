@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "policy": "System Python is a bootstrap candidate; the scientific runtime is isolated on Python 3.12.",
+  "entries": [
+    {"version": "3.9", "status": "version-too-old", "tested": false, "unit_tested": true, "action": "Use Python 3.10+ or the Windows private bootstrap."},
+    {"version": "3.10", "status": "compatible-with-isolated-runtime", "tested": false, "unit_tested": true, "action": "Bootstrap allowed; create the private Python 3.12 runtime."},
+    {"version": "3.11", "status": "compatible", "tested": false, "unit_tested": true, "action": "Recommended bootstrap."},
+    {"version": "3.12", "status": "compatible", "tested": true, "unit_tested": true, "action": "Preferred and pinned scientific runtime; locally validated in this release audit."},
+    {"version": "3.13", "status": "compatible-with-isolated-runtime", "tested": false, "unit_tested": true, "action": "Run bootstrap probes; keep binary dependencies in Python 3.12."},
+    {"version": "3.14", "status": "future-version-isolation-required", "tested": false, "unit_tested": true, "action": "Probe only; fall back to private Python 3.12 unless ABI/import tests pass."},
+    {"version": "3.15", "status": "future-version-isolation-required", "tested": false, "unit_tested": true, "action": "Forward-compatible bootstrap discovery; use the private Python 3.12 scientific runtime."},
+    {"version": "3.16.6", "status": "future-version-isolation-required", "tested": false, "unit_tested": true, "action": "Simulated future-version policy only; probe the real interpreter and fall back to private Python 3.12. Python 3.16.6 is not an official release at this audit date."},
+    {"version": "future-3.x", "status": "future-version-isolation-required", "tested": false, "unit_tested": true, "action": "Do not reject or trust blindly; probe and isolate."}
+  ]
+}

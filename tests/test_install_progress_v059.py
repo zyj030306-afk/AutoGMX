@@ -1,0 +1,82 @@
+"""Installation progress protocol and damaged-environment repair regressions."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest import mock
+
+from installer.environment_manager import EnvironmentManager
+from installer.install_progress import InstallProgress, parse_progress_line, read_install_progress
+from installer.models import CommandResult
+
+
+def test_progress_is_visible_and_durable(tmp_path, capsys):
+    progress = InstallProgress(tmp_path, action="install")
+    progress.update(30, "安装 GROMACS", "正在解析软件包")
+    progress.check("GROMACS version", True, "2025.1")
+    progress.finish(True, "全部必需检查通过")
+
+    emitted = [parse_progress_line(line) for line in capsys.readouterr().out.splitlines()]
+    payloads = [item for item in emitted if item is not None]
+    assert [item["event"] for item in payloads] == ["progress", "check", "done"]
+    assert payloads[0]["percent"] == 30
+    assert payloads[1]["checks"][-1]["name"] == "GROMACS version"
+    assert payloads[-1]["status"] == "PASS"
+    assert payloads[-1]["percent"] == 100
+    assert read_install_progress(tmp_path) == payloads[-1]
+
+
+def test_damaged_recorded_environment_is_cleanly_rebuilt(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    for name in ("environment.yml", "environment-python.yml", "environment-python-win.yml"):
+        (root / name).write_text("dependencies:\n  - python=3.12\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text('[project]\nname="fixture"\nversion="1"\n', encoding="utf-8")
+    with mock.patch.object(
+        EnvironmentManager, "_short_windows_cache", lambda self: self.prefix / "pkgs",
+    ):
+        manager = EnvironmentManager(tmp_path / "runtime", root)
+    python = manager.env_prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    history = manager.env_prefix / "conda-meta" / "history"
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"damaged")
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text("recorded", encoding="utf-8")
+    stale = manager.env_prefix / "stale-package.txt"
+    stale.write_text("must be removed", encoding="utf-8")
+    env_file = root / ("environment-python-win.yml" if os.name == "nt" else "environment-python.yml")
+    fingerprint = manager._environment_fingerprint(env_file, include_gromacs=False)
+    manager._write_environment_record(
+        "PASS", fingerprint=fingerprint, env_file=env_file,
+        include_gromacs=False, detail="previous pass",
+    )
+    micromamba = tmp_path / "micromamba.exe"
+    micromamba.write_bytes(b"fixture")
+    create_saw_clean_tree = False
+
+    def fake_run(command, **_kwargs):
+        nonlocal create_saw_clean_tree
+        argv = [str(item) for item in command]
+        if "-c" in argv and str(python) == argv[0]:
+            if python.is_file() and python.read_bytes() == b"repaired":
+                return CommandResult(argv, 0, "", "")
+            return CommandResult(argv, 1, "", "python runtime is damaged")
+        if "create" in argv:
+            create_saw_clean_tree = not stale.exists()
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_bytes(b"repaired")
+            history.parent.mkdir(parents=True, exist_ok=True)
+            history.write_text("recreated", encoding="utf-8")
+        return CommandResult(argv, 0, "", "")
+
+    with mock.patch.object(manager, "bootstrap_micromamba", return_value=micromamba), mock.patch(
+        "installer.environment_manager.run_command", side_effect=fake_run,
+    ), mock.patch(
+        "installer.environment_manager.windows_path_budget", return_value=(True, 0, None),
+    ), mock.patch.object(manager, "export_lock", return_value=tmp_path / "lock.txt"):
+        assert manager.create_environment(include_gromacs=False) == manager.env_prefix
+
+    assert create_saw_clean_tree
+    assert not stale.exists()
+    assert python.read_bytes() == b"repaired"

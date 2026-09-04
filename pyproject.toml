@@ -1,0 +1,42 @@
+[project]
+name = "autogmx-workflow"
+version = "0.6.08"
+description = "Safe, resumable Python + GROMACS molecular dynamics workflow"
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0", "numpy>=1.23", "scipy>=1.10", "pandas>=1.5",
+  "matplotlib>=3.6", "seaborn>=0.13", "plotly>=5.0", "Pillow>=10",
+  "Jinja2>=3.1", "Markdown>=3.4", "MDAnalysis>=2.7",
+  "imageio>=2.31", "imageio-ffmpeg>=0.5"
+]
+
+[project.optional-dependencies]
+desktop = ["PySide6>=6.7", "psutil>=5.9"]
+
+[project.scripts]
+autogmx = "app.cli:main"
+autogmx-install = "install:main"
+autogmx-workflow = "md_workflow:main"
+autogmx-visual-installer = "visual_installer:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["autogmx_wsl", "install", "launcher", "md_workflow", "version", "visual_installer"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*", "installer*", "workflow*", "analysis*", "configs*", "config*", "templates*", "examples*"]
+
+[tool.setuptools.package-data]
+configs = ["*.yaml"]
+config = ["*.yaml"]
+templates = ["*.mdp", "*.j2"]
+examples = ["*.yaml", "*.pdb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

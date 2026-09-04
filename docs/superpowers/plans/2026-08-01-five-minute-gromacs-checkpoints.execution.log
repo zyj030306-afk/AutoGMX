@@ -1,0 +1,4 @@
+2026-08-01T00:00:00+08:00 Implementation started; supplied source tree is not a Git repository.
+2026-08-01T14:35:05+08:00 Task 1 complete; strict shared interval and ordinary mdrun logging; 39 focused/configuration tests passed; Git unavailable.
+2026-08-01T14:36:33+08:00 Task 2 complete; fresh and resumed QM/MM share persisted -cpt interval; 25 focused/integration tests passed; Git unavailable.
+2026-08-01T14:41:41+08:00 Task 3 verification complete; compiled 292 Python files; 83 focused/compatibility tests and full 952 tests plus 12 subtests passed. A prior quiet full-suite process ended transiently without a pytest failure report; immediate verbose rerun passed all collected tests.

@@ -1,0 +1,12 @@
+; Reference only. Runtime files are generated from project.yaml.
+integrator = md
+dt = 0.002
+nsteps = 500000
+define = -DPOSRES
+tcoupl = V-rescale
+tc-grps = Solute Solvent_and_ions
+pcoupl = C-rescale
+pcoupltype = isotropic
+refcoord_scaling = com
+constraints = h-bonds
+continuation = yes

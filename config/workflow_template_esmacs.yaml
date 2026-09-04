@@ -1,0 +1,48 @@
+schema_version: 1
+id: esmacs_style
+version: 1
+title: ESMACS 风格 MM/PBSA
+description: 25个独立短重复和1traj端点自由能分析，用于不确定性量化。
+defaults:
+  forcefield:
+    protein: amber14sb
+    ligand: gaff2
+  analysis:
+    start_time_ns: null
+  box:
+    selection_mode: manual
+    type: triclinic
+    semantic_type: orthorhombic
+    angles_deg: [90, 90, 90]
+    distance_nm: 1.4
+  simulation:
+    temperature_K: 300
+    pressure_bar: 1.0
+    nvt_time_ps: 500
+    npt_time_ps: 1500
+    production_time_ns: 4
+    replicas: 25
+    trajectory_interval_ps: 100
+    energy_interval_ps: 2
+  environment:
+    salt:
+      component: NaCl
+      amount_mM: 0
+      neutralize: true
+  free_energy:
+    enabled: true
+    method: MMPBSA
+    residue_decomposition: true
+protocol:
+  heating:
+    enabled: true
+    start_K: 50
+    duration_ps: 100
+  restraint_schedule_kj_mol_nm2: [1000, 500, 100, 0]
+  npt_auto_extend_ps: 0
+  npt_max_total_ps: 1500
+  publication_claim: ensemble-endpoint-free-energy
+evidence:
+  type: publication
+  citation: https://doi.org/10.1038/s41598-022-13319-6
+  note: 这是ESMACS风格而非BAC/NAMD逐字节复现，报告必须写明AutoGMX实现差异。

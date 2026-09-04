@@ -1,0 +1,18 @@
+services:
+  autogmx:
+    build:
+      context: .
+    image: autogmx:0.5.90
+    volumes:
+      - ./input:/work/input:ro
+      - ./projects:/work/projects
+      - ./runtime/docker-cache:/work/cache
+    working_dir: /work/projects
+  autogmx-gpu:
+    extends:
+      service: autogmx
+    profiles: ["gpu"]
+    gpus: all
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility

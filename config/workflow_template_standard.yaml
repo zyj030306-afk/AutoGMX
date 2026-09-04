@@ -1,0 +1,41 @@
+schema_version: 1
+id: standard_md
+version: 1
+title: 标准结构 MD（可靠性优先）
+description: 三个独立重复在能量最小化后分叉，各自完成热化、NVT、NPT和100 ns生产模拟。
+defaults:
+  analysis:
+    start_time_ns: null
+    combine_replicates: true
+    generate_combined_replica_trajectory: true
+    replica_weighting: equal
+  box:
+    selection_mode: auto
+    type: dodecahedron
+    distance_nm: 1.2
+  simulation:
+    temperature_K: 300
+    pressure_bar: 1.0
+    nvt_time_ps: 1000
+    npt_time_ps: 2000
+    production_time_ns: 100
+    replicas: 3
+    trajectory_interval_ps: 10
+    energy_interval_ps: 2
+  environment:
+    salt:
+      component: NaCl
+      amount_mM: 150
+      neutralize: true
+protocol:
+  heating:
+    enabled: true
+    start_K: 50
+    duration_ps: 100
+  restraint_schedule_kj_mol_nm2: [1000, 500, 100, 0]
+  npt_auto_extend_ps: 500
+  npt_max_total_ps: 5000
+  publication_claim: multi-replica-structural-md
+evidence:
+  type: autogmx-reviewed
+  note: 盒、温度、盐和晶体水仍需按实验体系确认；三重复用于暴露随机采样差异。

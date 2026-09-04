@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {"name": "Windows 10/11", "status": "supported", "notes": "PowerShell 5.1 entry, native GROMACS plus WSL2 ligand tools."},
+    {"name": "Ubuntu 20.04/22.04/24.04", "status": "capability-test-required", "notes": "Distribution names are not hard-coded; bash/python3/tool probes decide usability."},
+    {"name": "future Ubuntu/WSL2", "status": "unverified-capability-test", "notes": "Accept after actual bash, Python and scientific tool checks."},
+    {"name": "WSL1", "status": "incompatible", "notes": "Upgrade to WSL2 for the supported ligand environment."}
+  ]
+}

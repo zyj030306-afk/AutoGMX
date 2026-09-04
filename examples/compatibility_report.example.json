@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-07-21T00:00:00+00:00",
+  "read_only_scan": true,
+  "runtime_policy": {
+    "minimum_bootstrap_python": "3.10",
+    "recommended_bootstrap_python": ["3.12", "3.11"],
+    "private_scientific_python": "3.12",
+    "future_python_policy": "probe first; fall back to private Python 3.12",
+    "minimum_gromacs_year": 2024
+  },
+  "system": {
+    "os_name": "Windows",
+    "os_version": "example",
+    "architecture": "AMD64",
+    "is_wsl": false
+  },
+  "python_interpreters": [
+    {
+      "executable": "D:/Tools/Python312/python.exe",
+      "source": "user-selected",
+      "valid": true,
+      "version": "3.12.13",
+      "architecture": "64-bit",
+      "pip_available": true,
+      "venv_available": true,
+      "ssl_available": true,
+      "compatibility_status": "compatible",
+      "recommended": true,
+      "warnings": []
+    },
+    {
+      "executable": "D:/Tools/Python314/python.exe",
+      "source": "Windows launcher -3.14",
+      "valid": true,
+      "version": "3.14.0",
+      "architecture": "64-bit",
+      "pip_available": true,
+      "venv_available": true,
+      "ssl_available": true,
+      "compatibility_status": "future-version-isolation-required",
+      "recommended": false,
+      "warnings": ["Binary scientific dependencies require an isolation test."]
+    }
+  ],
+  "selected_bootstrap_python": {
+    "executable": "D:/Tools/Python312/python.exe",
+    "version": "3.12.13",
+    "compatibility_status": "compatible"
+  },
+  "gromacs": {
+    "detected": true,
+    "executable": "D:/GROMACS/bin/gmx.exe",
+    "version": "2025.1",
+    "release_year": 2025,
+    "supported": true,
+    "compatibility_status": "compatible",
+    "help_commands": true,
+    "commands": {
+      "pdb2gmx": true,
+      "grompp": true,
+      "mdrun": true,
+      "rms": true
+    }
+  },
+  "risks": [],
+  "recommendations": [
+    "Keep GUI and binary scientific packages in the private Python 3.12 environment."
+  ],
+  "fallbacks": [
+    "Reuse a verified private AutoGMX environment.",
+    "Create a new private Python 3.12 environment without modifying user Python."
+  ]
+}

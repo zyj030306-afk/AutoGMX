@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "versions": "CUDA 11-13",
+      "status": "capability-test-required",
+      "tested": false,
+      "unit_tested": false,
+      "action": "Record nvidia-smi and nvcc output; GROMACS itself must report a working GPU backend."
+    },
+    {
+      "versions": "CUDA 14+",
+      "status": "future-version-isolation-required",
+      "tested": false,
+      "unit_tested": false,
+      "action": "Do not reject by version alone; require driver, compiler and a GROMACS smoke test before use."
+    },
+    {
+      "versions": "not installed / CPU only",
+      "status": "supported-without-gpu-acceleration",
+      "tested": false,
+      "unit_tested": true,
+      "action": "Use a CPU GROMACS build and report that GPU acceleration is unavailable."
+    }
+  ]
+}

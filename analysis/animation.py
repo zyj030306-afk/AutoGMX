@@ -1,0 +1,352 @@
+"""Checkpointed whole-trajectory MP4 rendering for the analysis module."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable
+
+
+DEFAULT_SELECTION = (
+    "not (resname SOL WAT HOH TIP3 TIP3P TIP4P SPC SPCE NA CL K MG CA)"
+)
+
+
+def sample_frame_indices(total_frames: int, max_frames: int) -> list[int]:
+    """Uniformly cover the complete trajectory, including both endpoints."""
+    total = max(0, int(total_frames))
+    limit = max(2, int(max_frames))
+    if total <= 0:
+        return []
+    if total <= limit:
+        return list(range(total))
+    return sorted({
+        round(index * (total - 1) / (limit - 1))
+        for index in range(limit)
+    })
+
+
+def _file_identity(path: Path) -> dict[str, object]:
+    resolved = Path(path).expanduser().resolve()
+    stat = resolved.stat()
+    return {
+        "path": str(resolved),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def animation_signature(
+    topology: Path,
+    trajectory: Path,
+    *,
+    max_frames: int,
+    fps: int,
+    selection: str,
+    max_atoms: int,
+) -> tuple[str, dict[str, object]]:
+    payload: dict[str, object] = {
+        "renderer_version": 2,
+        "topology": _file_identity(topology),
+        "trajectory": _file_identity(trajectory),
+        "max_frames": int(max_frames),
+        "fps": int(fps),
+        "selection": str(selection),
+        "max_atoms": int(max_atoms),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest(), payload
+
+
+def generate_trajectory_animation(
+    topology: Path,
+    trajectory: Path,
+    output_dir: Path,
+    *,
+    max_frames: int = 180,
+    fps: int = 20,
+    selection: str = DEFAULT_SELECTION,
+    max_atoms: int = 6000,
+    progress: Callable[[str, int, int], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Render an MP4 spanning the full trajectory and cache each PNG frame.
+
+    Cached frames are keyed by topology/trajectory identity and render settings.
+    A stopped run therefore resumes at the first missing frame rather than
+    repeating completed rendering work.
+    """
+    import imageio.v2 as imageio
+    import imageio_ffmpeg
+    import matplotlib
+    import MDAnalysis as mda
+    import numpy as np
+    from PIL import Image
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from .plotting import _publication_style, _save_figure
+
+    _publication_style()
+
+    topology = Path(topology).expanduser().resolve()
+    trajectory = Path(trajectory).expanduser().resolve()
+    if not topology.is_file() or not trajectory.is_file():
+        raise FileNotFoundError(
+            f"动画输入不存在：topology={topology}，trajectory={trajectory}"
+        )
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fps = max(1, min(60, int(fps)))
+    max_frames = max(2, min(2000, int(max_frames)))
+    max_atoms = max(100, min(100_000, int(max_atoms)))
+
+    ffmpeg = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    if not ffmpeg.is_file():
+        raise RuntimeError(
+            "imageio-ffmpeg 已导入但没有可用 FFmpeg；请在分析环境区域执行自动修复。"
+        )
+    os.environ.setdefault("IMAGEIO_FFMPEG_EXE", str(ffmpeg))
+
+    signature, signature_payload = animation_signature(
+        topology,
+        trajectory,
+        max_frames=max_frames,
+        fps=fps,
+        selection=selection,
+        max_atoms=max_atoms,
+    )
+    frame_dir = output_dir / f"frames-{signature[:12]}"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = frame_dir / "animation_frames.json"
+
+    universe = mda.Universe(str(topology), str(trajectory))
+    try:
+        atoms = universe.select_atoms(selection)
+    except Exception:
+        atoms = universe.atoms
+    if len(atoms) == 0:
+        atoms = universe.atoms
+    try:
+        heavy = atoms.select_atoms("not name H*")
+        if len(heavy):
+            atoms = heavy
+    except Exception:
+        pass
+    atom_stride = max(1, (len(atoms) + max_atoms - 1) // max_atoms)
+    atoms = atoms[::atom_stride]
+    if len(atoms) == 0:
+        raise ValueError("轨迹中没有可用于动画的原子。")
+
+    frame_indices = sample_frame_indices(len(universe.trajectory), max_frames)
+    if not frame_indices:
+        raise ValueError("轨迹不包含可读取的帧。")
+
+    try:
+        polymer_indices = set(
+            int(index)
+            for index in universe.select_atoms("protein or nucleic").indices
+        )
+    except Exception:
+        polymer_indices = set()
+    polymer_mask = np.asarray(
+        [int(index) in polymer_indices for index in atoms.indices],
+        dtype=bool,
+    )
+
+    # First pass finds stable axes. This pass is intentionally cheap and makes
+    # resumed frame PNGs visually compatible with newly rendered frames.
+    extent = 1.0
+    for frame_index in frame_indices:
+        if cancel_check is not None:
+            cancel_check()
+        universe.trajectory[frame_index]
+        positions = np.asarray(atoms.positions, dtype=float)
+        centered = positions - positions.mean(axis=0)
+        if centered.size:
+            extent = max(extent, float(np.nanmax(np.abs(centered))))
+    extent *= 1.08
+
+    metadata = {
+        "schema_version": 1,
+        "signature": signature,
+        "inputs": signature_payload,
+        "sampled_frame_indices": frame_indices,
+        "trajectory_frames": len(universe.trajectory),
+        "selected_atoms": len(atoms),
+        "atom_stride": atom_stride,
+        "extent_angstrom": extent,
+        "figure_contract": {
+            "conclusion": (
+                "The fitted trajectory remains centred while macromolecular "
+                "motion and ligand/cofactor context are shown across the full timespan."
+            ),
+            "evidence": (
+                "Uniformly sampled frames from the first through the last "
+                "readable trajectory frame."
+            ),
+            "archetype": "3D image plate / trajectory overview",
+            "limitation": (
+                "The animation is a qualitative structural overview, not "
+                "quantitative evidence for stability or binding free energy."
+            ),
+            "exports": "MP4 plus editable SVG, PDF, 600-dpi TIFF and 300-dpi PNG preview",
+        },
+    }
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    rendered = 0
+    reused = 0
+    total_units = len(frame_indices) * 2
+
+    def draw_frame(positions, time_ns: float):
+        fig = plt.figure(figsize=(6.4, 5.44), dpi=100, facecolor="white")
+        ax = fig.add_subplot(111, projection="3d")
+        if polymer_mask.any():
+            cloud = positions[polymer_mask]
+            ax.scatter(
+                cloud[:, 0], cloud[:, 1], cloud[:, 2],
+                s=2.4, c="#0F4D92", alpha=0.72, depthshade=False,
+                label="Protein / nucleic acid",
+            )
+        if (~polymer_mask).any():
+            cloud = positions[~polymer_mask]
+            ax.scatter(
+                cloud[:, 0], cloud[:, 1], cloud[:, 2],
+                s=9.0, c="#9A4D8E", alpha=0.92, depthshade=False,
+                label="Ligand / cofactor",
+            )
+        ax.set_xlim(-extent, extent)
+        ax.set_ylim(-extent, extent)
+        ax.set_zlim(-extent, extent)
+        ax.set_box_aspect((1, 1, 1))
+        ax.view_init(elev=18, azim=-55)
+        ax.set_axis_off()
+        ax.set_title(
+            f"Whole-trajectory structural overview · {time_ns:.3f} ns",
+            fontsize=10,
+            pad=8,
+        )
+        if polymer_mask.any() and (~polymer_mask).any():
+            ax.legend(loc="upper right", frameon=False, fontsize=8)
+        return fig
+
+    for order, frame_index in enumerate(frame_indices):
+        if cancel_check is not None:
+            cancel_check()
+        frame_path = frame_dir / f"frame_{order:05d}.png"
+        valid_cached_frame = False
+        if frame_path.is_file() and frame_path.stat().st_size > 0:
+            try:
+                with Image.open(frame_path) as cached:
+                    cached.verify()
+                valid_cached_frame = True
+            except (OSError, ValueError):
+                frame_path.unlink(missing_ok=True)
+        if valid_cached_frame:
+            reused += 1
+            if progress is not None:
+                progress(
+                    f"复用动画帧 {order + 1}/{len(frame_indices)}",
+                    order + 1,
+                    total_units,
+                )
+            continue
+        universe.trajectory[frame_index]
+        positions = np.asarray(atoms.positions, dtype=float)
+        positions = positions - positions.mean(axis=0)
+
+        time_ns = float(getattr(universe.trajectory.ts, "time", frame_index)) / 1000.0
+        fig = draw_frame(positions, time_ns)
+        # MP4 encoders require identical pixel dimensions for every frame.
+        with matplotlib.rc_context({"savefig.bbox": None}):
+            fig.savefig(frame_path, dpi=100, facecolor="white")
+        plt.close(fig)
+        rendered += 1
+        if progress is not None:
+            progress(
+                f"生成动画帧 {order + 1}/{len(frame_indices)}",
+                order + 1,
+                total_units,
+            )
+
+    mp4 = output_dir / "trajectory_overview.mp4"
+    partial = output_dir / "trajectory_overview.partial.mp4"
+    summary = output_dir / "trajectory_animation.json"
+    reused_mp4 = False
+    if mp4.is_file() and mp4.stat().st_size > 0 and summary.is_file():
+        try:
+            old_summary = json.loads(summary.read_text(encoding="utf-8"))
+            reused_mp4 = old_summary.get("signature") == signature
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    if not reused_mp4:
+        partial.unlink(missing_ok=True)
+        writer = imageio.get_writer(
+            str(partial),
+            format="FFMPEG",
+            mode="I",
+            fps=fps,
+            codec="libx264",
+            quality=7,
+            macro_block_size=16,
+            ffmpeg_log_level="error",
+        )
+        try:
+            for order in range(len(frame_indices)):
+                if cancel_check is not None:
+                    cancel_check()
+                frame_path = frame_dir / f"frame_{order:05d}.png"
+                writer.append_data(imageio.imread(frame_path))
+                if progress is not None:
+                    progress(
+                        f"编码 MP4 {order + 1}/{len(frame_indices)}",
+                        len(frame_indices) + order + 1,
+                        total_units,
+                    )
+        finally:
+            writer.close()
+        os.replace(partial, mp4)
+    elif progress is not None:
+        progress("复用已完成的 MP4 动画", total_units, total_units)
+
+    # A publication-ready static preview accompanies the screen-resolution MP4.
+    universe.trajectory[frame_indices[0]]
+    preview_positions = np.asarray(atoms.positions, dtype=float)
+    preview_positions -= preview_positions.mean(axis=0)
+    preview_time_ns = (
+        float(getattr(universe.trajectory.ts, "time", frame_indices[0])) / 1000.0
+    )
+    preview_fig = draw_frame(preview_positions, preview_time_ns)
+    preview_files = _save_figure(
+        preview_fig, output_dir / "trajectory_overview_preview",
+    )
+    plt.close(preview_fig)
+    preview = next(path for path in preview_files if path.suffix.lower() == ".png")
+
+    result = {
+        **metadata,
+        "mp4": str(mp4),
+        "preview": str(preview),
+        "preview_files": [str(path) for path in preview_files],
+        "frame_cache": str(frame_dir),
+        "rendered_frames": rendered,
+        "reused_frames": reused,
+        "reused_mp4": reused_mp4,
+        "fps": fps,
+        "duration_seconds": len(frame_indices) / fps,
+        "ffmpeg": str(ffmpeg),
+    }
+    summary.write_text(
+        json.dumps(result, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result["summary_json"] = str(summary)
+    return result

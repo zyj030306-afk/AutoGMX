@@ -1,0 +1,11 @@
+; Reference only. Runtime files are generated from project.yaml.
+integrator = md
+dt = 0.002
+nsteps = 250000
+define = -DPOSRES
+tcoupl = V-rescale
+tc-grps = Solute Solvent_and_ions
+pcoupl = no
+gen-vel = yes
+constraints = h-bonds
+
