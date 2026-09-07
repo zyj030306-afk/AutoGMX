@@ -1,5 +1,5 @@
 ﻿; AutoGMX NSIS installer (Unicode, MUI2) — an alternative to installer.iss.
-; Compile with:  makensis /DAPP_VERSION=0.6.08 packaging\installer.nsi
+; Compile with:  makensis /DAPP_VERSION=0.6.10 packaging\installer.nsi
 ; build-offline-installer.ps1 / build-online-installer.ps1 pass the payload dir.
 ;
 ; Installs into Program Files, keeps user data in %LOCALAPPDATA%/%APPDATA%, and
@@ -10,7 +10,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "0.6.08"
+!define APP_VERSION "0.6.10"
 !endif
 !define APP_NAME "AutoGMX"
 !define APP_PUBLISHER "AutoGMX Project"

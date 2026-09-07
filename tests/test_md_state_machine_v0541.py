@@ -135,7 +135,8 @@ def test_resume_to_npt_does_not_trigger_analysis_or_report(
     }
     calls: list[str] = []
     monkeypatch.setattr(md_workflow, "load_config", lambda *_args, **_kwargs: config)
-    monkeypatch.setattr(md_workflow, "clear_stop_request", lambda *_args, **_kwargs: None)
+    from workflow import control
+    monkeypatch.setattr(control, "clear_stop_request", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(md_workflow, "prepare_project", lambda *_args, **_kwargs: calls.append("prepare"))
     monkeypatch.setattr(md_workflow, "run_project", lambda *_args, **_kwargs: calls.append("run"))
     monkeypatch.setattr(md_workflow, "analyze", lambda *_args, **_kwargs: calls.append("analyze"))

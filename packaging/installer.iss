@@ -1,6 +1,6 @@
 ﻿; AutoGMX Windows installer (Inno Setup 6+)
 ; Build with:  build_installer.ps1  (passes /DAppVersion=<x.y.z>)
-; or manually:  ISCC.exe /DAppVersion=0.6.08 packaging\installer.iss
+; or manually:  ISCC.exe /DAppVersion=0.6.10 packaging\installer.iss
 ;
 ; Design goals (see AutoGMX spec sections 2-4, 32):
 ;   * install program files into Program Files ({autopf}\AutoGMX);
@@ -11,7 +11,7 @@
 ;   * uninstall removes the program only and NEVER deletes user MD projects.
 
 #ifndef AppVersion
-#define AppVersion "0.6.08"
+#define AppVersion "0.6.10"
 #endif
 #define AppName "AutoGMX"
 #define AppPublisher "AutoGMX Project"

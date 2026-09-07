@@ -40,7 +40,8 @@ hiddenimports = (
     + collect_submodules("workflow")
     + collect_submodules("installer")
     + [
-        "app.cli", "app.main", "app.paths", "app.gui.main_window",
+        "app.cli", "app.console", "app.main", "app.paths", "app.gui.main_window",
+        "app.gui.console_page",
         "app.gui.heme_panel", "app.gui.phosphate_buffer_panel",
         "app.gui.explicit_buffer_panel", "app.gui.theme",
     ]

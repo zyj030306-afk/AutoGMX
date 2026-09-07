@@ -1,10 +1,10 @@
 [project]
 name = "autogmx-workflow"
-version = "0.6.08"
+version = "0.6.10"
 description = "Safe, resumable Python + GROMACS molecular dynamics workflow"
 requires-python = ">=3.10"
 dependencies = [
-  "PyYAML>=6.0", "numpy>=1.23", "scipy>=1.10", "pandas>=1.5",
+  "PyYAML>=6.0", "psutil>=5.9", "numpy>=1.23", "scipy>=1.10", "pandas>=1.5",
   "matplotlib>=3.6", "seaborn>=0.13", "plotly>=5.0", "Pillow>=10",
   "Jinja2>=3.1", "Markdown>=3.4", "MDAnalysis>=2.7",
   "imageio>=2.31", "imageio-ffmpeg>=0.5"

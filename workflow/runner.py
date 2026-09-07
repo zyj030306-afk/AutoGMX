@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import codecs
+import queue
 import hashlib
 import logging
 import os
@@ -15,12 +17,16 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from .checkpoint import _same_output_content, output_fingerprints
 from .control import read_stop_request
 from .errors import CommandExecutionError, ValidationError, WorkflowCancelled
 from version import __version__
+
+# Set only inside an explicitly requested console workflow process. Shared
+# across its production threads; ordinary GUI and CLI callers stay unchanged.
+CONSOLE_OUTPUT: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -225,7 +231,9 @@ class CommandRunner:
         return {"GMX_CUDA_GRAPH": str(environment["GMX_CUDA_GRAPH"])}
 
     @staticmethod
-    def _request_process_stop(process: subprocess.Popen[str], *, mdrun: bool) -> None:
+    def _request_process_stop(
+        process: subprocess.Popen[str], *, mdrun: bool, allow_force: bool = True,
+    ) -> None:
         """Ask the command to stop; GROMACS handles interrupt by writing a checkpoint."""
         if process.poll() is not None:
             return
@@ -235,10 +243,14 @@ class CommandRunner:
             else:
                 process.send_signal(signal.SIGINT)
         except (OSError, ValueError):
+            if not allow_force:
+                return
             try:
                 process.terminate()
             except OSError:
                 return
+        if not allow_force:
+            return
         grace = 30.0 if mdrun else 8.0
         try:
             process.wait(timeout=grace)
@@ -304,11 +316,15 @@ class CommandRunner:
                 )
             except subprocess.TimeoutExpired:
                 input_payload = None
-                if read_stop_request(self.stop_file) is not None:
+                stop_request = read_stop_request(self.stop_file)
+                if stop_request is not None:
                     is_mdrun = "mdrun" in {Path(item).name.lower() for item in argv} or (
                         len(argv) > 1 and argv[1].lower() == "mdrun"
                     )
-                    self._request_process_stop(process, mdrun=is_mdrun)
+                    if stop_request.get("confirm_force") is True:
+                        self._request_process_stop(process, mdrun=is_mdrun, allow_force=False)
+                    else:
+                        self._request_process_stop(process, mdrun=is_mdrun)
                     stdout, stderr = process.communicate()
                     return (
                         CommandResult(
@@ -317,6 +333,90 @@ class CommandRunner:
                         False,
                         True,
                     )
+
+    def _run_streaming(
+        self, argv, *, cwd, stdin, env, timeout, process_options, on_output,
+    ):
+        """Drain both binary pipes concurrently, preserving complete audit text."""
+        try:
+            process = subprocess.Popen(argv, cwd=str(cwd), env=dict(env),
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **process_options)
+        except FileNotFoundError as exc:
+            raise CommandExecutionError(f'Executable not found: {argv[0]}') from exc
+        messages = queue.Queue(maxsize=128)
+        def reader(name, pipe):
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            try:
+                while chunk := pipe.read1(8192):
+                    text = decoder.decode(chunk)
+                    if text:
+                        messages.put((name, text))
+                final = decoder.decode(b'', final=True)
+                if final:
+                    messages.put((name, final))
+            finally:
+                pipe.close()
+                messages.put((name, None))
+        readers = [threading.Thread(target=reader, args=(name, pipe), daemon=True)
+                   for name, pipe in [('stdout', process.stdout), ('stderr', process.stderr)]]
+        for thread in readers:
+            thread.start()
+        writer = None
+        if stdin is not None:
+            def write_input():
+                try:
+                    process.stdin.write(stdin.encode('utf-8'))
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    process.stdin.close()
+            writer = threading.Thread(target=write_input, daemon=True)
+            writer.start()
+        collected = {'stdout': [], 'stderr': []}
+        closed = 0
+        started = time.monotonic()
+        timed_out = cancelled = False
+        stop_thread = None
+        callback_error = None
+        while closed < 2 or process.poll() is None:
+            try:
+                name, text = messages.get(timeout=.05)
+                if text is None:
+                    closed += 1
+                else:
+                    collected[name].append(text)
+                    if callback_error is None:
+                        try:
+                            on_output(name, text)
+                        except Exception as exc:
+                            callback_error = exc
+            except queue.Empty:
+                pass
+            if stop_thread is None and process.poll() is None:
+                request = read_stop_request(self.stop_file)
+                timed_out = timeout is not None and time.monotonic() - started >= timeout
+                cancelled = request is not None
+                if timed_out or cancelled or callback_error is not None:
+                    # Keep draining while the existing stop handler waits for
+                    # shutdown, otherwise a full stderr pipe can deadlock it.
+                    stop_thread = threading.Thread(target=self._request_process_stop,
+                        args=(process,), kwargs={'mdrun': 'mdrun' in argv,
+                        'allow_force': not (request or {}).get('confirm_force', False)}, daemon=True)
+                    stop_thread.start()
+        for thread in readers:
+            thread.join()
+        if writer:
+            writer.join()
+        if stop_thread:
+            stop_thread.join()
+        if callback_error:
+            raise CommandExecutionError(f'控制台输出失败：{callback_error}') from callback_error
+        code = 130 if cancelled else 124 if timed_out else process.returncode
+        return CommandResult(argv, code,
+            ''.join(collected['stdout']).replace('\r\n', '\n').replace('\r', '\n'),
+            ''.join(collected['stderr']).replace('\r\n', '\n').replace('\r', '\n'), cwd), timed_out, cancelled
 
     def run(
         self,
@@ -329,6 +429,7 @@ class CommandRunner:
         env: Optional[Mapping[str, str]] = None,
         timeout: Optional[float] = None,
         allow_failure: bool = False,
+        on_output: Callable[[str, str], None] | None = None,
     ) -> CommandResult:
         """Execute one command, checking its inputs, status and outputs."""
         cwd = Path(cwd)
@@ -417,13 +518,16 @@ class CommandRunner:
                     process_options["startupinfo"] = startup
                 else:
                     process_options["creationflags"] = subprocess.CREATE_NO_WINDOW
-            result, timed_out, cancelled = self._run_interruptible(
+            callback = on_output or CONSOLE_OUTPUT
+            execute = self._run_streaming if callback else self._run_interruptible
+            result, timed_out, cancelled = execute(
                 argv,
                 cwd=cwd,
                 stdin=stdin,
                 env=process_env,
                 timeout=timeout,
                 process_options=process_options,
+                **({'on_output': callback} if callback else {}),
             )
 
         record = {

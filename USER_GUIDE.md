@@ -844,3 +844,16 @@ python install.py install --mode auto --prefix "D:\AutoGMX-runtime" --gromacs-pr
 - **源码模式**：所选路径直接作为 `CMAKE_INSTALL_PREFIX`。
 - **existing/system/docker 模式**：不会移动外部或系统管理的 GROMACS；所选目录仅记录在计划中或被忽略。
 - **路径冲突**：源码目录、runtime 根目录、私有 Python、Micromamba、缓存、日志和安装记录目录不可作为 GROMACS 目标；应选择独立目录或默认的 `<runtime>\gromacs-windows`。
+
+## 13. 项目控制台
+
+打开 AutoGMX 的“控制台”标签页，选择项目的 `config/project.yaml`，输入 `help`、`status` 或 `logs --tail 100`。`validate`、`prepare`、`run`、`resume`、`analyze` 和 `report` 执行前会显示项目路径并要求确认；`stop` 发送协作式安全停止请求，不会自动强制结束或删除结果。
+
+PowerShell 也可直接调用：
+
+```powershell
+autogmx console --config "D:\my project\config\project.yaml" status
+autogmx console --config "D:\my project\config\project.yaml" resume --from md --to md
+```
+
+控制台不执行任意 PowerShell、管道、重定向、命令替换或多行粘贴。GUI 和 PowerShell 同时操作同一输出目录时，只有获得项目运行锁的一方可以启动写入型工作流。

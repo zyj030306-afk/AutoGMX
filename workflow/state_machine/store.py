@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Collection, Iterator, Mapping
 
 import yaml
 
@@ -247,6 +247,84 @@ class WorkflowStore:
             state["updated_at_utc"] = record["updated_at_utc"]
             self._write_state_unlocked(state)
             return record
+
+    def mark_stale(self, node_ids: Collection[str], *, detail: str) -> list[str]:
+        """Invalidate exactly the supplied nodes under the state lock.
+
+        Existing attempt counters and other audit fields remain intact, while
+        progress, input and output evidence are removed so a superseded node
+        cannot be reused as a passed result.  Unknown nodes are ignored to make
+        recovery idempotent; malformed state is raised by the normal reader.
+        """
+        requested = list(dict.fromkeys(str(node_id) for node_id in node_ids))
+        if not requested:
+            return []
+        changed: list[str] = []
+        previous: dict[str, dict[str, Any]] = {}
+        with _file_lock(self.lock_path):
+            state = self._read_state_unlocked(required=True)
+            # Validate both snapshots before writing either one.  The enclosing
+            # restart transaction handles rollback if persistence itself fails.
+            artifact_path = self.root / "artifacts.json"
+            artifact_payload: dict[str, Any] | None = None
+            if artifact_path.exists():
+                from .artifacts import ArtifactManifest
+
+                artifact_payload = ArtifactManifest(self.root).read()
+                if not isinstance(artifact_payload.get("nodes"), dict):
+                    raise WorkflowStateError("Artifact manifest has no node mapping")
+            artifact_changed = False
+            now = utc_now()
+            for node_id in requested:
+                if node_id not in state["nodes"]:
+                    continue
+                raw = state["nodes"][node_id]
+                if not isinstance(raw, Mapping):
+                    raise WorkflowStateError(f"Invalid workflow node record: {node_id}")
+                try:
+                    NodeStatus(raw.get("status"))
+                except (TypeError, ValueError) as exc:
+                    raise WorkflowStateError(f"Invalid workflow node status: {node_id}") from exc
+                if artifact_payload is not None and node_id in artifact_payload["nodes"]:
+                    del artifact_payload["nodes"][node_id]
+                    artifact_changed = True
+                record = dict(raw)
+                record.update({
+                    "status": NodeStatus.STALE.value,
+                    "detail": str(detail),
+                    "progress": {"completed": 0.0, "total": 1.0, "unit": "node"},
+                })
+                for key in (
+                    "files", "legacy_files", "outputs", "artifacts", "output_fingerprints",
+                    "artifact_manifest", "input_fingerprint", "finished_at_utc",
+                    "started_at_utc", "error",
+                ):
+                    record.pop(key, None)
+                if record == raw:
+                    continue
+                previous[node_id] = dict(raw)
+                record["updated_at_utc"] = now
+                state["nodes"][node_id] = record
+                changed.append(node_id)
+
+            if changed:
+                state["updated_at_utc"] = now
+                self._write_state_unlocked(state)
+                for node_id in changed:
+                    self._event_unlocked({
+                        "time_utc": now,
+                        "node": node_id,
+                        "from": previous[node_id]["status"],
+                        "to": NodeStatus.STALE.value,
+                        "detail": str(detail),
+                        "previous": previous[node_id],
+                    })
+            if artifact_changed:
+                _write_text_atomic(
+                    artifact_path,
+                    json.dumps(artifact_payload, indent=2, ensure_ascii=False, default=str),
+                )
+        return changed
 
     def settle_active(self, status: NodeStatus | str, detail: str) -> list[str]:
         target = status if isinstance(status, NodeStatus) else NodeStatus(str(status))

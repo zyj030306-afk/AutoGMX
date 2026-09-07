@@ -22,7 +22,6 @@ from workflow.config import (
     load_yaml,
     save_yaml,
 )
-from workflow.control import clear_stop_request
 from workflow.errors import WorkflowCancelled, WorkflowError
 from workflow.pipeline import (
     analyze, benchmark_project, parameterize_project, prepare_heme_routes,
@@ -709,7 +708,9 @@ def _report_failure(args: argparse.Namespace, exc: Exception) -> None:
         pass
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, console: bool = False) -> int:
+    from contextlib import ExitStack
+    from workflow.project_lock import project_run_lock, ProjectBusyError
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         argv = ["init"]
@@ -718,6 +719,10 @@ def main(argv: list[str] | None = None) -> int:
         argv.insert(0, "init")
     args = parser().parse_args(argv)
     workflow_root: Path | None = None
+    run_locks = ExitStack()
+    console_session = None
+    exit_code = 2
+    admitted = False
     try:
         if args.command == "init":
             setup_logging(verbose=args.verbose)
@@ -726,16 +731,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "templates":
             print(json.dumps(available_workflow_templates(), indent=2, ensure_ascii=False))
             return 0
+        if args.command == 'status':
+            from app.console import resolve_console_project, read_console_status
+            print(json.dumps(read_console_status(resolve_console_project(Path(args.config))),
+                             indent=2, ensure_ascii=False))
+            return 0
         config = load_config(
             Path(args.config),
             validation_scope="topology" if args.command == "parameterize" else "full",
         )
         workflow_root = Path(config["project"]["output_directory"])
-        if args.command in {
-            "validate", "heme", "parameterize", "prepare", "run",
-            "benchmark", "analyze", "resume",
-        }:
-            clear_stop_request(workflow_root, "workflow")
+        run_locks.enter_context(project_run_lock(workflow_root, Path(args.config),
+                                                clear_stop=True, check_restart=True))
+        admitted = True
         if args.command == "resume":
             settle_active_stages(
                 workflow_root, "interrupted",
@@ -743,6 +751,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         log_file = workflow_root / "logs" / "workflow.log"
         setup_logging(log_file, args.verbose)
+        if console:
+            from workflow.console_session import ConsoleSession
+            console_session = ConsoleSession(workflow_root, args.config, args.command)
+            console_session.start()
         if args.command == "validate":
             print(json.dumps(
                 validate_project(config, force=args.force_recheck), indent=2, ensure_ascii=False,
@@ -791,23 +803,38 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n".join(str(path) for path in report(config)))
             else:
                 print(json.dumps(status(config), indent=2, ensure_ascii=False))
-        elif args.command == "status":
-            print(json.dumps(status(config), indent=2, ensure_ascii=False))
+        exit_code = 0
         return 0
+    except ProjectBusyError as exc:
+        print(f'[AutoGMX] {exc}', file=sys.stderr)
+        return 2
     except WorkflowCancelled as exc:
+        exit_code = 130
         logging.getLogger("autogmx").warning("%s", exc)
         if workflow_root is not None:
             settle_active_stages(workflow_root, "paused", detail=str(exc))
         print(f"\n[AutoGMX] {exc}", file=sys.stderr)
         return 130
     except (WorkflowError, OSError, ValueError) as exc:
-        logging.getLogger("autogmx").error("%s", exc)
-        _report_failure(args, exc)
+        if admitted:
+            logging.getLogger("autogmx").error("%s", exc)
+            _report_failure(args, exc)
+        else:
+            print(f'[AutoGMX] 未启动任务：{exc}', file=sys.stderr)
         return 2
     except Exception as exc:
-        logging.getLogger("autogmx").exception("Unexpected AutoGMX failure")
-        _report_failure(args, exc)
+        if admitted:
+            logging.getLogger("autogmx").exception("Unexpected AutoGMX failure")
+            _report_failure(args, exc)
+        else:
+            print(f'[AutoGMX] 未启动任务：{exc}', file=sys.stderr)
         return 2
+    finally:
+        try:
+            if console_session is not None:
+                console_session.finish(exit_code)
+        finally:
+            run_locks.close()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from workflow.mdrun_recovery import (
     MdrunFallback,
     is_cufft_execution_failure,
     plan_cufft_fallbacks,
+    plan_cufft_startup_fallbacks,
 )
 from workflow.runner import CommandResult
 from workflow.simulation import MdrunInvocation, _run_mdrun_batch
@@ -189,6 +190,63 @@ def test_empty_checkpoint_is_not_safe_for_fallback(tmp_path: Path) -> None:
         tmp_path,
         {"GMX_CUDA_GRAPH": "1"},
     ) == ()
+
+
+def test_startup_fallback_plans_do_not_require_checkpoint(tmp_path: Path) -> None:
+    plans = plan_cufft_startup_fallbacks(
+        ["gmx", "mdrun", "-deffnm", "md", "-nb", "gpu", "-pme", "gpu"],
+        tmp_path,
+        {"GMX_CUDA_GRAPH": "1"},
+    )
+
+    assert [plan.level for plan in plans] == [1, 2]
+    assert all(plan.checkpoint is None for plan in plans)
+    assert all(plan.archive_before_run for plan in plans)
+    assert all("-cpi" not in plan.command and "-append" not in plan.command for plan in plans)
+    assert _option(plans[-1].command, "-pme") == "cpu"
+    assert _option(plans[-1].command, "-bonded") == "cpu"
+    assert _option(plans[-1].command, "-update") == "cpu"
+
+
+def test_startup_fallback_archives_partial_outputs_before_retry(tmp_path: Path) -> None:
+    class StartupRunner(ScriptedRunner):
+        def run(self, command, *, cwd, env=None, required_inputs=(), expected_outputs=()):
+            if not self.calls:
+                (Path(cwd) / "md.log").write_text("starting mdrun\n", encoding="utf-8")
+                self.calls.append({
+                    "command": tuple(command), "cwd": Path(cwd), "env": dict(env or {}),
+                    "required_inputs": tuple(required_inputs), "expected_outputs": tuple(expected_outputs),
+                })
+                raise CommandExecutionError(CUFFT_TEXT)
+            result = super().run(
+                command, cwd=cwd, env=env,
+                required_inputs=required_inputs, expected_outputs=expected_outputs,
+            )
+            for path in expected_outputs:
+                Path(path).write_text("complete", encoding="utf-8")
+            return result
+
+    tpr = tmp_path / "md.tpr"
+    tpr.write_bytes(b"tpr")
+    item = MdrunInvocation(
+        command=("gmx", "mdrun", "-deffnm", "md", "-nb", "gpu", "-pme", "gpu"),
+        cwd=tmp_path,
+        required_inputs=(tpr,),
+        expected_outputs=(tmp_path / "md.gro", tmp_path / "md.edr"),
+        environment=(("GMX_CUDA_GRAPH", "1"),),
+        startup_clean=True,
+    )
+    runner = StartupRunner([None])
+
+    _run_mdrun_batch(runner, [item], parallel_jobs=1)
+
+    assert len(runner.calls) == 2
+    assert runner.calls[1]["env"]["GMX_CUDA_GRAPH"] == "0"
+    assert "-cpi" not in runner.calls[1]["command"]
+    assert (tmp_path / "md.gro").is_file()
+    archives = list(tmp_path.glob(".md.cufft_startup_failed_*/manifest.json"))
+    assert len(archives) == 1
+    assert (archives[0].parent / "md.log").is_file()
 
 
 @pytest.mark.parametrize("environment", [{}, {"GMX_CUDA_GRAPH": "0"}])

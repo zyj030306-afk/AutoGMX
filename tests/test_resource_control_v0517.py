@@ -187,6 +187,17 @@ def test_production_cuda_graphs_fallback_reason_is_logged(caplog) -> None:
     assert "gpu-priority" in caplog.text
 
 
+def test_disabled_production_graphs_override_inherited_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GMX_CUDA_GRAPH", "1")
+    config = {"hardware": {
+        "use_gpu": True, "cuda_graphs": False, "gpu_target_percent": 100,
+        "mpi_ranks": 1, "gpu_id": 0,
+    }}
+    assert _mdrun_environment(config, "md") == {"GMX_CUDA_GRAPH": "0"}
+
+
 def test_production_cuda_graphs_requires_reported_full_gpu_flags(caplog) -> None:
     config = {
         "hardware": {

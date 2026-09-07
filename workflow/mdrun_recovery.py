@@ -31,7 +31,8 @@ class MdrunFallback:
     label: str
     command: tuple[str, ...]
     environment: tuple[tuple[str, str], ...]
-    checkpoint: Path
+    checkpoint: Path | None
+    archive_before_run: bool = False
 
 
 def _executable_name(argument: str) -> str:
@@ -197,5 +198,74 @@ def plan_cufft_fallbacks(
         ),
         environment=frozen_environment,
         checkpoint=checkpoint,
+    ))
+    return tuple(plans)
+
+
+def plan_cufft_startup_fallbacks(
+    command: Sequence[str],
+    cwd: Path,
+    environment: Mapping[str, str],
+    inherited_environment: Mapping[str, str] | None = None,
+) -> tuple[MdrunFallback, ...]:
+    """Plan safe from-start fallbacks for a cuFFT failure before any checkpoint.
+
+    A first-run ``mdrun`` can fail before GROMACS has written ``.cpt``.  In
+    that case a checkpoint continuation is impossible, but a retry is still
+    safe when the caller has proven this invocation was clean before launch
+    and archives every partial output before each retry.  The returned plans
+    deliberately contain no ``-cpi``/``-append`` options.
+    """
+    stem = _single_option_value(command, "-deffnm")
+    if stem is None or not _is_local_file_stem(stem):
+        return ()
+    # Never turn an explicitly requested continuation into a from-start run.
+    if "-cpi" in command or "-append" in command:
+        return ()
+    checkpoint = Path(cwd) / f"{stem}.cpt"
+    try:
+        if checkpoint.is_file() and checkpoint.stat().st_size > 0:
+            return ()
+    except OSError:
+        return ()
+
+    fallback_environment = dict(environment)
+    if "GMX_CUDA_GRAPH" in fallback_environment:
+        graphs_value = fallback_environment["GMX_CUDA_GRAPH"]
+    else:
+        graphs_value = (inherited_environment or {}).get("GMX_CUDA_GRAPH")
+    graphs_enabled = str(graphs_value or "").strip() == "1"
+    fallback_environment["GMX_CUDA_GRAPH"] = "0"
+    frozen_environment = tuple(fallback_environment.items())
+    base_command = tuple(_without_continuation_options(command))
+
+    plans: list[MdrunFallback] = []
+    if graphs_enabled:
+        plans.append(MdrunFallback(
+            level=1,
+            label="从头关闭 CUDA Graphs",
+            command=base_command,
+            environment=frozen_environment,
+            checkpoint=None,
+            archive_before_run=True,
+        ))
+
+    cpu_pme_command = list(base_command)
+    for option, value in (
+        ("-nb", "gpu"),
+        ("-pme", "cpu"),
+        ("-bonded", "cpu"),
+        ("-update", "cpu"),
+    ):
+        cpu_pme_command = _replace_or_append_option(
+            cpu_pme_command, option, value,
+        )
+    plans.append(MdrunFallback(
+        level=2,
+        label="从头使用 GPU 非键计算与 CPU PME/bonded/update",
+        command=tuple(cpu_pme_command),
+        environment=frozen_environment,
+        checkpoint=None,
+        archive_before_run=True,
     ))
     return tuple(plans)

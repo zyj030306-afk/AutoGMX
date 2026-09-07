@@ -19,12 +19,17 @@ from PySide6.QtCore import QByteArray, QObject, QProcess, QSettings, QThread, QT
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
-    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
     QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .install_wizard import InstallWizard
+from .restart_support import (
+    RESTART_FIELDS, OwnedWorkflowProcess, RestartWorker,
+    hydrate_restart_controls, restart_proposal,
+    ensure_no_untracked_project_process,
+)
 from .heme_panel import HemeWorkflowPanel
 from .phosphate_buffer_panel import PhosphateBufferPanel
 from .explicit_buffer_panel import ExplicitBufferPanel
@@ -40,6 +45,7 @@ from .vmd_box_preview import (
     VmdBoxPreviewController,
 )
 from .workflow_graph import WorkflowGraphEditor
+from .console_page import ConsolePage
 from analysis.input_datasets import (
     AnalysisDataset,
     AnalysisDatasetDiscovery,
@@ -78,6 +84,15 @@ from workflow.config import (
 )
 from workflow.control import (
     clear_stop_request, request_stop, stop_request_path, stop_requested,
+)
+from workflow.md_restart import (
+    RestartPlan,
+    RestartTransactionError,
+    begin_restart_record,
+    cancel_restart_record,
+    record_restart_stopped,
+    assert_restart_ready,
+    recover_restart_transaction,
 )
 from workflow.errors import WorkflowCancelled
 from workflow.heme import HEME_RESIDUES, embedded_heme_components, inspect_heme_centers
@@ -499,6 +514,7 @@ class ProjectPage(QWidget):
         self.process: QProcess | None = None
         self.external_resume_active = False
         self._external_resume_stop_callback = None
+        self._external_resume_force_stop_callback = None
         self._csml_thread: QThread | None = None
         self._csml_worker: CsmlLookupWorker | None = None
         self._rcsb_thread: QThread | None = None
@@ -532,6 +548,29 @@ class ProjectPage(QWidget):
         self._workflow_stop_fallback = QTimer(self)
         self._workflow_stop_fallback.setSingleShot(True)
         self._workflow_stop_fallback.timeout.connect(self._force_stop_workflow_parent)
+        self._restart_id: str | None = None
+        self._restart_pending_after_stop = False
+        self._restart_retention: str | None = None
+        self._restart_old_config: dict | None = None
+        self._restart_plan: RestartPlan | None = None
+        self._restart_editing = False
+        self._restart_actual_mode = "already-stopped"
+        self._restart_thread = None
+        self._restart_worker = None
+        self._restart_worker_result = None
+        self._restart_worker_error = None
+        self._restart_job = None
+        self._restart_widget_states = []
+        self._restart_displayed = {}
+        self._owned_workflow = None
+        self._owned_process_error = None
+        self._external_resume_process = None
+        self._owned_process_timer = QTimer(self)
+        self._owned_process_timer.setInterval(500)
+        self._owned_process_timer.timeout.connect(self._observe_owned_workflow)
+        self._restart_stop_poll = QTimer(self)
+        self._restart_stop_poll.setInterval(500)
+        self._restart_stop_poll.timeout.connect(self._poll_restart_stopped)
 
         self.input = QLineEdit()
         self.input.setPlaceholderText("请选择包含蛋白和配体的对接复合物文件")
@@ -1411,6 +1450,13 @@ class ProjectPage(QWidget):
         self.preflight_button = QPushButton("下一步：保存配置并预检 →")
         self.preflight_button.setObjectName("Primary")
         self.preflight_button.clicked.connect(self._preflight_clicked)
+        self.restart_preview_button = QPushButton("生成重启预览")
+        self.restart_preview_button.setObjectName("Primary")
+        self.restart_preview_button.clicked.connect(self._preview_md_restart)
+        self.restart_preview_button.setVisible(False)
+        self.restart_cancel_button = QPushButton("取消重新设置")
+        self.restart_cancel_button.setVisible(False)
+        self.restart_cancel_button.clicked.connect(self._cancel_md_restart)
         self.parameterize_button = QPushButton("导出所选组分并生成拓扑")
         self.parameterize_button.setObjectName("Secondary")
         self.parameterize_button.setToolTip(
@@ -1425,6 +1471,8 @@ class ProjectPage(QWidget):
         self.start_button.clicked.connect(self._full_run_clicked)
         parameter_navigation = QHBoxLayout()
         parameter_navigation.addWidget(self.parameterize_button)
+        parameter_navigation.addWidget(self.restart_preview_button)
+        parameter_navigation.addWidget(self.restart_cancel_button)
         parameter_navigation.addStretch(1)
         parameter_navigation.addWidget(self.preflight_button)
 
@@ -1443,16 +1491,24 @@ class ProjectPage(QWidget):
             "请求当前命令安全停止。mdrun 会先写入检查点；再次继续时从断点恢复。"
         )
         self.stop_button.clicked.connect(self._stop_workflow)
+        self.restart_button = QPushButton("结束本次 MD／重新设置参数")
+        self.restart_button.setObjectName("Danger")
+        self.restart_button.setEnabled(False)
+        self.restart_button.setToolTip("结束当前生产尝试，选择保留方式并重新设置参数。")
+        self.restart_button.clicked.connect(self._begin_md_restart)
         run_navigation = QHBoxLayout()
         run_navigation.addWidget(self.back_button)
         run_navigation.addWidget(self.resume_current_button)
         run_navigation.addWidget(self.stop_button)
+        run_navigation.addWidget(self.restart_button)
         run_navigation.addStretch(1)
         run_navigation.addWidget(self.start_button)
 
         self.stage_label = QLabel("等待开始")
         self.stage_label.setObjectName("Telemetry")
         self.stage_label.setWordWrap(True)
+        self.attempt_label = QLabel("第 1 次 MD 尝试")
+        self.attempt_label.setWordWrap(True)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
@@ -1508,6 +1564,7 @@ class ProjectPage(QWidget):
         self.log.setMinimumHeight(180)
 
         parameter_content = QWidget()
+        self._parameter_content = parameter_content
         parameter_content_layout = QVBoxLayout(parameter_content)
         parameter_content_layout.setContentsMargins(4, 4, 12, 4)
         parameter_content_layout.addLayout(essential_form)
@@ -1530,18 +1587,41 @@ class ProjectPage(QWidget):
         run_layout.setContentsMargins(16, 16, 16, 16)
         run_layout.setSpacing(0)
         telemetry_panel = QWidget()
+        telemetry_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         telemetry_layout = QVBoxLayout(telemetry_panel)
+        telemetry_layout.setSizeConstraint(QLayout.SetMinAndMaxSize)
         telemetry_layout.setContentsMargins(0, 0, 0, 4)
         telemetry_layout.setSpacing(10)
         telemetry_layout.addWidget(self._section("运行进度与实时日志"))
         telemetry_layout.addWidget(self.stage_label)
+        telemetry_layout.addWidget(self.attempt_label)
         telemetry_layout.addWidget(self.progress)
         telemetry_layout.addWidget(self.physical_time_label)
         telemetry_layout.addWidget(self.wall_time_label)
         telemetry_layout.addWidget(self.resource_usage_label)
         telemetry_layout.addWidget(self.benchmark_status_label)
-        telemetry_layout.addLayout(run_navigation)
-        telemetry_layout.addLayout(result_row)
+        telemetry_layout.addStretch(1)
+
+        # Status cards contain long, path-heavy diagnostics. Keep their
+        # natural wrapped height and scroll this pane when a saved splitter
+        # state or a small window cannot show every card at once.
+        self.telemetry_scroll = QScrollArea()
+        self.telemetry_scroll.setObjectName("TelemetryScrollArea")
+        self.telemetry_scroll.setWidgetResizable(True)
+        self.telemetry_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.telemetry_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.telemetry_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.telemetry_scroll.setMinimumHeight(210)
+        self.telemetry_scroll.setWidget(telemetry_panel)
+
+        telemetry_controls = QWidget()
+        telemetry_controls_layout = QVBoxLayout(telemetry_controls)
+        telemetry_controls_layout.setContentsMargins(0, 0, 0, 4)
+        telemetry_controls_layout.setSpacing(10)
+        telemetry_controls_layout.addWidget(self.telemetry_scroll, 1)
+        # Stop/restart remain reachable even while long diagnostics scroll.
+        telemetry_controls_layout.addLayout(run_navigation)
+        telemetry_controls_layout.addLayout(result_row)
 
         self.run_splitter = QSplitter(Qt.Vertical)
         self.run_splitter.setObjectName("AdjustablePanelSplitter")
@@ -1550,7 +1630,7 @@ class ProjectPage(QWidget):
         self.run_splitter.setToolTip(
             "把鼠标放到进度区与日志区之间的分隔边界，按住后上下拖动即可调整大小。"
         )
-        self.run_splitter.addWidget(telemetry_panel)
+        self.run_splitter.addWidget(telemetry_controls)
         self.run_splitter.addWidget(self.log)
         self.run_splitter.setStretchFactor(0, 0)
         self.run_splitter.setStretchFactor(1, 1)
@@ -2772,6 +2852,8 @@ class ProjectPage(QWidget):
 
     def _update_parameterization_action_state(self, _value=None) -> None:
         """Apply one source of truth to every parameterization entry point."""
+        if self._restart_id or self._restart_thread:
+            return
         ready = self._parameterization_conditions_ready()
         process_busy = bool(
             self.process is not None and self.process.state() != QProcess.NotRunning
@@ -3784,6 +3866,8 @@ class ProjectPage(QWidget):
         self.stage_label.setText("参数可能已修改；请点击“下一步：保存配置并预检”。")
 
     def _workflow_tab_changed(self, index: int) -> None:
+        if self._restart_id or self._restart_thread:
+            return
         if index != 0 or self.active_config is None:
             return
         if self.process and self.process.state() != QProcess.NotRunning:
@@ -3792,6 +3876,9 @@ class ProjectPage(QWidget):
         self.stage_label.setText("返回了参数页；继续模拟前请重新点击“下一步：保存配置并预检”。")
 
     def _write_project(self, *, topology_only: bool = False) -> tuple[Path, dict] | None:
+        if self._restart_id or self._restart_thread:
+            QMessageBox.information(self, "正在重新设置", "请使用生成重启预览，或取消重新设置。")
+            return None
         source = Path(self.input.text()).expanduser()
         if not source.is_file():
             QMessageBox.warning(self, "输入无效", "请选择存在的结构文件。")
@@ -4379,6 +4466,7 @@ class ProjectPage(QWidget):
         self.preflight_button.setEnabled(True)
         self.back_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self.restart_button.setEnabled(bool(self.project_root and self.config_path and not self._restart_id))
         self._update_parameterization_action_state()
 
     def _append_preflight_gui_log(self, event: str, detail: str) -> None:
@@ -4588,8 +4676,12 @@ class ProjectPage(QWidget):
         self, args: list[str], run_mode: str, stage_text: str, log_text: str,
         *, stoppable: bool = True,
     ) -> None:
-        if self.project_root is not None:
-            clear_stop_request(self.project_root, "workflow")
+        if self.project_root is not None and not self._ensure_restart_recovered(self.project_root):
+            return
+        if self._owned_workflow and self._owned_workflow.alive():
+            QMessageBox.warning(self, "工作流尚未退出", "请等待当前项目的子进程完全退出。")
+            return
+        # The child clears stale workflow stops only after acquiring its run lock.
         self._workflow_stop_requested = False
         self._workflow_stop_fallback.stop()
         self._process_start_failed = False
@@ -4598,6 +4690,9 @@ class ProjectPage(QWidget):
         self._diagnosed_causes = set()
         self.workflow_tabs.setCurrentIndex(1)
         self.process = QProcess(self)
+        self._owned_workflow = None
+        self._owned_process_error = None
+        self.process.started.connect(self._capture_owned_workflow)
         self.process.setWorkingDirectory(str(ROOT))
         self.process.setProcessChannelMode(QProcess.MergedChannels)
         self.process.readyReadStandardOutput.connect(self._read_process_output)
@@ -4609,6 +4704,7 @@ class ProjectPage(QWidget):
         self.back_button.setEnabled(False)
         self.resume_current_button.setEnabled(False)
         self.stop_button.setEnabled(bool(stoppable))
+        self.restart_button.setEnabled(bool(self.project_root and self.config_path and run_mode == "full"))
         self.open_report_button.setEnabled(False)
         self.started_at = time.monotonic()
         self.stage_label.setText(stage_text)
@@ -4647,13 +4743,17 @@ class ProjectPage(QWidget):
         *,
         started_at: float,
         stop_callback,
+        force_stop_callback=None,
     ) -> None:
         """Show a home-page resume task in the normal MD telemetry module."""
         self.project_root = Path(project_root)
         self.config_path = Path(config_path)
         self.active_config = dict(config)
+        self._owned_workflow = None
+        self._owned_process_error = None
         self.external_resume_active = True
         self._external_resume_stop_callback = stop_callback
+        self._external_resume_force_stop_callback = force_stop_callback
         self.run_mode = "external-resume"
         self.started_at = float(started_at)
         self._progress_samples = []
@@ -4683,6 +4783,7 @@ class ProjectPage(QWidget):
         self.back_button.setEnabled(False)
         self.resume_current_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.restart_button.setEnabled(bool(self.project_root and self.config_path))
         self.open_output_button.setEnabled(True)
         self.progress_timer.start()
 
@@ -4693,8 +4794,13 @@ class ProjectPage(QWidget):
         self._update_progress()
         self.external_resume_active = False
         self._external_resume_stop_callback = None
+        self._external_resume_force_stop_callback = None
         self.progress_timer.stop()
+        if self._restart_pending_after_stop:
+            self._restart_stop_poll.start()
+            return
         self.stop_button.setEnabled(False)
+        self.restart_button.setEnabled(bool(self.project_root and self.config_path))
         self.back_button.setEnabled(True)
         self.resume_current_button.setEnabled(code != 0)
         self.open_report_button.setEnabled(
@@ -4768,7 +4874,357 @@ class ProjectPage(QWidget):
         # the Python parent if it failed to observe the request.
         self._workflow_stop_fallback.start(45_000)
 
+    def _choose_restart_stop_mode(self) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("结束本次 MD")
+        box.setText("安全停止会请求保存检查点；立即强制结束可能丢失末尾进度。")
+        safe = box.addButton("安全停止", QMessageBox.AcceptRole)
+        force = box.addButton("立即强制结束", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is safe:
+            return "safe"
+        return "force" if box.clickedButton() is force else None
+
+    def _choose_restart_retention(self) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("处理旧结果")
+        box.setText("请选择旧结果处理方式。修改参数后将显示完整文件清单，再确认执行。")
+        archive = box.addButton("归档旧结果", QMessageBox.AcceptRole)
+        delete = box.addButton("永久删除", QMessageBox.DestructiveRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is archive:
+            return "archive"
+        return "delete" if box.clickedButton() is delete else None
+
+    def _capture_owned_workflow(self) -> None:
+        process = self._external_resume_process if self.external_resume_active else self.process
+        if process is None or process.state() != QProcess.Running:
+            return
+        try:
+            self._owned_workflow = OwnedWorkflowProcess(process.processId(), self.config_path)
+            self._owned_process_error = None
+            self._owned_process_timer.start()
+        except Exception as exc:
+            self._owned_process_error = str(exc)
+            self.log.appendPlainText(f"无法核对工作流进程身份：{exc}")
+
+    def _observe_owned_workflow(self) -> None:
+        try:
+            if self._owned_workflow and not self._owned_workflow.alive():
+                self._owned_process_timer.stop()
+        except Exception as exc:
+            self._owned_process_error = str(exc)
+            self._owned_process_timer.stop()
+
+    def _restart_processes_alive(self) -> bool:
+        if self._owned_process_error:
+            raise RuntimeError(self._owned_process_error)
+        if self.external_resume_active:
+            return True
+        if self.process is not None and self.process.state() != QProcess.NotRunning:
+            return True
+        return bool(self._owned_workflow and self._owned_workflow.alive())
+
+    def _ensure_restart_recovered(self, root: Path) -> bool:
+        if self._restart_id or self._restart_thread:
+            QMessageBox.information(self, "正在重新设置", "请先完成或取消当前重启操作。")
+            return False
+        try:
+            assert_restart_ready(root)
+        except RestartTransactionError:
+            try:
+                if self.has_active_workflow():
+                    raise RuntimeError("仍有运行中的工作流，不能恢复文件事务。")
+                ensure_no_untracked_project_process(root, self.config_path)
+                recovered = recover_restart_transaction(root)
+                if recovered and recovered.pending_cleanup:
+                    raise RuntimeError("上次重启已提交，但旧结果清理尚未完成，请关闭占用文件的程序后重试。")
+                assert_restart_ready(root)
+            except Exception as exc:
+                QMessageBox.critical(self, "需要恢复重启事务", str(exc))
+                return False
+        return True
+
+    def _begin_md_restart(self) -> None:
+        if not self.project_root or not self.config_path or not self.config_path.is_file():
+            return
+        if self._restart_id or self._restart_thread:
+            return
+        if self.has_active_workflow() and self.run_mode not in {"full", "external-resume"}:
+            QMessageBox.information(self, "当前阶段不可重启", "请等待当前预检或参数化完成。")
+            return
+        if not self._ensure_restart_recovered(self.project_root):
+            return
+        try:
+            running = self._restart_processes_alive()
+            tracked = tuple(getattr(self._owned_workflow, "members", ())) if self._owned_workflow else ()
+            ensure_no_untracked_project_process(self.project_root, self.config_path, tracked)
+            mode = self._choose_restart_stop_mode() if running else "already-stopped"
+            if mode is None:
+                return
+            self._restart_old_config = load_config(self.config_path)
+            self._restart_id = begin_restart_record(self.project_root, self.config_path, mode)
+            self._restart_actual_mode = mode
+            self._restart_pending_after_stop = True
+            for button in (self.restart_button, self.start_button, self.preflight_button,
+                           self.parameterize_button, self.resume_current_button, self.back_button):
+                button.setEnabled(False)
+            if mode == "safe":
+                request_stop(self.project_root, scope="workflow", reason="用户结束本次 MD", confirm_force=True)
+                self._workflow_stop_requested = True
+                self.stage_label.setText("正在安全停止：等待 GROMACS 保存检查点…")
+                self._workflow_stop_fallback.start(45_000)
+                self._restart_stop_poll.start()
+            elif mode == "force":
+                self._force_stop_for_restart()
+            else:
+                self._poll_restart_stopped()
+        except Exception as exc:
+            QMessageBox.critical(self, "无法开始重启", str(exc))
+            if self._restart_id:
+                self._cancel_md_restart()
+
+    def _force_stop_for_restart(self) -> None:
+        try:
+            if self._owned_workflow is None and self._restart_processes_alive():
+                raise RuntimeError("未取得当前工作流的进程身份，不能强制结束。")
+            if self._owned_workflow is not None:
+                self._owned_workflow.force()
+            self._restart_actual_mode = "force-after-timeout" if self._restart_actual_mode == "safe" else "force"
+            self._workflow_stop_requested = True
+            self._workflow_stop_fallback.stop()
+            self.stage_label.setText("正在结束当前工作流及其子进程，等待退出确认…")
+            self._restart_stop_poll.start()
+        except Exception as exc:
+            QMessageBox.critical(self, "无法强制结束", str(exc))
+            self._cancel_md_restart()
+
+    def _restart_stop_timeout(self) -> None:
+        if not self._restart_pending_after_stop:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("仍在等待安全停止")
+        box.setText("当前工作流尚未全部退出，请选择后续操作。")
+        wait = box.addButton("继续等待", QMessageBox.AcceptRole)
+        force = box.addButton("强制结束", QMessageBox.DestructiveRole)
+        box.addButton("取消重新设置", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is wait:
+            self._workflow_stop_fallback.start(45_000)
+        elif box.clickedButton() is force:
+            self._force_stop_for_restart()
+        else:
+            self._cancel_md_restart()
+
+    def _poll_restart_stopped(self) -> None:
+        if not self._restart_pending_after_stop:
+            self._restart_stop_poll.stop()
+            return
+        try:
+            if self._restart_processes_alive():
+                return
+            self._restart_stop_poll.stop()
+            self._workflow_stop_fallback.stop()
+            self.progress_timer.stop()
+            self.stop_button.setEnabled(False)
+            checkpoint = any(path.is_file() and path.stat().st_size > 0
+                             for path in self.project_root.glob("09_md/**/md.cpt"))
+            record_restart_stopped(self.project_root, self._restart_id,
+                                   actual_stop_mode=self._restart_actual_mode,
+                                   checkpoint_written=checkpoint)
+            self._restart_pending_after_stop = False
+            retention = self._choose_restart_retention()
+            if retention is None:
+                self._cancel_md_restart()
+                return
+            self._restart_retention = retention
+            self._enter_restart_parameter_mode()
+        except Exception as exc:
+            self._restart_stop_poll.stop()
+            QMessageBox.critical(self, "停止确认失败", str(exc))
+            self._cancel_md_restart()
+
+    def _enter_restart_parameter_mode(self) -> None:
+        if self._restart_old_config is None:
+            raise ValueError("尚未读取原始项目配置")
+        self._restart_editing = True
+        self._restart_displayed = hydrate_restart_controls(self, self._restart_old_config)
+        controls = self._parameter_content.findChildren(QWidget)
+        input_types = (QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLineEdit, QTreeWidget)
+        self._restart_widget_states = [(control, control.isEnabled()) for control in controls if isinstance(control, input_types)]
+        editable = {getattr(self, name) for name in RESTART_FIELDS}
+        editable.update((self.duration_value, self.duration_unit, self.duration_preset, self.advanced_toggle))
+        for control, _enabled in self._restart_widget_states:
+            if control not in editable and not any(control.isAncestorOf(field) for field in editable):
+                control.setEnabled(False)
+            elif control in editable:
+                control.setEnabled(True)
+        self.workflow_tabs.setCurrentIndex(0)
+        self.preflight_button.setEnabled(False)
+        self.parameterize_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.back_button.setEnabled(False)
+        self.resume_current_button.setEnabled(False)
+        self.restart_button.setEnabled(False)
+        self.restart_preview_button.setEnabled(True)
+        self.restart_cancel_button.setEnabled(True)
+        self.restart_preview_button.show()
+        self.restart_cancel_button.show()
+        self.stage_label.setText("旧尝试已停止；修改参数后生成重启预览，或取消重新设置。")
+
+    def _collect_restart_config(self) -> dict:
+        if self._restart_old_config is None:
+            raise ValueError("尚未读取原始项目配置")
+        return restart_proposal(self, self._restart_old_config, self._restart_displayed)
+
+    def _preview_md_restart(self) -> None:
+        if not self._restart_id or self._restart_thread:
+            return
+        try:
+            if self._restart_processes_alive():
+                raise RuntimeError("当前工作流仍在运行")
+            proposed = self._collect_restart_config()
+            worker = RestartWorker(planning={
+                "project_root": self.project_root, "config_path": self.config_path,
+                "old_config": self._restart_old_config, "new_config": proposed,
+                "retention": self._restart_retention, "restart_id": self._restart_id,
+            })
+            self._start_restart_worker(worker, "preview")
+        except Exception as exc:
+            QMessageBox.critical(self, "重启预览失败", str(exc))
+
+    def _start_restart_worker(self, worker, job: str) -> None:
+        self._restart_job = job
+        self._restart_worker_result = None
+        self._restart_worker_error = None
+        self._restart_thread = QThread(self)
+        self._restart_worker = worker
+        worker.moveToThread(self._restart_thread)
+        self._restart_thread.started.connect(worker.run)
+        worker.finished.connect(self._restart_result_ready, Qt.QueuedConnection)
+        worker.failed.connect(self._restart_error_ready, Qt.QueuedConnection)
+        worker.done.connect(self._restart_thread.quit, Qt.QueuedConnection)
+        self._restart_thread.finished.connect(worker.deleteLater)
+        self._restart_thread.finished.connect(self._restart_job_finished)
+        self._parameter_content.setEnabled(False)
+        self.restart_preview_button.setEnabled(False)
+        self.restart_cancel_button.setEnabled(False)
+        self.stage_label.setText("正在核对文件和生成重启预览…" if job == "preview" else "正在提交重启，请等待文件处理完成…")
+        self._restart_thread.start()
+
+    @Slot(object)
+    def _restart_result_ready(self, result) -> None:
+        self._restart_worker_result = result
+
+    @Slot(str)
+    def _restart_error_ready(self, detail: str) -> None:
+        self._restart_worker_error = detail
+
+    @Slot()
+    def _restart_job_finished(self) -> None:
+        thread, job = self._restart_thread, self._restart_job
+        self._restart_thread = None
+        self._restart_worker = None
+        self._restart_job = None
+        thread.deleteLater()
+        self._parameter_content.setEnabled(True)
+        self.restart_preview_button.setEnabled(True)
+        self.restart_cancel_button.setEnabled(True)
+        if self._restart_worker_error:
+            QMessageBox.critical(self, "重启操作失败", self._restart_worker_error)
+            if job == "commit":
+                self._clear_restart_state()
+            return
+        if job == "preview":
+            plan, detail = self._restart_worker_result
+            self._restart_plan = plan
+            if self._confirm_restart_plan(plan, detail):
+                try:
+                    if self._restart_processes_alive():
+                        raise RuntimeError("工作流尚未完全退出")
+                    self._start_restart_worker(RestartWorker(plan=plan), "commit")
+                except Exception as exc:
+                    QMessageBox.critical(self, "无法提交重启", str(exc))
+            return
+        result = self._restart_worker_result
+        self._clear_restart_state()
+        self.log.appendPlainText(f"第 {result.attempt} 次 MD 尝试；从 {result.earliest_stage} 重建。归档：{result.archive_path or '未保留'}")
+        self.attempt_label.setText(f"第 {result.attempt} 次 MD 尝试 · 从 {result.earliest_stage} 开始")
+        if result.pending_cleanup:
+            QMessageBox.warning(self, "旧结果清理待完成", "重启配置已提交；请关闭占用文件的程序后点击从断点继续，以恢复清理。")
+            return
+        self._launch_restart(result.earliest_stage)
+
+    def _confirm_restart_plan(self, plan, detail: str) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("确认重启计划")
+        box.setText(f"从 {plan.earliest_stage} 重新运行。请查看文件清单和复用原因。")
+        box.setDetailedText(detail)
+        confirm = box.addButton("确认重启", QMessageBox.AcceptRole)
+        box.addButton("返回修改", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not confirm:
+            return False
+        if plan.retention != "delete":
+            return True
+        deletion = QMessageBox(self)
+        deletion.setWindowTitle("确认永久删除旧结果")
+        deletion.setText(f"项目：{plan.project_root}\n{detail.splitlines()[-1]}\n提交后永久删除下列旧结果。")
+        deletion.setDetailedText(detail)
+        delete = deletion.addButton("永久删除并重启", QMessageBox.DestructiveRole)
+        deletion.addButton("返回修改", QMessageBox.RejectRole)
+        deletion.exec()
+        return deletion.clickedButton() is delete
+
+    def _launch_restart(self, earliest_stage: str) -> None:
+        if not self.config_path:
+            return
+        self.active_config = load_config(self.config_path)
+        args = [str(ROOT / "md_workflow.py"), "resume", "--config", str(self.config_path)]
+        if earliest_stage != "prepare":
+            args += ["--from", earliest_stage]
+        if not self.active_config.get("free_energy", {}).get("enabled", False):
+            args.append("--skip-free-energy")
+        self._start_workflow_process(args, "full", f"正在从 {earliest_stage} 重新开始…", "\n开始新的 MD 尝试…")
+
+    def _cancel_md_restart(self) -> None:
+        if self._restart_thread:
+            return
+        if self._restart_id and self.project_root:
+            try:
+                cancel_restart_record(self.project_root, self._restart_id, reason="用户取消重新设置")
+            except Exception as exc:
+                QMessageBox.critical(self, "需要恢复重启事务", str(exc))
+                return
+        self._clear_restart_state()
+
+    def _clear_restart_state(self) -> None:
+        self._restart_id = None
+        self._restart_pending_after_stop = False
+        self._restart_retention = None
+        self._restart_old_config = None
+        self._restart_plan = None
+        self._restart_editing = False
+        self._restart_stop_poll.stop()
+        self._workflow_stop_fallback.stop()
+        for control, enabled in self._restart_widget_states:
+            control.setEnabled(enabled)
+        self._restart_widget_states = []
+        self.restart_preview_button.hide()
+        self.restart_cancel_button.hide()
+        running = self.has_active_workflow()
+        self.resume_current_button.setEnabled(not running)
+        self.restart_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+        self.back_button.setEnabled(not running)
+        self.stage_label.setText("当前尝试已停止，可从断点继续或重新设置参数。" if not running else "已取消重新设置；等待工作流停止。")
+
     def _force_stop_workflow_parent(self) -> None:
+        if self._restart_pending_after_stop:
+            self._restart_stop_timeout()
+            return
         if self.process is None or self.process.state() == QProcess.NotRunning:
             return
         self.log.appendPlainText(
@@ -4792,6 +5248,15 @@ class ProjectPage(QWidget):
             )
             return
         if self.process and self.process.state() != QProcess.NotRunning:
+            return
+        if self.external_resume_active or self._restart_id or self._restart_thread:
+            return
+        if self.project_root and not self._ensure_restart_recovered(self.project_root):
+            return
+        try:
+            self.active_config = load_config(self.config_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "无法读取项目配置", str(exc))
             return
         args = [
             str(ROOT / "md_workflow.py"),
@@ -5350,6 +5815,12 @@ class ProjectPage(QWidget):
                 )
             )
         )
+        if self._restart_pending_after_stop:
+            self.process = None
+            self.stop_button.setEnabled(False)
+            self.progress_timer.stop()
+            self._restart_stop_poll.start()
+            return
         self._workflow_stop_fallback.stop()
         self.progress_timer.stop()
         self.process = None
@@ -5459,7 +5930,10 @@ class ProjectPage(QWidget):
 
     def has_active_workflow(self) -> bool:
         return bool(
-            self.external_resume_active
+            self._restart_thread is not None
+            or self._restart_pending_after_stop
+            or (self._owned_workflow and self._owned_workflow.alive())
+            or self.external_resume_active
             or (
                 self.process is not None
                 and self.process.state() != QProcess.NotRunning
@@ -11910,6 +12384,13 @@ class MainWindow(QMainWindow):
         tabs.addTab(analysis_scroll, "分析模块")
         self.environment_page = EnvironmentPage()
         tabs.addTab(self.environment_page, "环境管理")
+        self.console_page = ConsolePage(
+            current_project=lambda: self.project_page.config_path,
+            busy_guard=lambda: self.project_page.has_active_workflow()
+                or self.analysis_page.has_active_work()
+                or bool(self.resume_process and self.resume_process.state() != QProcess.NotRunning),
+        )
+        tabs.addTab(self.console_page, "控制台")
         if open_project:
             tabs.setCurrentIndex(1)
         self.setCentralWidget(tabs)
@@ -11920,6 +12401,16 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(saved_geometry)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self.console_page.has_active_work():
+            event.ignore()
+            QMessageBox.warning(self, '控制台任务仍在运行',
+                                '请等待查询结束；MD/分析请先在控制台安全停止，确认退出后再关闭。')
+            return
+        if self.project_page._restart_id and not self.project_page.has_active_workflow():
+            self.project_page._cancel_md_restart()
+            if self.project_page._restart_id:
+                event.ignore()
+                return
         resume_active = bool(
             self.resume_process is not None
             and self.resume_process.state() != QProcess.NotRunning
@@ -11990,6 +12481,9 @@ class MainWindow(QMainWindow):
             "选择已有项目的 config/project.yaml，从已完成阶段或检查点继续运行。"
         )
         self.resume_button.clicked.connect(self._resume_existing_project)
+        self.restart_existing_button = QPushButton("重新设置已有项目…")
+        self.restart_existing_button.clicked.connect(self._restart_existing_project)
+        self.restart_existing_button.setToolTip("载入旧项目并重新设置参数；选择文件时不会启动 MD。")
         self.resume_scan_button = QPushButton("扫描项目目录…")
         self.resume_scan_button.setToolTip(
             "选择一个上级目录，列出其中所有可继续的旧版/新版 AutoGMX 项目。"
@@ -12004,6 +12498,7 @@ class MainWindow(QMainWindow):
         self.resume_report_button.clicked.connect(self._open_resumed_project_report)
         resume_row = QHBoxLayout()
         resume_row.addWidget(self.resume_button, 2)
+        resume_row.addWidget(self.restart_existing_button, 2)
         resume_row.addWidget(self.resume_scan_button, 1)
         resume_row.addWidget(self.resume_stop_button, 1)
         resume_row.addWidget(self.resume_report_button, 1)
@@ -12096,7 +12591,38 @@ class MainWindow(QMainWindow):
         if accepted and selected:
             self._start_resumed_project(entries[labels.index(selected)].config_path)
 
+    def _restart_existing_project(self) -> None:
+        page = self.project_page
+        if page.has_active_workflow() or page._restart_id:
+            QMessageBox.information(self, "项目处理中", "请先完成当前工作流或取消重新设置。")
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "选择要重新设置的项目配置", host_dialog_start(), "YAML (*.yaml *.yml)",
+        )
+        if not filename:
+            return
+        try:
+            config_path = Path(filename).resolve()
+            config = load_config(config_path)
+            root = Path(config["project"]["output_directory"]).resolve()
+            if not config_path.is_relative_to(root):
+                raise ValueError("配置文件必须位于所选项目目录内")
+            page.project_root, page.config_path, page.active_config = root, config_path, config
+            page._owned_workflow = None
+            page._owned_process_error = None
+            page.input.setText(str(config["project"]["input_structure"]))
+            page.output.setText(str(root))
+            page.restart_button.setEnabled(True)
+            page.resume_current_button.setEnabled(True)
+            self.main_tabs.setCurrentWidget(page)
+            page._begin_md_restart()
+        except Exception as exc:
+            QMessageBox.critical(self, "无法重新设置项目", str(exc))
+
     def _start_resumed_project(self, raw_config_path: Path) -> None:
+        if self.project_page.has_active_workflow() or self.project_page._restart_id:
+            QMessageBox.information(self, "项目处理中", "请先结束当前任务或取消重新设置。")
+            return
         if self.resume_process and self.resume_process.state() != QProcess.NotRunning:
             QMessageBox.information(self, "任务运行中", "请等待当前续跑任务完成。")
             return
@@ -12110,9 +12636,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "项目无法继续", f"无法读取或校验项目配置：\n{exc}")
             return
 
+        if not self.project_page._ensure_restart_recovered(project_root):
+            return
         self.resume_project_root = project_root
         self.resume_config = config
-        clear_stop_request(project_root, "workflow")
+        # Workflow stop requests are cleared atomically by the admitted child.
         self._resume_stop_requested = False
         self._resume_stop_fallback.stop()
         self.resume_started_at = time.monotonic()
@@ -12138,10 +12666,13 @@ class MainWindow(QMainWindow):
             config,
             started_at=self.resume_started_at,
             stop_callback=self._stop_resumed_project,
+            force_stop_callback=self._force_stop_resumed_project_for_restart,
         )
         self.main_tabs.setCurrentWidget(self.project_page)
 
         self.resume_process = QProcess(self)
+        self.project_page._external_resume_process = self.resume_process
+        self.resume_process.started.connect(self.project_page._capture_owned_workflow)
         self.resume_process.setWorkingDirectory(str(ROOT))
         self.resume_process.setProcessChannelMode(QProcess.MergedChannels)
         self.resume_process.readyReadStandardOutput.connect(self._read_resume_output)
@@ -12198,6 +12729,9 @@ class MainWindow(QMainWindow):
                 else None
             ),
         )
+
+    def _force_stop_resumed_project_for_restart(self) -> None:
+        self.project_page._force_stop_for_restart()
 
     def _read_resume_output(self) -> None:
         if not self.resume_process:
@@ -12325,6 +12859,7 @@ class MainWindow(QMainWindow):
         )
 
     def _resume_finished(self, code: int, _status=None) -> None:
+        restart_pending = self.project_page._restart_pending_after_stop
         self._read_resume_output()
         self.resume_timer.stop()
         was_cancelled = bool(
@@ -12347,6 +12882,9 @@ class MainWindow(QMainWindow):
         self.resume_scan_button.setEnabled(True)
         self.resume_stop_button.setEnabled(False)
         project_root = self.resume_project_root
+        if restart_pending:
+            self.resume_status.setText("当前工作流已退出，正在确认子进程并准备重新设置。")
+            return
         if was_cancelled:
             self.resume_progress.setRange(0, 1000)
             self.resume_progress.setFormat("已停止 · 可继续")

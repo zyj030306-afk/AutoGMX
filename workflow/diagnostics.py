@@ -114,8 +114,11 @@ _RULES: list[tuple[str, str, str]] = [
      r"(?=[\s\S]*\bcufft(?:\b|_))"
      r"(?=[\s\S]*\br2c\s+(?:execution\s+fail(?:ed|ure)|transform\s+failed)\b)))",
      "GPU PME 的 cuFFT 执行失败",
-     "从现有 .cpt 继续。AutoGMX 0.6.08 会先显式关闭 CUDA Graphs；"
-     "同类错误持续时改用 GPU 非键计算与 CPU PME/更新。没有有效检查点时不会自动覆盖已有输出。"),
+      "有有效 .cpt 时从检查点继续；AutoGMX 0.6.09 会先显式关闭 CUDA Graphs，"
+      "同类错误持续时改用 GPU 非键计算与 CPU PME/更新。全新启动且尚无任何 mdrun 输出时，"
+      "程序会先归档失败产生的残留文件并安全地从头重试；若已有旧的部分输出而没有 .cpt，"
+      "请点击“结束本次 MD／重新设置参数”，归档旧的 09_md 输出，关闭“正式/续跑 CUDA Graphs”，"
+      "再从已验证的 NPT 复用并重新开始 MD。"),
     (r"LINCS|Particle coordinate is nan|\bnan\b|blowing up|1-4 interaction not",
      "模拟数值不稳定（LINCS / NaN / 体系爆炸）",
       "检查原子重叠、质子化、电荷、缺失参数、时间步与位置限制；先能量最小化再短 NVT，不要用 GPU 报错掩盖结构问题。"),

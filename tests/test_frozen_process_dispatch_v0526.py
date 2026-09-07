@@ -14,6 +14,18 @@ def test_source_process_uses_current_python(monkeypatch) -> None:
     )
 
 
+def test_console_process_dispatch_source_and_frozen(monkeypatch, tmp_path):
+    monkeypatch.setattr(paths, 'is_frozen', lambda: False)
+    _, args = paths.console_process_command(['help'])
+    assert args == ['-u', '-m', 'app.cli', 'console', 'help']
+    monkeypatch.setattr(paths, 'is_frozen', lambda: True)
+    monkeypatch.setattr(paths, '_is_windows', lambda: True)
+    monkeypatch.setattr(paths.sys, 'executable', str(tmp_path / 'AutoGMX.exe'))
+    companion = tmp_path / 'autogmx-cli.exe'
+    companion.write_bytes(b'fixture')
+    assert paths.console_process_command(['help']) == (str(companion), ['console', 'help'])
+
+
 def test_frozen_process_routes_workflow_and_installer_to_console_companion(
     monkeypatch, tmp_path: Path,
 ) -> None:

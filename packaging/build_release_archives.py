@@ -99,6 +99,13 @@ SOURCE_FILES = (
     "MODIFIED_FILES_V0607.md", "PYTHON_TEST_REPORT_V0607.md",
     # 0.6.08 bounded cuFFT production fallback and verified release evidence.
     "MODIFIED_FILES_V0608.md", "PYTHON_TEST_REPORT_V0608.md",
+    "MODIFIED_FILES_V0609.md", "PYTHON_TEST_REPORT_V0609.md",
+    "MODIFIED_FILES_V0610.md", "PYTHON_TEST_REPORT_V0610.md",
+    "app/console.py", "app/gui/console_page.py", "workflow/project_lock.py", "workflow/console_session.py",
+    "docs/superpowers/specs/2026-09-06-autogmx-project-console-design.md",
+    "docs/superpowers/plans/2026-09-06-autogmx-project-console.md",
+    "tests/test_console_commands_v0610.py", "tests/test_console_project_lock_v0610.py",
+    "tests/test_console_runner_stream_v0610.py", "tests/test_console_page_v0610.py",
     "PONYTAIL_AUDIT_V0563.md",
     "CONTINUE_MODIFICATION_PROMPT_V0533.md", "pyproject.toml", "README.md", "requirements-build.txt",
     "requirements.txt", "version.py", "run-autogmx.ps1", "run-autogmx.sh", "visual_installer.py",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import logging
@@ -16,7 +17,11 @@ from .benchmark import apply_benchmark_hardware, benchmark_mdrun, record_benchma
 from .checkpoint import CheckpointStore
 from .config import checkpoint_interval_minutes, time_to_ps
 from .errors import CommandExecutionError, ValidationError, WorkflowCancelled
-from .mdrun_recovery import is_cufft_execution_failure, plan_cufft_fallbacks
+from .mdrun_recovery import (
+    is_cufft_execution_failure,
+    plan_cufft_fallbacks,
+    plan_cufft_startup_fallbacks,
+)
 from .quality_control import (
     append_equilibration_quality, inspect_stage, write_equilibration_diagnostics,
     write_quality_report,
@@ -303,7 +308,15 @@ def _mdrun_environment(config: Mapping[str, Any], stem: str) -> dict[str, str]:
             )
     if values.get("cuda_graphs", False):
         LOG.info("%s", reason)
-    return mdrun_environment(values, dynamics=True) if enabled else {}
+    if enabled:
+        return mdrun_environment(values, dynamics=True)
+    # A parent shell may export GMX_CUDA_GRAPH=1 globally.  An omitted
+    # override would silently re-enable the experimental path even when the
+    # project setting or the runtime capability gate disabled it.
+    if str(os.environ.get("GMX_CUDA_GRAPH", "")).strip() == "1":
+        LOG.info("正式/续跑 CUDA Graphs 未启用，覆盖继承的 GMX_CUDA_GRAPH=1 为 0")
+        return {"GMX_CUDA_GRAPH": "0"}
+    return {}
 
 
 @dataclass(frozen=True)
@@ -315,6 +328,10 @@ class MdrunInvocation:
     required_inputs: tuple[Path, ...]
     expected_outputs: tuple[Path, ...]
     environment: tuple[tuple[str, str], ...] = ()
+    # True only when no mdrun output existed before this invocation was built.
+    # It gates the from-start cuFFT retry so an old partial run is never
+    # silently restarted or overwritten.
+    startup_clean: bool = False
 
 
 def _production_parallel_jobs(config: Mapping[str, Any], replicas: int) -> int:
@@ -333,6 +350,74 @@ def _execute_mdrun(runner: CommandRunner, item: MdrunInvocation) -> None:
         expected_outputs=list(item.expected_outputs),
         env=dict(item.environment),
     )
+
+
+def _deffnm_stem(command: Sequence[str]) -> str | None:
+    values = [str(part) for part in command]
+    try:
+        index = values.index("-deffnm")
+    except ValueError:
+        return None
+    if index + 1 >= len(values):
+        return None
+    stem = values[index + 1].strip()
+    if not stem or Path(stem).name != stem or Path(stem).is_absolute():
+        return None
+    return stem
+
+
+def _archive_cufft_startup_outputs(
+    runner: CommandRunner, item: MdrunInvocation,
+) -> Path | None:
+    """Move partial first-run outputs aside before a from-start retry."""
+    if bool(getattr(runner, "dry_run", False)):
+        return None
+    stem = _deffnm_stem(item.command)
+    if stem is None:
+        raise ValidationError(
+            "cuFFT 从头重试需要一个当前工作目录内的简单 -deffnm 文件名"
+        )
+    candidates: set[Path] = {
+        Path(path) for path in item.expected_outputs if Path(path).is_file()
+    }
+    for suffix in ("gro", "edr", "log", "xtc", "trr", "cpt", "mdp"):
+        path = item.cwd / f"{stem}.{suffix}"
+        if path.is_file():
+            candidates.add(path)
+    previous = item.cwd / f"{stem}_prev.cpt"
+    if previous.is_file():
+        candidates.add(previous)
+    for path in item.cwd.glob(f"{stem}.part*"):
+        if path.is_file():
+            candidates.add(path)
+    if not candidates:
+        return None
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    archive_dir = item.cwd / f".{stem}.cufft_startup_failed_{stamp}"
+    archive_dir.mkdir(parents=False, exist_ok=False)
+    moved: list[str] = []
+    try:
+        for source in sorted(candidates, key=lambda path: str(path)):
+            if source.parent != item.cwd or not source.is_file():
+                continue
+            destination = archive_dir / source.name
+            shutil.move(str(source), str(destination))
+            moved.append(source.name)
+        (archive_dir / "manifest.json").write_text(
+            json.dumps({
+                "reason": "cuFFT startup failure; preserved before safe from-start retry",
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "files": moved,
+            }, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise ValidationError(
+            f"无法归档 cuFFT 失败后的部分输出，已停止重试：{archive_dir}"
+        ) from exc
+    LOG.warning("已将 cuFFT 从头重试前的部分输出归档到 %s", archive_dir)
+    return archive_dir
 
 
 def _execute_mdrun_with_cufft_fallback(
@@ -359,6 +444,13 @@ def _execute_mdrun_with_cufft_fallback(
         dict(item.environment),
         inherited_environment=os.environ,
     )
+    if not plans and item.startup_clean:
+        plans = plan_cufft_startup_fallbacks(
+            item.command,
+            item.cwd,
+            dict(item.environment),
+            inherited_environment=os.environ,
+        )
     if not plans:
         raise CommandExecutionError(
             f"{error}\nAutoGMX 未自动重试：{item.cwd} 中没有非空的安全续跑检查点。"
@@ -375,10 +467,15 @@ def _execute_mdrun_with_cufft_fallback(
             plan.checkpoint,
         )
         try:
+            if plan.archive_before_run:
+                _archive_cufft_startup_outputs(runner, item)
+            required_inputs = list(item.required_inputs)
+            if plan.checkpoint is not None:
+                required_inputs.append(plan.checkpoint)
             runner.run(
                 list(plan.command),
                 cwd=item.cwd,
-                required_inputs=[*item.required_inputs, plan.checkpoint],
+                required_inputs=required_inputs,
                 expected_outputs=list(item.expected_outputs),
                 env=dict(plan.environment),
             )
@@ -1120,6 +1217,7 @@ def run_simulations(
                 required_inputs=tuple([tpr] + ([resume_cpt] if resume_cpt else [])),
                 expected_outputs=tuple(mdrun_expected),
                 environment=tuple(_mdrun_environment(stage_config, stem).items()),
+                startup_clean=(resume_cpt is None and not partial_outputs),
             )
             parallel_jobs = (
                 _production_parallel_jobs(stage_config, replicas)

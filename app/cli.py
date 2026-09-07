@@ -11,10 +11,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="autogmx", description="AutoGMX GROMACS MD Studio")
     parser.add_argument(
         "command", nargs="?", default="gui",
-        choices=["gui", "install", "installer", "workflow", "verify", "analyze"],
+        choices=["gui", "install", "installer", "workflow", "verify", "analyze", "console"],
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(args)
+    if parsed.command == "console":
+        from .console import main as console_main
+        return console_main(parsed.arguments)
     if parsed.command == "gui":
         from .main import main as gui_main
         return gui_main(parsed.arguments)

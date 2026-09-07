@@ -763,7 +763,10 @@ def create_runtime(
     environment_override: Mapping[str, Any] | None = None,
 ) -> tuple[Path, CommandRunner, CheckpointStore, dict[str, Any]]:
     """Initialize logging, runner, checkpoints and dependency metadata."""
+    from .md_restart import assert_restart_ready
+
     root = project_root(config)
+    assert_restart_ready(root)
     initialize_directories(root)
     runner = CommandRunner(
         root / "logs",

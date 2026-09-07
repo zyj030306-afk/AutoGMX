@@ -2,7 +2,16 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前版本为 **0.6.06**。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> 当前版本为 **0.6.10**（2026-09-07 整合版，含界面文字换行修复）。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+
+## 0.6.10 整合版
+
+- 下载完整包：[AutoGMX-Source-v0.6.10.zip](https://github.com/zyj030306-afk/AutoGMX/blob/main/releases/v0.6.10/AutoGMX-Source-v0.6.10.zip)。包内已经包含文字换行修复，不需要再打补丁。
+- [本版改动与验证记录](docs/releases/v0.6.10.md)；[SHA-256 校验文件](https://github.com/zyj030306-afk/AutoGMX/blob/main/releases/v0.6.10/AutoGMX-Source-v0.6.10.zip.sha256)。私有仓库下载需要登录授权账号。
+- 独立项目控制台：GUI/CLI 共用白名单命令、实时输出、项目运行互斥和安全停止。
+- 运行状态文字自动换行，长摘要可纵向滚动；安全停止／重新设置参数按钮保持可见，日志独立滚动。
+- 保留可审计的 MD 重新设置参数、旧结果归档和 cuFFT 安全降级流程；不改变本次界面修复之前的科学参数及分析算法。
+- 请在当前 MD 结束后关闭旧程序，再解压至独立目录使用；不要在运行期间覆盖程序或移动项目。
 
 ## 0.6.06 PDB 常见原子记录自动修复
 
@@ -780,3 +789,16 @@ python install.py install --mode auto --prefix "D:\AutoGMX-runtime" --gromacs-pr
 - **Micromamba 模式**：GROMACS 与其科学依赖安装在所选隔离环境目录中。
 - **源码模式**：所选路径直接作为 `CMAKE_INSTALL_PREFIX`。
 - **existing/system/docker 模式**：不会移动外部或系统管理的 GROMACS；所选目录仅记录在计划中或被忽略。
+
+## 项目控制台（0.6.10）
+
+PowerShell 可调用 AutoGMX 专用控制台（不是任意系统终端）：
+
+```powershell
+autogmx console --config "D:\my project\config\project.yaml" status
+autogmx console --config "D:\my project\config\project.yaml" logs --tail 100
+autogmx console --config "D:\my project\config\project.yaml" run --from md --to md
+autogmx console --config "D:\my project\config\project.yaml" stop
+```
+
+GUI 的“控制台”标签页提供同样的项目级命令和实时输出。`stop` 只表示安全停止请求已发送；请用 `status` 查询退出情况。

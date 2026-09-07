@@ -136,6 +136,90 @@ def test_runtime_and_installer_panels_are_mouse_resizable() -> None:
     app.processEvents()
 
 
+def test_runtime_telemetry_long_text_wraps_inside_scrollable_panel(tmp_path, monkeypatch) -> None:
+    from PySide6.QtCore import QPoint, QSettings
+    from PySide6.QtGui import QTextOption
+    from app.gui.theme import apply_theme
+
+    app = _app()
+    old_font, old_palette, old_stylesheet = app.font(), app.palette(), app.styleSheet()
+    apply_theme(app)
+    # Rendering tests must not restore or overwrite the user's splitter settings.
+    monkeypatch.setattr(gui, "QSettings", lambda *_: QSettings(
+        str(tmp_path / "layout.ini"), QSettings.IniFormat,
+    ))
+    page = gui.ProjectPage()
+    long_text = (
+        "当前阶段：生产期 MD；Step 1,923,000/50,000,000；动力学 6.88%；"
+        "CUDA GPU offload 已由 mdrun 日志确认（GPU=短程非键合；CPU=坐标更新/约束）；"
+        "工作目录：F:/gromacsWin/autogmx/1/AutoGMX-Source-v0.6.10-optimized-auto-all-environments/"
+        "AutoGMX-Source-v0.6.10/md_project/09_md；输出与诊断文件保留。"
+    )
+    try:
+        # The run tab must be visible: hidden QLabel geometry is stale.
+        page.workflow_tabs.setCurrentIndex(1)
+        page.show()
+        page.run_splitter.setSizes([390, 380])
+        labels = (page.stage_label, page.physical_time_label, page.wall_time_label,
+                  page.resource_usage_label, page.benchmark_status_label)
+        for label in labels:
+            label.setText(long_text)
+        page.log.setPlainText("\n".join(long_text for _ in range(100)))
+        scroll = page.telemetry_scroll
+        for width, height in ((1160, 900), (1024, 768), (1440, 900), (1160, 900)):
+            page.resize(width, height)
+            for _ in range(5):
+                app.processEvents()
+            assert scroll.isVisible()
+            assert page.width() == width  # no off-screen minimum-width expansion
+            assert scroll.horizontalScrollBar().maximum() == 0
+            for label in labels:
+                assert label.wordWrap()
+                assert label.height() >= label.heightForWidth(label.width())
+
+        # Changing text and font at runtime must also trigger native reflow.
+        font = page.benchmark_status_label.font()
+        font.setPointSize(14)
+        page.benchmark_status_label.setFont(font)
+        page.benchmark_status_label.setText(long_text * 8)
+        for _ in range(5):
+            app.processEvents()
+        assert page.benchmark_status_label.height() >= page.benchmark_status_label.heightForWidth(
+            page.benchmark_status_label.width(),
+        )
+        assert scroll.verticalScrollBar().maximum() > 0
+        log_bar = page.log.verticalScrollBar()
+        log_bar.setValue(10)
+        for value in (0, scroll.verticalScrollBar().maximum()):
+            scroll.verticalScrollBar().setValue(value)
+            app.processEvents()
+            assert log_bar.value() == 10
+            for button in (page.stop_button, page.restart_button, page.open_report_button):
+                assert button.isVisible() and not scroll.isAncestorOf(button)
+                assert page.rect().contains(button.mapTo(page, QPoint(0, 0)))
+                assert page.rect().contains(button.mapTo(page, button.rect().bottomRight()))
+                assert button.width() >= button.sizeHint().width()
+        assert page.log.lineWrapMode() == gui.QPlainTextEdit.WidgetWidth
+        assert page.log.wordWrapMode() == QTextOption.WrapAtWordBoundaryOrAnywhere
+        assert page.log.maximumBlockCount() == 2000
+
+        # Replacing a long diagnostic with a short one removes stale height.
+        old_height = scroll.widget().height()
+        for label in labels:
+            label.setText("运行中")
+        for _ in range(5):
+            app.processEvents()
+        assert scroll.widget().height() < old_height
+        assert page.wall_time_label.minimumHeight() >= 34
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+        app.setFont(old_font)
+        app.setPalette(old_palette)
+        app.setStyleSheet(old_stylesheet)
+
+
 def test_runtime_eta_stays_visible_and_keeps_last_valid_value(tmp_path) -> None:
     app = _app()
     page = gui.ProjectPage()
@@ -317,7 +401,8 @@ def test_home_resume_launcher_switches_to_md_dashboard(tmp_path, monkeypatch) ->
             self.finished = Signal()
             self.errorOccurred = Signal()
             self._state = self.NotRunning
-            self.started: tuple[str, list[str]] | None = None
+            self.started = Signal()
+            self.command: tuple[str, list[str]] | None = None
 
         def setWorkingDirectory(self, _path: str) -> None:  # noqa: N802 - Qt API
             pass
@@ -326,7 +411,7 @@ def test_home_resume_launcher_switches_to_md_dashboard(tmp_path, monkeypatch) ->
             pass
 
         def start(self, program: str, arguments: list[str]) -> None:
-            self.started = (program, arguments)
+            self.command = (program, arguments)
             self._state = self.Running
 
         def state(self):
@@ -341,7 +426,7 @@ def test_home_resume_launcher_switches_to_md_dashboard(tmp_path, monkeypatch) ->
     assert window.project_page.workflow_tabs.currentIndex() == 1
     assert window.project_page.external_resume_active
     assert window.resume_process is not None
-    assert window.resume_process.started is not None
+    assert window.resume_process.command is not None
 
     window.resume_timer.stop()
     monkeypatch.setattr(window.project_page, "_update_progress", lambda: None)

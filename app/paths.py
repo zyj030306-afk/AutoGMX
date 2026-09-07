@@ -55,6 +55,17 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def console_process_command(arguments: list[str]) -> tuple[str, list[str]]:
+    """Launch the same project console CLI from source/pythonw or a frozen GUI."""
+    if not is_frozen():
+        return sys.executable, ['-u', '-m', 'app.cli', 'console', *arguments]
+    cli = Path(sys.executable).resolve().with_name(
+        'autogmx-cli.exe' if _is_windows() else 'autogmx-cli')
+    if not cli.is_file():
+        raise FileNotFoundError(f'AutoGMX console companion is missing: {cli}')
+    return str(cli), ['console', *arguments]
+
+
 def program_dir() -> Path:
     """Directory of the installed program (EXE dir when frozen, else source root)."""
     if is_frozen():

@@ -6,7 +6,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 
 CANONICAL_STAGE_STATES = {
@@ -19,6 +19,69 @@ STATE_ALIASES = {
     "waiting-user": "blocked",
 }
 VALID_STAGE_STATES = CANONICAL_STAGE_STATES | set(STATE_ALIASES)
+
+
+def _write_stage_status_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Persist legacy stage status without exposing a partially-written JSON file."""
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def mark_stages_stale(
+    project_root: Path,
+    stages: Collection[str],
+    replicas: Collection[int],
+    *,
+    detail: str,
+) -> Path | None:
+    """Mark only selected legacy stage/replica records stale.
+
+    Corrupt state is deliberately surfaced to the caller so restart recovery
+    cannot proceed on an untrusted state snapshot.  Missing records are never
+    manufactured by invalidation.
+    """
+    path = Path(project_root) / "stage_status.json"
+    if not path.is_file():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("schema_version", 1) != 1:
+        raise ValueError("Unsupported or invalid stage_status.json schema")
+    records = payload.get("stages")
+    if not isinstance(records, dict):
+        raise ValueError("stage_status.json stages must be an object")
+
+    selected = {(str(stage), int(replica)) for stage in stages for replica in replicas}
+    now = datetime.now(timezone.utc).isoformat()
+    changed = False
+    for key, raw in records.items():
+        if not isinstance(raw, dict):
+            raise ValueError(f"Invalid stage status record: {key}")
+        try:
+            identity = (str(raw["stage"]), int(raw["replica"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid stage status identity: {key}") from exc
+        if raw.get("status") not in VALID_STAGE_STATES:
+            raise ValueError(f"Invalid stage status value: {key}")
+        if identity not in selected:
+            continue
+        record = {**raw, "status": "stale", "detail": str(detail)}
+        # Stale file lists are evidence for the superseded attempt and must not
+        # be mistaken for outputs of the new run.
+        for field in ("files", "finished_at_utc", "started_at_utc", "progress"):
+            record.pop(field, None)
+        if record == raw:
+            continue
+        record["updated_at_utc"] = now
+        records[key] = record
+        changed = True
+
+    if changed:
+        payload["updated_at_utc"] = now
+        _write_stage_status_atomic(path, payload)
+    return path
 
 
 def update_stage_status(
@@ -60,9 +123,7 @@ def update_stage_status(
         record["files"] = list(files)
     payload["stages"][key] = record
     payload["updated_at_utc"] = now
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    _write_stage_status_atomic(path, payload)
     workflow_state = Path(project_root) / "workflow_state.json"
     if workflow_state.is_file():
         try:
@@ -122,11 +183,7 @@ def settle_active_stages(
     if not changed:
         return path
     payload["updated_at_utc"] = now
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    _write_stage_status_atomic(path, payload)
     workflow_state = Path(project_root) / "workflow_state.json"
     if workflow_state.is_file():
         try:

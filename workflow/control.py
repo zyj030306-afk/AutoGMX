@@ -25,6 +25,7 @@ def request_stop(
     *,
     scope: str = "workflow",
     reason: str = "用户从图形界面请求安全停止",
+    confirm_force: bool = False,
 ) -> Path:
     """Atomically request a cooperative stop without killing the child process."""
     path = stop_request_path(root, scope)
@@ -36,6 +37,8 @@ def request_stop(
         "reason": reason,
         "status": "REQUESTED",
     }
+    if confirm_force:
+        payload["confirm_force"] = True
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False),
@@ -66,4 +69,3 @@ def read_stop_request(path: Path | None) -> dict[str, Any] | None:
 
 def stop_requested(path: Path | None) -> bool:
     return read_stop_request(path) is not None
-

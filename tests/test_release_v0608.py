@@ -28,33 +28,34 @@ REQUIRED_V0608_PATHS = {
 }
 
 
-def test_v0608_release_identity_is_exact_and_synchronized() -> None:
+def test_v0608_release_identity_is_synchronized_under_newer_release() -> None:
     version = importlib.import_module("version")
     app = importlib.import_module("app")
     workflow = importlib.import_module("workflow")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-    assert version.__version__ == "0.6.08"
-    assert app.__version__ == "0.6.08"
-    assert workflow.__version__ == "0.6.08"
-    assert project["project"]["version"] == "0.6.08"
+    current = version.__version__
+    assert tuple(int(part) for part in current.split(".")) >= (0, 6, 8)
+    assert app.__version__ == current
+    assert workflow.__version__ == current
+    assert project["project"]["version"] == current
     for relative in ("app/__init__.py", "workflow/__init__.py"):
         source = (ROOT / relative).read_text(encoding="utf-8")
         assert re.findall(
             r'^\s+__version__\s*=\s*"([^"]+)"\s*$', source, flags=re.MULTILINE,
-        ) == ["0.6.08"]
+        ) == [current]
 
     installer_iss = (ROOT / "packaging/installer.iss").read_text(encoding="utf-8")
     assert re.findall(
         r'^#define AppVersion "([^"]+)"$', installer_iss, flags=re.MULTILINE,
-    ) == ["0.6.08"]
-    assert "ISCC.exe /DAppVersion=0.6.08 packaging\\installer.iss" in installer_iss
+    ) == [current]
+    assert f"ISCC.exe /DAppVersion={current} packaging\\installer.iss" in installer_iss
 
     installer_nsi = (ROOT / "packaging/installer.nsi").read_text(encoding="utf-8")
     assert re.findall(
         r'^!define APP_VERSION "([^"]+)"$', installer_nsi, flags=re.MULTILINE,
-    ) == ["0.6.08"]
-    assert "makensis /DAPP_VERSION=0.6.08 packaging\\installer.nsi" in installer_nsi
+    ) == [current]
+    assert f"makensis /DAPP_VERSION={current} packaging\\installer.nsi" in installer_nsi
 
 
 def test_v0608_release_evidence_exists_and_is_packaged() -> None:

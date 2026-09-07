@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "product": "AutoGMX reviewed source",
-  "version": "0.6.08",
-  "created_utc": "2026-09-04T08:29:28.510729+00:00",
+  "version": "0.6.10",
+  "created_utc": "2026-09-07T01:05:50.268693+00:00",
   "files": [
     {
       "path": ".github/workflows/python-compatibility.yml",
@@ -177,12 +177,17 @@
     {
       "path": "app/__init__.py",
       "size": 238,
-      "sha256": "72e41963a79c342ebe8b33e0a5814a036081a3c33c85c98b87c3f42180f0d740"
+      "sha256": "a8193df0e49ed84cd466136e7e8bcc5f6f016164c1130aaf6a5405b7f0d9fcb7"
     },
     {
       "path": "app/cli.py",
-      "size": 1412,
-      "sha256": "4960fa12352803946179f9254efba8b649253da0de376d679217d8b8e18ae75f"
+      "size": 1555,
+      "sha256": "a9eda815c1d2b220cc1658c83fcbb18630fa1370ecb72e38bbcf523e7a64fb65"
+    },
+    {
+      "path": "app/console.py",
+      "size": 9311,
+      "sha256": "e81f7a137db9966bf27931ae399a5e9d04ecb5a489ffb8f23c70392bb19a357d"
     },
     {
       "path": "app/gui/__init__.py",
@@ -193,6 +198,11 @@
       "path": "app/gui/analysis_dataset_panel.py",
       "size": 13972,
       "sha256": "b56fdcf8557218480c6043ae90c8c3c1b8483b710afe119d8cda5d6c75def470"
+    },
+    {
+      "path": "app/gui/console_page.py",
+      "size": 13919,
+      "sha256": "f74d1c3a85a352a731985c75b578f9fcde52e7ea870abf65cb3fb9893427e888"
     },
     {
       "path": "app/gui/explicit_buffer_panel.py",
@@ -211,8 +221,8 @@
     },
     {
       "path": "app/gui/main_window.py",
-      "size": 583663,
-      "sha256": "0ed833291bf097c91fa869afa030cbfb1f8b957a7526c034b24de17beea703e4"
+      "size": 611449,
+      "sha256": "22268aee5daeab53d6f58ea86b114167d89d6dd71cf0a72fa8763ba3d324f564"
     },
     {
       "path": "app/gui/phosphate_buffer_panel.py",
@@ -223,6 +233,11 @@
       "path": "app/gui/residue_focus.py",
       "size": 22016,
       "sha256": "7013ebaea653516a9394b48c4065dfc9df643fb1b74feb1348692b2b67892513"
+    },
+    {
+      "path": "app/gui/restart_support.py",
+      "size": 12933,
+      "sha256": "d472bf978af95211edb8c95248a687dd9f5cbae3a9098847cbbb25df94810741"
     },
     {
       "path": "app/gui/theme.py",
@@ -246,8 +261,8 @@
     },
     {
       "path": "app/paths.py",
-      "size": 3745,
-      "sha256": "90a5ab3bc357dc92b61575931f6eafb944444c154a938b0264e010c11a803b9c"
+      "size": 4274,
+      "sha256": "617d4b97a7b67f51c3f4efa996ad362f9c5add9bfdec7854066ac4e1773d8608"
     },
     {
       "path": "AutoGMX.bat",
@@ -383,6 +398,16 @@
       "path": "Dockerfile",
       "size": 555,
       "sha256": "d05b647da1a1bec3243fe62226552a268ad30b27a4c6d2305f917562b663220d"
+    },
+    {
+      "path": "docs/gui-text-wrap-20260906.md",
+      "size": 2307,
+      "sha256": "77a5e358e69369d07294764abb3b6801cf3da209ba41d5e3216201c4470582eb"
+    },
+    {
+      "path": "docs/releases/v0.6.10.md",
+      "size": 3586,
+      "sha256": "91c823044dd079c9574c7e5d352717089a9bf85b1abc6483b2bb0979080b08b2"
     },
     {
       "path": "docs/superpowers/plans/2026-07-26-autogmx-md-state-machine-implementation.md",
@@ -570,9 +595,24 @@
       "sha256": "0d53c5c41fd2e8ba1d038bbe2ddd9503ba29826a85e74d613594eb14baf9467e"
     },
     {
+      "path": "docs/superpowers/plans/2026-09-04-transactional-md-restart.md",
+      "size": 55797,
+      "sha256": "665e96c1bdf2c17566b0dcd13e20b6b92a76ae739baa5e2ffa912f4594f594b4"
+    },
+    {
       "path": "docs/superpowers/plans/2026-09-04-v0608-cufft-fallback.md",
       "size": 26294,
       "sha256": "6c02a633e49dbd971d40f749796d5efc65c7275ac2695f491d3a0a7853c5e668"
+    },
+    {
+      "path": "docs/superpowers/plans/2026-09-06-autogmx-project-console.md",
+      "size": 8327,
+      "sha256": "089feab0101461182d849a1d68012438a0d7301fdb2266e8cc164a8722909354"
+    },
+    {
+      "path": "docs/superpowers/plans/2026-09-06-telemetry-wrap.md",
+      "size": 1372,
+      "sha256": "81bdd94aa25ed3c88a0747e8783f022962a042609d154c1dfad1bb6909eb2f70"
     },
     {
       "path": "docs/superpowers/specs/2026-07-26-autogmx-md-state-machine-design.md",
@@ -733,6 +773,16 @@
       "path": "docs/superpowers/specs/2026-09-03-v0608-cufft-fallback-design.md",
       "size": 5669,
       "sha256": "d4f768348ac3f475b1d126d0a065fd400892d9b5fe6adfa26d587814fbc480de"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-09-04-transactional-md-restart-design.md",
+      "size": 13851,
+      "sha256": "c5a7a0107e131e8ac181b57b72e48dffec1351759c1a313bcc94d8e8cc79d15a"
+    },
+    {
+      "path": "docs/superpowers/specs/2026-09-06-autogmx-project-console-design.md",
+      "size": 13023,
+      "sha256": "7e2756f929d51223ceeeaa8f4dd578a8803c16bceb50198f33a895366f4591b8"
     },
     {
       "path": "environment/__init__.py",
@@ -986,8 +1036,8 @@
     },
     {
       "path": "md_workflow.py",
-      "size": 43417,
-      "sha256": "5153182effdcc19f75ab8229d3fdbdfdc75bf0dac946a96cdeedcd8811cfc4e9"
+      "size": 44516,
+      "sha256": "8a7f7822a00575c5e9bdd9ada28323d8ec9c6c0f7f2b34000a7da800a5eb71a6"
     },
     {
       "path": "MD_WORKFLOW_GUIDE.md",
@@ -996,8 +1046,8 @@
     },
     {
       "path": "MODIFICATION_NOTES.md",
-      "size": 152730,
-      "sha256": "39c61591c6e9abbbf8ba4ca427c02951828dd482b6f80b20d9c83f1e21257d74"
+      "size": 155566,
+      "sha256": "6b5c13da724dc342305aa5b54be3034e59e4d868b7d82cd717ecdb627c30e797"
     },
     {
       "path": "MODIFIED_FILES_V0570.md",
@@ -1195,9 +1245,19 @@
       "sha256": "c285e5132ae96108df6de0cd638fbd7b681b171bd03b69ec7e79c3109ea75f55"
     },
     {
+      "path": "MODIFIED_FILES_V0609.md",
+      "size": 2788,
+      "sha256": "cad2da8c0bae8c1a962aff79444a62582deee4fa08f80e676d46d757f90f12d8"
+    },
+    {
+      "path": "MODIFIED_FILES_V0610.md",
+      "size": 809,
+      "sha256": "b9645debfd149d2676a5b1ddb41b448303c44c8911edc2a8ff70e36c208b84ee"
+    },
+    {
       "path": "packaging/autogmx.spec",
-      "size": 3661,
-      "sha256": "f7d618d43a3aa444c58998f3e9da256632509d4a8c59eabf560a7ec9626d024f"
+      "size": 3708,
+      "sha256": "74878e6e3874e2f0fee71c2a8a885159da593ae7c51de0bb3efacbd7a258edd0"
     },
     {
       "path": "packaging/build-offline-installer.ps1",
@@ -1216,8 +1276,8 @@
     },
     {
       "path": "packaging/build_release_archives.py",
-      "size": 14983,
-      "sha256": "f73b515756cfaa12c7641befcb214d417299e3e71bd2577d5c76b4a4f91e95b2"
+      "size": 15531,
+      "sha256": "df3eebfe3ac6010a6d8cd3e55ab0235315d8209336f5ae29541b60dba7d6846a"
     },
     {
       "path": "packaging/build_windows.ps1",
@@ -1252,12 +1312,12 @@
     {
       "path": "packaging/installer.iss",
       "size": 5412,
-      "sha256": "b5ee31e824a4f0c8ffaeb1900891562378eee52e94ff7943db60cd0c03ee713d"
+      "sha256": "a3ec7d412949173b0d18b70a69dcdd6ce936bc4f049e6f876b23dbb779a296a0"
     },
     {
       "path": "packaging/installer.nsi",
       "size": 5272,
-      "sha256": "8b963e90a978a0ba27204e6fbd27f6323ca0392112b516bfb57c8fb628730d6f"
+      "sha256": "b165d832abcfa4f1080449a0728c0940dcf7732b1928d11a5f241a07a0dff957"
     },
     {
       "path": "packaging/verify-installer.ps1",
@@ -1276,8 +1336,8 @@
     },
     {
       "path": "pyproject.toml",
-      "size": 1219,
-      "sha256": "a74f7406660cabd3d95d4f6a05d7c1646baedec4e909c8680dc50782e0655c91"
+      "size": 1234,
+      "sha256": "f513044025ec8dc8af2cd4d9d263541162aeb37113d56b996e2c8df3c99f4695"
     },
     {
       "path": "PYTHON_BOOTSTRAP_FIX.md",
@@ -1480,9 +1540,19 @@
       "sha256": "7b85ce2ba3e16f17c4a1bed58c373b3505b1ec00fdb631c71d011680309eb4de"
     },
     {
+      "path": "PYTHON_TEST_REPORT_V0609.md",
+      "size": 1933,
+      "sha256": "88bc5aa7623311b8192bfbd4953664261d1de26074f4476af58aa809d0ac5697"
+    },
+    {
+      "path": "PYTHON_TEST_REPORT_V0610.md",
+      "size": 1854,
+      "sha256": "a034a8bee370d66089b73bc35d84cc991069a330d569f9d34eff48b33e637b8b"
+    },
+    {
       "path": "README.md",
-      "size": 82204,
-      "sha256": "abc9b350d536f291eade4e9b57f068aa9a6c795f0b513909b9d2ceda9f5a43b9"
+      "size": 83851,
+      "sha256": "d9e00382d3625a993d721832885c3b94d42cd3bfd6b26ad89b6f4846464d4c60"
     },
     {
       "path": "requirements-build.txt",
@@ -1720,14 +1790,34 @@
       "sha256": "1756fda35a5dbd6f95bac38ba4d4d73a15f3b9754b5ee427426471a01d806fdb"
     },
     {
+      "path": "tests/test_console_commands_v0610.py",
+      "size": 5799,
+      "sha256": "ec30632e3c9590c8a5020adefebc5fb4bc848ceff0bd8d62fb2029ad46ab752d"
+    },
+    {
+      "path": "tests/test_console_page_v0610.py",
+      "size": 6886,
+      "sha256": "543f8b1e64896b65dcb8e6d80c55879015dbe7f01ab176ad541f35c2782a7630"
+    },
+    {
+      "path": "tests/test_console_project_lock_v0610.py",
+      "size": 2717,
+      "sha256": "01f59ccae46c1d948588c4037f612c427105c58964638bba34a73ec5546ecedd"
+    },
+    {
+      "path": "tests/test_console_runner_stream_v0610.py",
+      "size": 2776,
+      "sha256": "12ecf212acabd539bc9225237c2b4789b18dc43121322c9fd5bc0da09e76b190"
+    },
+    {
       "path": "tests/test_deploy_layer_v055.py",
       "size": 2567,
       "sha256": "1528e74e895aa40064fcfc5044efcef1bc9d1ba11aec95aaebb845e0da23ac33"
     },
     {
       "path": "tests/test_diagnostics_and_discovery_v055.py",
-      "size": 10064,
-      "sha256": "bdf39ace5620ffe764fb5fe373b315ae1ba535e2537cc8b9b63d0236db6be2f9"
+      "size": 10401,
+      "sha256": "c40d4bd5e39cd3640ea84a1748b67ea0d9da38bcef5b200cdb4427647f277fdc"
     },
     {
       "path": "tests/test_energy_landscape_v055.py",
@@ -1766,8 +1856,8 @@
     },
     {
       "path": "tests/test_frozen_process_dispatch_v0526.py",
-      "size": 1660,
-      "sha256": "dbbc929616ee5c7501dc718b37f6a912a1852f6de01f79db055b1808590154e3"
+      "size": 2286,
+      "sha256": "4b27f582435142fac5441506e2a4539aa24a1146ff8494927eef0cc37475eb28"
     },
     {
       "path": "tests/test_gpu_autotuning_v0585.py",
@@ -1945,6 +2035,36 @@
       "sha256": "b93f13d2a541da809678c32e6fd43305d133ab19d5fe9f6c003ec1c495027d4c"
     },
     {
+      "path": "tests/test_md_restart_gui_v0609.py",
+      "size": 11142,
+      "sha256": "87a5788902a35a2eafbd4688e1e8daf1c26a82cfccab824da526463c3c10cee6"
+    },
+    {
+      "path": "tests/test_md_restart_integration_v0609.py",
+      "size": 4648,
+      "sha256": "2d5edea1281d936ffd6606df6559fcc3dda50a1461355c8198d2512f83496c9c"
+    },
+    {
+      "path": "tests/test_md_restart_planning_v0609.py",
+      "size": 34658,
+      "sha256": "ac8ddef8f9c0672e86e996c1ef77f82ca10657ef446e947f5b2feb6eaa6f40b4"
+    },
+    {
+      "path": "tests/test_md_restart_preparation_v0609.py",
+      "size": 4475,
+      "sha256": "e81b66fe151c58d2c018c18c58c593d0e2c963d0b99c7d12801d34f01962af7a"
+    },
+    {
+      "path": "tests/test_md_restart_state_v0609.py",
+      "size": 8522,
+      "sha256": "a399417f830f158037fda0e8e62abfd3bc101d544a79d5621c555d621b4a830b"
+    },
+    {
+      "path": "tests/test_md_restart_transaction_v0609.py",
+      "size": 18899,
+      "sha256": "93367292d4af2526d93307c6befdc93991d23e5f9b80e972d151e3520675af15"
+    },
+    {
       "path": "tests/test_md_science_v0537.py",
       "size": 7800,
       "sha256": "de9ef96bd39b726d4bc6baee6bc84abcca88a40fc722721fb3c79ec7a7f0bfa4"
@@ -1956,13 +2076,13 @@
     },
     {
       "path": "tests/test_md_state_machine_v0541.py",
-      "size": 25039,
-      "sha256": "a4b2fd00146a6ff81819d5deaec33cf68cb6ba9d9147af737dba66c037983467"
+      "size": 25068,
+      "sha256": "1808020159c554a3150e9db2e68f8385b6e65588734926abb963b4ea5062c7af"
     },
     {
       "path": "tests/test_mdrun_cufft_recovery_v0608.py",
-      "size": 15495,
-      "sha256": "4742830018b05bd28ffe2adac366d8f9068c4ac29d969dd09eb398479af02c3c"
+      "size": 17994,
+      "sha256": "f0b61a62cc1ba219052015d575c61f8b3e71a9c902a917cdee2636c41519e5e6"
     },
     {
       "path": "tests/test_molecular_ion_system_v053.py",
@@ -2166,8 +2286,18 @@
     },
     {
       "path": "tests/test_release_v0608.py",
-      "size": 2636,
-      "sha256": "d6d7959fedab7a53fa5d27ef3d95a3caad0324ee0ee64e0cb3e1cc95fd93c3b6"
+      "size": 2711,
+      "sha256": "f4e9626096cf2fd264b9db211901db22f4899083afcc8974709853905384c279"
+    },
+    {
+      "path": "tests/test_release_v0609.py",
+      "size": 1645,
+      "sha256": "665843d671f868a5e0b38e928afb935ee33227040163707eb99346b91a15de19"
+    },
+    {
+      "path": "tests/test_release_v0610.py",
+      "size": 929,
+      "sha256": "3b1de0de4839291f1fd7a9eb80e5590780ec840648f4a3b89d70c967b6cfe0de"
     },
     {
       "path": "tests/test_residue_dynamics_v0599.py",
@@ -2211,13 +2341,13 @@
     },
     {
       "path": "tests/test_resource_control_v0517.py",
-      "size": 8091,
-      "sha256": "5e4c40e4aca8d2a73912534b51d5cfc0c2b68798f7018097a644b12b313488f9"
+      "size": 8472,
+      "sha256": "b96a5ab2ac50f49cf153d79bee5b6e8d4df5788b9f78124648654450a5d8701d"
     },
     {
       "path": "tests/test_resume_dashboard_v0575.py",
-      "size": 14099,
-      "sha256": "5279f5e46473337b867c773c0f71e966760d07af3812c66b89c4661d3f589a86"
+      "size": 18177,
+      "sha256": "898a125c451d021d07d8a32c43b77c313a725cbdae1857004d337f0210697be2"
     },
     {
       "path": "tests/test_resume_recovery_v0571.py",
@@ -2486,8 +2616,8 @@
     },
     {
       "path": "USER_GUIDE.md",
-      "size": 91310,
-      "sha256": "155da26c39cb76f61ec02d2d31c3ed2c0457904b703973bfb843058ae4dba30e"
+      "size": 92092,
+      "sha256": "6d1215fcd849254e042c258de1a312a975598117ee93412fbbeecc1ed14ae239"
     },
     {
       "path": "vendor/micromamba/micromamba-win-64",
@@ -2497,7 +2627,7 @@
     {
       "path": "version.py",
       "size": 366,
-      "sha256": "bd222eea2269057da9783cd9252ba5ea901b3788ffcf4a5a2d528d89f1563316"
+      "sha256": "6c8dfdcaf7d3137627dbfe151c115a2151dd3381e410035750845c06c592e67d"
     },
     {
       "path": "virtualization/__init__.py",
@@ -2542,7 +2672,7 @@
     {
       "path": "workflow/__init__.py",
       "size": 219,
-      "sha256": "02d81738b2661445efe279e77d10d11bbf1a01c6fac274762e5fbfd7605d5e0d"
+      "sha256": "b8a57fb7eaf6e44a6f99aa06aea814590ebcc7e45e5666c8f38ec3e56c7ae5e7"
     },
     {
       "path": "workflow/benchmark.py",
@@ -2600,9 +2730,14 @@
       "sha256": "a3a7381f7b1fa9d476a601815c9df74c94488b9cb5090638b084f34010661d76"
     },
     {
+      "path": "workflow/console_session.py",
+      "size": 2376,
+      "sha256": "6e1e2dd276dc775806099eeac49be6aef54a58f30740006564c80d0dcf30d82e"
+    },
+    {
       "path": "workflow/control.py",
-      "size": 2095,
-      "sha256": "a690af34a0b67e104507435a059c0ae969972c295fbbc520910a37c468733180"
+      "size": 2189,
+      "sha256": "b552fa07a287d30d89256ce8f710c3e79ff34c6a0fe7a6a07877efea22a6fc52"
     },
     {
       "path": "workflow/cosolvent.py",
@@ -2611,8 +2746,8 @@
     },
     {
       "path": "workflow/diagnostics.py",
-      "size": 20402,
-      "sha256": "7750ee215591ce3f00a7b256a7af7991bdbb4fb280430c9e54eba292dd77ba85"
+      "size": 20723,
+      "sha256": "2020375750b7336e3090897e9aa30ba45ed381d238a8670fc46776a6ba70b56d"
     },
     {
       "path": "workflow/environment.py",
@@ -2680,14 +2815,19 @@
       "sha256": "af73857560c0b95daaf1086a7fb50f464d9ec326d2ad797f43be94a2347cc41d"
     },
     {
+      "path": "workflow/md_restart.py",
+      "size": 79043,
+      "sha256": "46b94692c09ab6181b55c295ac406429af7994eddf3fa331450374dadef69341"
+    },
+    {
       "path": "workflow/mdp.py",
       "size": 10445,
       "sha256": "e5ee5497bc73d1e434c085aa4e3c691fad97706b0cfb98af60207694b3d2787a"
     },
     {
       "path": "workflow/mdrun_recovery.py",
-      "size": 6403,
-      "sha256": "24de4eb50e9e9477006481d12349ef1b7d600e277605e45d99bd4598e35e9f34"
+      "size": 8928,
+      "sha256": "6c151785f0810a6c822e1e76ca8af4b3d39dda6e0eb10dd3c3510d10bcdc8b21"
     },
     {
       "path": "workflow/molecular_ions.py",
@@ -2706,8 +2846,8 @@
     },
     {
       "path": "workflow/pipeline.py",
-      "size": 92145,
-      "sha256": "0e5faee51564c32b7ceceed0ed2bda73054bfe0bc8db03a09a35f9c615bb6009"
+      "size": 92226,
+      "sha256": "3ae13807aff9947cfaab58c0e8e9386fb8fb204904715e4ebd863cab3e35af63"
     },
     {
       "path": "workflow/progress.py",
@@ -2718,6 +2858,11 @@
       "path": "workflow/project_catalog.py",
       "size": 4778,
       "sha256": "621dc58f436429f4846fd0f73476e611ee13905fbdf0fd75222bed4af156d26e"
+    },
+    {
+      "path": "workflow/project_lock.py",
+      "size": 8742,
+      "sha256": "d3bde18a06ed863363357790d79acfcc26a670d0a6da4645dcef5b59ab28c9db"
     },
     {
       "path": "workflow/project_manifest.py",
@@ -2771,13 +2916,13 @@
     },
     {
       "path": "workflow/runner.py",
-      "size": 19822,
-      "sha256": "a03abfe907d04ac38434732615722231af7eb1a25ef576c9b53c935c409acfc7"
+      "size": 24654,
+      "sha256": "09b6e9f49bc708aed62b4871a7c1edcc6d9b3d4144881d73587955a3be6784c2"
     },
     {
       "path": "workflow/simulation.py",
-      "size": 52527,
-      "sha256": "4c986ea9a3f0235883f37d3a962d56f94e892e385b5d4193a662a1878ba9c143"
+      "size": 56358,
+      "sha256": "af705d33f0fb132f8effedb2347e693a318a5dcf5735e9c14afbb3095cd97002"
     },
     {
       "path": "workflow/solution_catalog.py",
@@ -2806,8 +2951,8 @@
     },
     {
       "path": "workflow/stage_status.py",
-      "size": 4713,
-      "sha256": "3ff3a37099fd5be74f2e7b9253189a5f46214d560f97b0102fc58fbc08266652"
+      "size": 6959,
+      "sha256": "a368bea0eb0ac6eed663524d17d6a3b3618fdaa5e73bdab0d439a9058747e845"
     },
     {
       "path": "workflow/state_machine/__init__.py",
@@ -2846,8 +2991,8 @@
     },
     {
       "path": "workflow/state_machine/store.py",
-      "size": 13827,
-      "sha256": "17c80c20a7a90d4d06c7670f4feadaaf4232433e03d165eb2e50fc2836eaa598"
+      "size": 17594,
+      "sha256": "7f7c33c311679547419f23aeae831f09f710ac70d304967b630f977d171594d8"
     },
     {
       "path": "workflow/structure.py",
