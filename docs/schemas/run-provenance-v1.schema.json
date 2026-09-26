@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunProvenance v1",
+  "description": "run_id is SHA-256 of UTF-8 sorted compact JSON containing exactly identity_schema_version (1), tpr_sha256, source_trajectory_sha256, analysis_trajectory_sha256, start_ps, end_ps, system_atom_count and object_registry_digest. Paths and execution metadata are excluded.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "project_id", "workflow_version", "analysis_version", "input_structure", "tpr", "source_trajectory", "analysis_trajectory", "system_atom_count", "trajectory_frames", "start_ps", "end_ps", "object_registry_digest", "execution_id", "generation_timestamp"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "run_id": {"$ref": "#/$defs/sha256"},
+    "project_id": {"type": "string"},
+    "workflow_version": {"type": "string"},
+    "analysis_version": {"type": "string"},
+    "input_structure": {"anyOf": [{"$ref": "#/$defs/file"}, {"type": "null"}]},
+    "tpr": {"$ref": "#/$defs/file"},
+    "source_trajectory": {"$ref": "#/$defs/file"},
+    "analysis_trajectory": {"$ref": "#/$defs/file"},
+    "system_atom_count": {"type": "integer", "minimum": 0},
+    "trajectory_frames": {"type": ["integer", "null"], "minimum": 0},
+    "start_ps": {"type": ["number", "null"]},
+    "end_ps": {"type": ["number", "null"]},
+    "object_registry_digest": {"$ref": "#/$defs/sha256"},
+    "execution_id": {"type": "string"},
+    "generation_timestamp": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative_path", "sha256", "size"],
+      "properties": {
+        "relative_path": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(?:/|$)).+$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

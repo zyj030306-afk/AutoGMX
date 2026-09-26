@@ -1,0 +1,29 @@
+# AutoGMX v0.6.19 target execution profile.
+# This file contains execution settings only.  Do not put force fields,
+# ligand/heme chemistry, pH, salt, box, or production parameters here.
+schema_version: 2
+scheduler: auto
+bootstrap:
+  commands: []
+  modules: []
+  environment_scripts: []
+python:
+  executable: auto
+autogmx:
+  root: auto
+gromacs:
+  executable: auto
+resources:
+  partition: ""
+  queue: ""
+  account: ""
+  qos: ""
+  constraint: ""
+  reservation: ""
+  nodes: 1
+  mpi_ranks: 1
+  openmp_threads: 1
+  gpu_count: 0
+  gpu_resource_style: gres
+  memory: ""
+  walltime: ""

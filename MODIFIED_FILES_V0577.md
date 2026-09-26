@@ -1,0 +1,27 @@
+# AutoGMX 0.5.77 修改文件清单
+
+- `workflow/pipeline.py`
+  - 暂存拓扑通过科学等价比较后，在临时目录销毁前保存并检查点化溶剂化前根拓扑。
+- `workflow/system_builder.py`
+  - 从 staged-validation 检查点安全恢复缺失的溶剂化前根拓扑。
+  - 支持“三个拓扑快照都缺”“仅缺 pre-ion”“仅缺 post-ion”三种旧项目恢复状态。
+  - 用现有 pre-ion/ionized 坐标和旧 post-ion 根拓扑重建缺失快照；写入采用同目录原子替换。
+  - 恢复时核对盒矢量、受保护原子的身份/顺序/坐标、动态分子计数及重复 `[ molecules ]` 行。
+  - 已有离子阶段验证失败时保护性停止，不再继续执行可能覆盖旧结果的 `solvate/genion`。
+- `app/gui/main_window.py`
+  - 为 WSL 环境检测和安装 worker 保留 Python 强引用，避免点击后线程对象提前回收、界面无响应。
+  - 移除不参与后续逻辑的局部变量，保留原有输入验证行为。
+- `workflow/diagnostics.py`
+  - 为缺少 `topol_preion.top`/离子快照增加明确诊断和 v0.5.77 恢复建议。
+- `analysis/scientific_report.py`、`workflow/heme.py`、`workflow/project_catalog.py`
+  - 删除无效局部变量和未使用导入，不改变科学输出。
+- `tests/test_resume_recovery_v0571.py`
+  - 验证暂存 base topology 会在临时目录删除前保存。
+- `tests/test_molecular_ion_system_v053.py`
+  - 验证三种缺失快照组合均可零 GROMACS 命令恢复。
+  - 验证受保护原子移动和重复拓扑分子行会被拒绝。
+- `tests/test_analysis_worker_lifetime_v0529.py`
+  - 验证环境检测/安装 worker 在 `thread.start()` 前具有强引用。
+- `tests/test_diagnostics_and_discovery_v055.py`
+  - 验证该恢复错误获得正确诊断。
+- 文档、版本、安装器和发布元数据统一更新至 0.5.77。

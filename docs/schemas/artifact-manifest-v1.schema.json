@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autogmx.local/schemas/artifact-manifest-v1.schema.json",
+  "title": "AutoGMX artifact manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "execution_id", "revision", "previous_manifest_sha256", "publication_state", "run_manifest_relative_path", "run_manifest_sha256", "results_relative_path", "results_sha256", "result_set_digest", "artifacts"],
+  "properties": {
+    "schema_version": {"const": 1, "type": "integer"},
+    "run_id": {"$ref": "#/$defs/sha256"},
+    "execution_id": {"$ref": "#/$defs/executionId"},
+    "revision": {"type": "integer", "minimum": 1},
+    "previous_manifest_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+    "publication_state": {"enum": ["analysis_complete", "reports_complete", "invalid"]},
+    "run_manifest_relative_path": {"$ref": "#/$defs/relativePath"},
+    "run_manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "results_relative_path": {"$ref": "#/$defs/relativePath"},
+    "results_sha256": {"$ref": "#/$defs/sha256"},
+    "result_set_digest": {"$ref": "#/$defs/sha256"},
+    "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifact"}}
+  },
+  "allOf": [{"if": {"properties": {"revision": {"const": 1}}}, "then": {"properties": {"previous_manifest_sha256": {"type": "null"}}}}],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "executionId": {
+      "type": "string",
+      "allOf": [
+        {"pattern": "\\S"},
+        {"pattern": "^(?!.*[. ]$)[^/\\\\:<>\"|?*\\u0000-\\u001f]+$"},
+        {"not": {"pattern": "^(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|$)"}}
+      ]
+    },
+    "relativePath": {"type": "string", "minLength": 1, "allOf": [{"pattern": "\\S"}, {"pattern": "^(?!/)(?!.*\\\\)(?!.*:)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//).*[^/]$"}]},
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "run_id", "execution_id", "analysis_id", "object_id", "relative_path", "sha256", "size", "status", "method", "method_version", "analysis_definition_digest", "dependencies", "source_hashes", "created_at"],
+      "properties": {
+        "artifact_id": {"$ref": "#/$defs/sha256"},
+        "run_id": {"$ref": "#/$defs/sha256"},
+        "execution_id": {"$ref": "#/$defs/executionId"},
+        "analysis_id": {"$ref": "#/$defs/text"},
+        "object_id": {"$ref": "#/$defs/text"},
+        "relative_path": {"$ref": "#/$defs/relativePath"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 1},
+        "status": {"enum": ["SUCCESS", "WARNING", "FAILED", "SKIPPED", "NOT_APPLICABLE", "BLOCKED", "SUSPECT", "INVALID", "LEGACY_UNVERIFIED"]},
+        "method": {"$ref": "#/$defs/text"},
+        "method_version": {"$ref": "#/$defs/text"},
+        "analysis_definition_digest": {"$ref": "#/$defs/sha256"},
+        "dependencies": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+        "source_hashes": {"type": "object", "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/sha256"}},
+        "created_at": {"$ref": "#/$defs/text"}
+      }
+    }
+  }
+}

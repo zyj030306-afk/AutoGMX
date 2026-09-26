@@ -1,0 +1,25 @@
+schema_version: 1
+trajectory:
+  remove_pbc: true
+  center: true
+  fit: rotational-translational
+standard:
+  - rmsd
+  - rmsf
+  - radius_of_gyration
+  - hydrogen_bonds
+  - sasa
+  - contacts
+  - temperature
+  - pressure
+  - density
+  - potential_energy
+advanced:
+  pca: false
+  clustering: false
+  free_energy_landscape: false
+  mmpbsa: false
+report:
+  figure_dpi: 300
+  formats: [png, pdf]
+  html: true

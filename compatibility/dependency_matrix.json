@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "runtime_python": "3.12",
+  "entries": [
+    {"name": "PySide6", "role": "GUI", "policy": ">=6.7 from conda-forge", "risk": "Qt/CPython binary ABI", "fallback": "private Python 3.12"},
+    {"name": "NumPy/SciPy/Pandas", "role": "numerical analysis", "policy": "solver-selected compatible builds", "risk": "NumPy and CPython ABI", "fallback": "private conda-forge environment"},
+    {"name": "MDAnalysis", "role": "trajectory analysis", "policy": ">=2.7", "risk": "compiled extensions and NumPy ABI", "fallback": "private Python 3.12"},
+    {"name": "PyYAML", "role": "configuration", "policy": ">=6", "risk": "wheel availability", "fallback": "conda-forge build"},
+    {"name": "ACPYPE/AmberTools/Open Babel", "role": "ligand topology", "policy": "isolated WSL2 environment", "risk": "not reliably available on native win-64", "fallback": "WSL2 Miniforge"}
+  ]
+}

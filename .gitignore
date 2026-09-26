@@ -1,0 +1,59 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.test-venv/
+.audit-venv/
+.autogmx_preview_sessions/
+dist/
+build/
+*.egg-info/
+.coverage
+htmlcov/
+/source-manifest.json
+/pytest-*.log
+/runtime/install/
+
+# Local validation workspaces and internal agent ledgers.
+.superpowers/
+.build-venv-exe/
+.autogmx-*-clean-validation-*/
+.autogmx-*-clean-basetemp-*/
+.autogmx_preview_sessions/
+
+# Long-lived pytest/test scratch directories created at the repository root.
+.pytest*/
+.pytest-*
+.pytest_*
+.test-*/
+.task*/
+.tmp-*/
+.review*/
+.t9*/
+task*/
+tmp*/
+fresh-extract-*/
+linux-v*/
+release-v*/
+v0622-anchor-review-*/
+x/
+*-results.xml
+pytest-*.xml
+
+# Generated release/build outputs (source archives are reproducible artifacts,
+# not tracked source).
+dist/
+build/
+*.zip
+*.tar
+*.tar.gz
+*.sha256
+
+# Runtime and local analysis data.
+runtime/install/
+*.xtc
+*.trr
+*.tpr
+*.cpt
+*.edr
+*.gro
+*.log

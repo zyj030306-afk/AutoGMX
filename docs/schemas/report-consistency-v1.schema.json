@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["status", "numeric_comparison_performed", "issues"],
+  "properties": {
+    "status": {"type": "string"},
+    "numeric_comparison_performed": {"type": "boolean"},
+    "issues": {"type": "array", "items": {"type": "object", "required": ["code", "message"], "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "result_key": {"type": ["string", "null"]}}}}
+  }
+}

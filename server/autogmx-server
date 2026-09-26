@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+case "${1:-}" in
+  run|resume)
+    echo "Direct production run/resume is disabled in autogmx-server; use the portable bundle launcher so execution is scheduler-owned." >&2
+    exit 2
+    ;;
+esac
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [[ -f "$SCRIPT_DIR/../etc/autogmx-server.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/../etc/autogmx-server.env"
+fi
+SOURCE_ROOT="${AUTOGMX_SOURCE_ROOT:-}"
+if [[ -z "$SOURCE_ROOT" || ! -f "$SOURCE_ROOT/md_workflow.py" ]]; then
+  SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+fi
+PYTHON="${AUTOGMX_PYTHON:-$SCRIPT_DIR/../venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then
+  PYTHON=$(command -v python3 || command -v python)
+fi
+if [[ -z "${AUTOGMX_GMX:-}" ]]; then
+  :
+elif [[ -x "$AUTOGMX_GMX" ]]; then
+  GMX_DIR=$(dirname -- "$AUTOGMX_GMX")
+  export PATH="$GMX_DIR:$PATH"
+fi
+export PYTHONPATH="$SOURCE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PYTHON" "$SOURCE_ROOT/md_workflow.py" "$@"

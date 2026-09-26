@@ -1,0 +1,1191 @@
+"""Logged, validated subprocess execution."""
+
+from __future__ import annotations
+
+import json
+import codecs
+import queue
+import hashlib
+import logging
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Mapping, Optional, Sequence
+
+from .checkpoint import _same_output_content, output_fingerprints
+from .control import (
+    read_stop_request,
+    stop_requested,
+    update_stop_request_status,
+)
+from .errors import CommandExecutionError, ValidationError, WorkflowCancelled
+from . import checkpoint_verifier
+from .process_control import (
+    PosixProcessController,
+    WindowsProcessController,
+    register_process as register_owned_process,
+)
+from .runtime_state import (
+    ProcessRecord,
+    RuntimeStateStore,
+    append_safe_stop_event,
+    aggregate_stop_state,
+    project_id_for_root,
+    read_matching_stop_request,
+)
+from version import __version__
+
+# Set only inside an explicitly requested console workflow process. Shared
+# across its production threads; ordinary GUI and CLI callers stay unchanged.
+CONSOLE_OUTPUT: Callable[[str, str], None] | None = None
+
+
+def replace_outcome_state(
+    outcome: ProcessStopOutcome, state: str,
+) -> ProcessStopOutcome:
+    """Keep observed signal details while assigning the aggregate terminal state."""
+    return replace(outcome, state=state)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Serializable result of an external command."""
+
+    command: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+    cwd: Path
+
+
+@dataclass(frozen=True)
+class ProcessStopOutcome:
+    """Observed process-stop transition; safe stop never aliases force stop."""
+
+    state: str
+    pid: int | None = None
+    signal_name: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    exit_code: int | None = None
+    alive: bool | None = None
+    checkpoint_state: str | None = None
+
+    def details(self) -> dict[str, object]:
+        return {
+            key: value for key, value in {
+                "pid": self.pid,
+                "signal": self.signal_name,
+                "error_type": self.error_type,
+                "error_message": self.error_message,
+                "exit_code": self.exit_code,
+                "alive": self.alive,
+                "checkpoint_state": self.checkpoint_state,
+            }.items() if value is not None
+        }
+
+
+class CommandRunner:
+    """Run commands without a shell and preserve a complete audit trail."""
+
+    def __init__(
+        self,
+        log_dir: Path,
+        dry_run: bool = False,
+        *,
+        stop_file: Path | None = None,
+        resume: bool = False,
+        checkpoint_dir: Path | None = None,
+        run_id: str | None = None,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        runtime_store: RuntimeStateStore | None = None,
+        process_backend: object | None = None,
+    ) -> None:
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.command_log = self.log_dir / "commands.log"
+        self.dry_run = dry_run
+        self.stop_file = Path(stop_file) if stop_file is not None else None
+        self.resume = bool(resume)
+        # Identity is optional for callers outside a project-run lock.  The
+        # simulation adapter carries it into each mdrun invocation.
+        self.run_id = str(run_id) if run_id else None
+        self.project_id = str(project_id) if project_id else None
+        self.execution_id = str(execution_id) if execution_id else None
+        self.runtime_store = runtime_store
+        # Production runs must always go through the platform ownership and
+        # signal boundary.  Tests may still inject a backend explicitly.
+        self.process_backend = process_backend or (
+            WindowsProcessController() if os.name == "nt" else PosixProcessController()
+        )
+        self.safe_stop_grace_mdrun = 60.0
+        self.safe_stop_grace_default = 15.0
+        self._runtime_records: dict[int, ProcessRecord] = {}
+        self._runtime_lock = threading.RLock()
+        self.command_checkpoints = (
+            Path(checkpoint_dir)
+            if checkpoint_dir is not None
+            else self.log_dir / "command_checkpoints"
+        )
+        if self.resume:
+            self.command_checkpoints.mkdir(parents=True, exist_ok=True)
+        self.logger = logging.getLogger("autogmx.commands")
+        self._command_log_lock = threading.Lock()
+
+    def _runtime_root(self, cwd: Path | None = None) -> Path | None:
+        if self.runtime_store is not None:
+            return Path(self.runtime_store.root)
+        if self.stop_file is not None:
+            try:
+                return Path(self.stop_file).resolve().parent.parent
+            except OSError:
+                return Path(self.stop_file).parent.parent
+        return Path(cwd).resolve() if cwd is not None else None
+
+    def _matching_stop_request(self, cwd: Path | None = None) -> dict[str, object] | None:
+        root = self._runtime_root(cwd)
+        if root is None:
+            return None
+        if self.run_id is not None or self.project_id is not None:
+            request = read_matching_stop_request(
+                root, run_id=self.run_id, project_id=self.project_id,
+            )
+            if request is None or request.get("status") == "INVALID_REQUEST":
+                return None
+            return request
+        request = read_stop_request(self.stop_file)
+        if request is None or request.get("status") == "INVALID_REQUEST":
+            return None
+        return request
+
+    def _publish_runtime(
+        self,
+        state: str,
+        *,
+        request: Mapping[str, object] | None = None,
+        record: ProcessRecord | None = None,
+        outcome: ProcessStopOutcome | None = None,
+        cwd: Path | None = None,
+        checkpoint: object | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Publish one state and mirror it to the append-only safe-stop log."""
+        if record is not None:
+            record.state = state
+            self._runtime_records[int(record.pid or 0)] = record
+        root = self._runtime_root(cwd)
+        if root is None and self.runtime_store is None:
+            return
+        extra: dict[str, object] = {
+            "request_id": request.get("request_id") if request else None,
+            "execution_id": self.execution_id,
+            "processes": [
+                item.to_dict() for item in self._runtime_records.values()
+            ],
+        }
+        aggregate = self._aggregate_state(state)
+        extra["workflow_state"] = aggregate
+        if record is not None:
+            extra["process"] = record.to_dict()
+        if outcome is not None:
+            extra["outcome"] = outcome.details()
+        if checkpoint is not None:
+            extra["checkpoint"] = checkpoint
+        if detail:
+            extra["detail"] = detail
+        extra = {key: value for key, value in extra.items() if value is not None}
+        published = None
+        if self.runtime_store is not None:
+            published = self.runtime_store.transition(state, **extra)
+        elif self.run_id is not None and self.project_id is not None and root is not None:
+            published = RuntimeStateStore(root, self.run_id, self.project_id).transition(
+                state, **extra,
+            )
+        if isinstance(published, Mapping) and published.get("stale_generation"):
+            self.logger.warning(
+                "Ignoring stale runtime transition state=%s run_id=%s project_id=%s",
+                state, self.run_id, self.project_id,
+            )
+            return
+        if root is not None:
+            event = {
+                "run_id": self.run_id,
+                "project_id": self.project_id,
+                "state": state,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                **extra,
+            }
+            append_safe_stop_event(root, event)
+
+    def _aggregate_state(self, fallback: str) -> str:
+        records = list(self._runtime_records.values())
+        if len(records) < 2:
+            return fallback
+        states = [str(record.state) for record in records]
+        if all(state == "PROCESS_EXITED" for state in states):
+            return "PROCESS_EXITED"
+        if all(state in {"PROCESS_EXITED", "CHECKPOINT_VALID"} for state in states):
+            return "CHECKPOINT_VALID"
+        if all(state == "STOPPED_SAFE" for state in states):
+            return "STOPPED_SAFE"
+        aggregate = aggregate_stop_state(records)
+        if aggregate != "STOP_REQUESTED":
+            return aggregate
+        if any(state in {"RUNNING", "SIGNAL_SENT", "SIGNAL_DISPATCHING"} for state in states):
+            return fallback
+        return aggregate
+
+    @staticmethod
+    def _is_mdrun(argv: Sequence[str]) -> bool:
+        return any(Path(str(item)).name.lower() == "mdrun" for item in argv) or (
+            len(argv) > 1 and str(argv[1]).lower() == "mdrun"
+        )
+
+    def _checkpoint_paths(
+        self, expected_outputs: Sequence[Path], checkpoint_paths: Sequence[Path] | None,
+    ) -> tuple[Path, ...]:
+        if checkpoint_paths:
+            return tuple(Path(path) for path in checkpoint_paths)
+        return tuple(
+            Path(path) for path in expected_outputs
+            if Path(path).suffix.lower() == ".cpt"
+        )
+
+    def _register_process(
+        self,
+        process: object,
+        *,
+        argv: Sequence[str],
+        cwd: Path,
+        checkpoint_paths: Sequence[Path],
+        stage: str | None = None,
+        replica: int = 1,
+    ) -> ProcessRecord:
+        """Register a Popen handle immediately, tolerating test doubles/legacy use."""
+        pid = int(getattr(process, "pid", 0) or 0)
+        stage_name = stage or (
+            "mdrun" if self._is_mdrun(argv) else (Path(argv[0]).name if argv else "")
+        )
+        record: ProcessRecord | None = None
+        backend_register = getattr(self.process_backend, "register_process", None)
+        try:
+            if callable(backend_register):
+                record = backend_register(
+                    process, run_id=self.run_id, project_id=self.project_id,
+                    stage=stage_name, replica=replica, command=list(argv),
+                    cwd=cwd, checkpoint_paths=list(checkpoint_paths),
+                    project_root=self._runtime_root(cwd),
+                )
+            elif self.run_id is not None and self.project_id is not None:
+                record = register_owned_process(
+                    process, run_id=self.run_id, project_id=self.project_id,
+                    stage=stage_name, replica=replica, command=list(argv),
+                    cwd=cwd, checkpoint_paths=list(checkpoint_paths),
+                    project_root=self._runtime_root(cwd),
+                )
+        except Exception as exc:
+            self.logger.debug("process identity registration unavailable: %s", exc)
+        if record is None:
+            record = ProcessRecord(
+                run_id=self.run_id,
+                project_id=self.project_id,
+                stage=stage_name,
+                replica=replica,
+                pid=pid,
+                command=list(argv),
+                cwd=str(cwd),
+                project_root=str(self._runtime_root(cwd)) if self._runtime_root(cwd) is not None else None,
+                checkpoint_paths=[str(path) for path in checkpoint_paths],
+            )
+        record.alive = True
+        record.state = "RUNNING"
+        self._runtime_records[pid] = record
+        self._publish_runtime("RUNNING", record=record, cwd=cwd)
+        return record
+
+    def _update_process_terminal(
+        self,
+        record: ProcessRecord,
+        process: object,
+        *,
+        state: str,
+        cwd: Path,
+    ) -> None:
+        try:
+            code = getattr(process, "returncode", None)
+            if code is None and hasattr(process, "poll"):
+                code = process.poll()
+            record.exit_code = int(code) if code is not None else None
+        except (TypeError, ValueError):
+            record.exit_code = None
+        record.alive = bool(
+            record.exit_code is None
+            and hasattr(process, "poll")
+            and process.poll() is None
+        )
+        record.identity = {
+            "pid": record.pid,
+            "creation_time": record.creation_time,
+            "executable": record.executable,
+            "cwd": record.cwd,
+        }
+        self._publish_runtime(state, record=record, cwd=cwd)
+
+    def _stop_outcome(
+        self,
+        process: object,
+        *,
+        argv: Sequence[str],
+        record: ProcessRecord,
+        request: Mapping[str, object] | None,
+        cwd: Path,
+    ) -> ProcessStopOutcome:
+        """Dispatch a safe signal through the backend and bound the wait."""
+        self._publish_runtime(
+            "SIGNAL_DISPATCHING", request=request, record=record, cwd=cwd,
+        )
+        if self.process_backend is not None:
+            try:
+                result = self.process_backend.request_safe_stop(
+                    record, process=process,
+                )
+                outcome = ProcessStopOutcome(
+                    str(getattr(result, "state", "SIGNAL_FAILED")),
+                    pid=getattr(result, "pid", getattr(process, "pid", None)),
+                    error_type=getattr(result, "error_type", None),
+                    error_message=getattr(result, "error_message", None),
+                )
+            except Exception as exc:
+                outcome = ProcessStopOutcome(
+                    "SIGNAL_FAILED", pid=getattr(process, "pid", None),
+                    error_type=type(exc).__name__, error_message=str(exc),
+                )
+        else:
+            outcome = self._request_process_stop(
+                process, mdrun=self._is_mdrun(argv), allow_force=False,
+            )
+            if outcome is None:
+                # Preserve the old test/double contract where a patched
+                # signal helper only records dispatch and returns no value.
+                outcome = ProcessStopOutcome(
+                    "SIGNAL_SENT", pid=getattr(process, "pid", None), alive=True,
+                )
+        self._publish_runtime(
+            outcome.state, request=request, record=record,
+            outcome=outcome, cwd=cwd,
+        )
+        if outcome.state in {"SIGNAL_FAILED", "PROCESS_EXITED"}:
+            if outcome.state == "PROCESS_EXITED":
+                self._update_process_terminal(
+                    record, process, state="PROCESS_EXITED", cwd=cwd,
+                )
+            return outcome
+        grace = (
+            self.safe_stop_grace_mdrun
+            if self._is_mdrun(argv) else self.safe_stop_grace_default
+        )
+        try:
+            process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            timed_out = ProcessStopOutcome(
+                "SAFE_STOP_TIMEOUT", pid=getattr(process, "pid", None),
+                signal_name=outcome.signal_name, alive=True,
+            )
+            record.alive = True
+            self._publish_runtime(
+                "SAFE_STOP_TIMEOUT", request=request, record=record,
+                outcome=timed_out, cwd=cwd,
+            )
+            return timed_out
+        except (OSError, ValueError) as exc:
+            failed = ProcessStopOutcome(
+                "SIGNAL_FAILED", pid=getattr(process, "pid", None),
+                error_type=type(exc).__name__, error_message=str(exc),
+            )
+            self._publish_runtime(
+                "SIGNAL_FAILED", request=request, record=record,
+                outcome=failed, cwd=cwd,
+            )
+            return failed
+        exited = ProcessStopOutcome(
+            "PROCESS_EXITED", pid=getattr(process, "pid", None),
+            signal_name=outcome.signal_name,
+            exit_code=getattr(process, "returncode", None), alive=False,
+        )
+        self._update_process_terminal(record, process, state="PROCESS_EXITED", cwd=cwd)
+        self._publish_runtime(
+            "PROCESS_EXITED", request=request, record=record,
+            outcome=exited, cwd=cwd,
+        )
+        return exited
+
+    def _verify_checkpoint(
+        self,
+        record: ProcessRecord,
+        *,
+        request: Mapping[str, object] | None,
+        before: Sequence[checkpoint_verifier.CheckpointSnapshot],
+        cwd: Path,
+    ) -> object | None:
+        paths = [Path(path) for path in (record.checkpoint_paths or [])]
+        if not paths:
+            return None
+        self._publish_runtime(
+            "CHECKPOINT_PENDING", request=request, record=record, cwd=cwd,
+        )
+        result = checkpoint_verifier.verify(
+            paths, process_exited=not bool(record.alive), before=before,
+        )
+        self._publish_runtime(
+            result.status, request=request, record=record,
+            checkpoint={
+                "valid": result.valid,
+                "status": result.status,
+                "detail": result.detail,
+                "paths": [str(path) for path in paths],
+            },
+            cwd=cwd,
+        )
+        return result
+
+    def _finalize_exited(
+        self,
+        record: ProcessRecord,
+        process: object,
+        *,
+        before: Sequence[checkpoint_verifier.CheckpointSnapshot],
+        request: Mapping[str, object] | None,
+        cwd: Path,
+    ) -> ProcessStopOutcome:
+        self._update_process_terminal(
+            record, process, state="PROCESS_EXITED", cwd=cwd,
+        )
+        checkpoint = self._verify_checkpoint(
+            record, request=request, before=before, cwd=cwd,
+        )
+        return ProcessStopOutcome(
+            "PROCESS_EXITED",
+            pid=getattr(process, "pid", None),
+            exit_code=getattr(process, "returncode", None),
+            alive=False,
+            checkpoint_state=(
+                getattr(checkpoint, "status", None) if checkpoint is not None else None
+            ),
+        )
+
+    @staticmethod
+    def _cancel_message(
+        state: str,
+        reason: str,
+        *,
+        detail: str | None = None,
+    ) -> str:
+        suffix = f" {detail}" if detail else ""
+        if state == "STOPPED_SAFE":
+            return (
+                f"任务已安全停止（状态={state}）：{reason}。"
+                "已完成输出和检查点均已保留，可从断点继续。"
+            )
+        if state == "SIGNAL_FAILED":
+            return (
+                f"任务停止未完成（状态={state}）：{reason}。"
+                "请重试停止，或显式选择强制结束当前项目进程树。"
+                + suffix
+            )
+        if state == "SAFE_STOP_TIMEOUT":
+            return (
+                f"任务停止等待超时（状态={state}）：{reason}。"
+                "目标进程仍由系统保留；可继续等待、重试停止，或显式选择强制结束。"
+                + suffix
+            )
+        if state == "STOPPED_FORCE":
+            return (
+                f"任务已强制结束（状态={state}）：{reason}。"
+                "最新检查点可能早于强制结束时刻；请检查输出后再继续。" + suffix
+            )
+        return f"任务已停止（状态={state}）：{reason}。" + suffix
+
+    @staticmethod
+    def _display(command: Sequence[str]) -> str:
+        return " ".join(shlex.quote(str(item)) for item in command)
+
+    def raise_if_cancelled(self) -> None:
+        request = self._matching_stop_request()
+        if request is None:
+            return
+        reason = str(request.get("reason") or "用户请求停止")
+        raise WorkflowCancelled(
+            self._cancel_message("STOP_REQUESTED", reason)
+        )
+
+    @staticmethod
+    def _input_identity(paths: Sequence[Path]) -> list[dict[str, object]]:
+        # Reuse the bounded full/sample hash strategy used by workflow
+        # checkpoints.  Size+mtime alone can incorrectly reuse a result after
+        # a same-size file replacement with a preserved timestamp.
+        return output_fingerprints(
+            [Path(raw).expanduser().resolve() for raw in paths]
+        )
+
+    @staticmethod
+    def _executable_identity(argv0: str) -> dict[str, object]:
+        candidate = Path(argv0).expanduser()
+        if not candidate.is_file():
+            located = shutil.which(argv0)
+            candidate = Path(located) if located else candidate
+        records = output_fingerprints([candidate])
+        return records[0] if records else {"path": str(candidate), "missing": True}
+
+    def _command_checkpoint(
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str | None,
+        required_inputs: Sequence[Path],
+        expected_outputs: Sequence[Path],
+    ) -> tuple[Path, dict[str, object]]:
+        identity: dict[str, object] = {
+            "schema_version": 2,
+            "autogmx_version": __version__,
+            "command": list(argv),
+            "executable": self._executable_identity(str(argv[0])),
+            "cwd": str(cwd.resolve()),
+            "stdin": stdin,
+            "inputs": self._input_identity(required_inputs),
+            "outputs": [str(Path(path).expanduser().resolve()) for path in expected_outputs],
+        }
+        encoded = json.dumps(
+            identity, sort_keys=True, ensure_ascii=False,
+        ).encode("utf-8")
+        key = hashlib.sha256(encoded).hexdigest()
+        return self.command_checkpoints / f"{key}.json", identity
+
+    @staticmethod
+    def _portable_command_identity(value: object) -> object:
+        """Drop timestamps/app version while retaining command, paths and hashes."""
+        if isinstance(value, dict):
+            return {
+                key: CommandRunner._portable_command_identity(item)
+                for key, item in value.items()
+                if key not in {"autogmx_version", "mtime_ns"}
+            }
+        if isinstance(value, list):
+            return [CommandRunner._portable_command_identity(item) for item in value]
+        return value
+
+    def _reusable_command_checkpoint(
+        self,
+        checkpoint_path: Path,
+        checkpoint_identity: Mapping[str, object],
+        expected_paths: Sequence[Path],
+        *,
+        migrate: bool,
+    ) -> bool:
+        """Validate exact or older-version command evidence and migrate it."""
+        if not self.resume or not expected_paths:
+            return False
+        candidates = [checkpoint_path]
+        if migrate:
+            candidates.extend(
+                path for path in self.command_checkpoints.glob("*.json")
+                if path != checkpoint_path
+            )
+        current_outputs = output_fingerprints(expected_paths)
+        if any(
+            item.get("missing") or int(item.get("size", 0)) <= 0
+            for item in current_outputs
+        ):
+            return False
+        portable_current = self._portable_command_identity(checkpoint_identity)
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                checkpoint = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if self._portable_command_identity(checkpoint.get("identity")) != portable_current:
+                continue
+            recorded = checkpoint.get("output_fingerprints")
+            if recorded != current_outputs and not _same_output_content(recorded, current_outputs):
+                continue
+            if candidate != checkpoint_path or checkpoint.get("identity") != checkpoint_identity:
+                self._write_json_atomic(checkpoint_path, {
+                    "schema_version": 1,
+                    "completed_utc": datetime.now(timezone.utc).isoformat(),
+                    "identity": dict(checkpoint_identity),
+                    "output_fingerprints": current_outputs,
+                    "migrated_from": str(candidate),
+                })
+            return True
+        return False
+
+    def can_resume(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        stdin: str | None = None,
+        required_inputs: Iterable[Path] = (),
+        expected_outputs: Iterable[Path] = (),
+    ) -> bool:
+        """Return whether verified command evidence can reuse current outputs."""
+        required = [Path(path) for path in required_inputs]
+        expected = [Path(path) for path in expected_outputs]
+        if any(not path.is_file() for path in required):
+            return False
+        path, identity = self._command_checkpoint(
+            tuple(str(item) for item in command), Path(cwd), stdin, required, expected,
+        )
+        return self._reusable_command_checkpoint(
+            path, identity, expected, migrate=True,
+        )
+
+    @staticmethod
+    def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+
+    def _append_command_record(self, record: Mapping[str, object]) -> None:
+        """Append one intact JSONL record when independent replicas finish together."""
+        encoded = json.dumps(record, ensure_ascii=False) + "\n"
+        with self._command_log_lock:
+            with self.command_log.open("a", encoding="utf-8") as handle:
+                handle.write(encoded)
+
+    @staticmethod
+    def _audited_environment_overrides(
+        environment: Mapping[str, str] | None,
+    ) -> dict[str, str]:
+        """Return only explicit environment overrides safe for command logs."""
+        if environment is None or "GMX_CUDA_GRAPH" not in environment:
+            return {}
+        return {"GMX_CUDA_GRAPH": str(environment["GMX_CUDA_GRAPH"])}
+
+    @staticmethod
+    def _request_process_stop(
+        process: subprocess.Popen[str], *, mdrun: bool, allow_force: bool = True,
+    ) -> ProcessStopOutcome:
+        """Dispatch a cooperative signal; never force from the SAFE path."""
+        pid = getattr(process, "pid", None)
+        if process.poll() is not None:
+            return ProcessStopOutcome(
+                "PROCESS_EXITED", pid=pid, alive=False,
+                exit_code=getattr(process, "returncode", None),
+            )
+        signal_name = "CTRL_BREAK_EVENT" if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT") else "SIGINT"
+        try:
+            if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                process.send_signal(signal.SIGINT)
+        except (OSError, ValueError) as exc:
+            failed = ProcessStopOutcome(
+                "SIGNAL_FAILED", pid=pid, signal_name=signal_name,
+                error_type=type(exc).__name__, error_message=str(exc),
+            )
+            return failed
+        return ProcessStopOutcome(
+            "SIGNAL_SENT", pid=pid, signal_name=signal_name, alive=True,
+        )
+
+    def _run_interruptible(
+        self,
+        argv: tuple[str, ...],
+        *,
+        cwd: Path,
+        stdin: str | None,
+        env: Mapping[str, str],
+        timeout: float | None,
+        process_options: Mapping[str, object],
+        stage: str | None = None,
+        replica: int = 1,
+        checkpoint_paths: Sequence[Path] = (),
+    ) -> tuple[CommandResult, bool, bool, ProcessStopOutcome | None]:
+        """Return command data plus the observed stop terminal state."""
+        try:
+            process = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                stdin=subprocess.PIPE if stdin is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=dict(env),
+                **process_options,
+            )
+        except FileNotFoundError as exc:
+            raise CommandExecutionError(
+                f"Executable not found: {argv[0]}. Check installation and PATH."
+            ) from exc
+
+        record = self._register_process(
+            process, argv=argv, cwd=cwd,
+            checkpoint_paths=checkpoint_paths,
+            stage=stage, replica=replica,
+        )
+        before = checkpoint_verifier.snapshot(checkpoint_paths)
+        deadline = time.monotonic() + float(timeout) if timeout is not None else None
+        input_payload = stdin
+        stop_outcome: ProcessStopOutcome | None = None
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            wait_slice = 0.4 if remaining is None else min(0.4, remaining)
+            if deadline is not None and remaining <= 0:
+                # Pure deadline expiry is not a user safe-stop: no ownership
+                # signal is owed and the project/run identity may be absent.
+                # Terminate and drain whatever the child already emitted, so a
+                # timeout log keeps its partial output instead of an empty
+                # stdout and a leaked process.
+                # Give a child that has just crossed the deadline a short
+                # bounded drain window before killing it.  This preserves
+                # already-flushed startup/progress lines on slower Windows
+                # process creation without turning timeout handling into an
+                # unbounded wait.
+                stdout = stderr = ""
+                try:
+                    # Windows process creation can take longer than the
+                    # command's deliberately tiny test timeout.  A bounded
+                    # 250 ms drain window is still fail-fast, while giving a
+                    # child enough time to flush a startup/progress line.
+                    stdout, stderr = process.communicate(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except (OSError, ProcessLookupError):
+                        pass
+                    stdout, stderr = process.communicate()
+                stop_outcome = self._finalize_exited(
+                    record, process, before=before, request=None, cwd=cwd,
+                )
+                return (
+                    CommandResult(argv, 124, stdout or "", stderr or "", cwd),
+                    True, False, stop_outcome,
+                )
+            try:
+                stdout, stderr = process.communicate(
+                    input=input_payload,
+                    timeout=wait_slice,
+                )
+                stop_outcome = self._finalize_exited(
+                    record, process, before=before, request=None, cwd=cwd,
+                )
+                return (
+                    CommandResult(
+                        argv, int(process.returncode or 0), stdout or "", stderr or "", cwd,
+                    ),
+                    False,
+                    False,
+                    stop_outcome,
+                )
+            except subprocess.TimeoutExpired:
+                input_payload = None
+                stop_request = self._matching_stop_request(cwd)
+                if stop_request is not None:
+                    self._publish_runtime(
+                        "STOP_REQUESTED", request=stop_request,
+                        record=record, cwd=cwd,
+                    )
+                    update_stop_request_status(
+                        self.stop_file,
+                        "STOP_REQUESTED",
+                        details={"command": list(argv), "cwd": str(cwd)},
+                    )
+                    stop_outcome = self._stop_outcome(
+                        process, argv=argv, record=record,
+                        request=stop_request, cwd=cwd,
+                    )
+                    if stop_outcome.state == "PROCESS_EXITED":
+                        stdout, stderr = process.communicate()
+                        checkpoint = self._verify_checkpoint(
+                            record, request=stop_request,
+                            before=before, cwd=cwd,
+                        )
+                        terminal = (
+                            "STOPPED_SAFE"
+                            if checkpoint is None or bool(getattr(checkpoint, "valid", False))
+                            else str(getattr(checkpoint, "status", "FAILED"))
+                        )
+                        self._publish_runtime(
+                            terminal, request=stop_request,
+                            record=record, outcome=stop_outcome, cwd=cwd,
+                        )
+                        return (
+                            CommandResult(argv, 130, stdout or "", stderr or "", cwd),
+                            False, True, replace_outcome_state(stop_outcome, terminal),
+                        )
+                    return (
+                        CommandResult(argv, 130, "", "", cwd),
+                        False, True, stop_outcome,
+                    )
+
+    def _run_streaming(
+        self, argv, *, cwd, stdin, env, timeout, process_options, on_output,
+        stage=None, replica=1, checkpoint_paths=(),
+    ):
+        """Drain both pipes while a cooperative stop is dispatched and bounded."""
+        try:
+            process = subprocess.Popen(argv, cwd=str(cwd), env=dict(env),
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **process_options)
+        except FileNotFoundError as exc:
+            raise CommandExecutionError(f'Executable not found: {argv[0]}') from exc
+        checkpoint_paths = tuple(Path(path) for path in checkpoint_paths)
+        record = self._register_process(
+            process, argv=argv, cwd=cwd, checkpoint_paths=checkpoint_paths,
+            stage=stage, replica=replica,
+        )
+        before = checkpoint_verifier.snapshot(checkpoint_paths)
+        messages = queue.Queue(maxsize=128)
+        def reader(name, pipe):
+            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+            try:
+                while chunk := pipe.read1(8192):
+                    text = decoder.decode(chunk)
+                    if text:
+                        messages.put((name, text))
+                final = decoder.decode(b'', final=True)
+                if final:
+                    messages.put((name, final))
+            finally:
+                pipe.close()
+                messages.put((name, None))
+        readers = [threading.Thread(target=reader, args=(name, pipe), daemon=True)
+                   for name, pipe in [('stdout', process.stdout), ('stderr', process.stderr)]]
+        for thread in readers:
+            thread.start()
+        writer = None
+        if stdin is not None:
+            def write_input():
+                try:
+                    process.stdin.write(stdin.encode('utf-8'))
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    process.stdin.close()
+            writer = threading.Thread(target=write_input, daemon=True)
+            writer.start()
+        collected = {'stdout': [], 'stderr': []}
+        closed = 0
+        started = time.monotonic()
+        timed_out = cancelled = False
+        stop_thread = None
+        stop_outcome = None
+        stop_request = None
+        callback_error = None
+        while True:
+            try:
+                name, text = messages.get(timeout=.05)
+                if text is None:
+                    closed += 1
+                else:
+                    collected[name].append(text)
+                    if callback_error is None:
+                        try:
+                            on_output(name, text)
+                        except Exception as exc:
+                            callback_error = exc
+            except queue.Empty:
+                pass
+            if stop_thread is None and process.poll() is None:
+                request = self._matching_stop_request(cwd)
+                timed_out = timeout is not None and time.monotonic() - started >= timeout
+                cancelled = request is not None
+                if timed_out or cancelled or callback_error is not None:
+                    stop_request = request
+                    if timed_out and request is None and callback_error is None:
+                        # A plain command timeout is not a safe-stop request.
+                        # Kill directly, then let the reader threads drain so
+                        # commands.log retains output emitted before expiry.
+                        # Allow a short startup grace on Windows where process
+                        # creation may outlive a sub-second command timeout.
+                        time.sleep(0.15)
+                        try:
+                            if process.poll() is None:
+                                process.kill()
+                        except (OSError, ProcessLookupError):
+                            pass
+                        continue
+                    if request is not None:
+                        self._publish_runtime(
+                            "STOP_REQUESTED", request=request,
+                            record=record, cwd=cwd,
+                        )
+                        update_stop_request_status(
+                            self.stop_file, "STOP_REQUESTED",
+                            details={"command": list(argv), "cwd": str(cwd)},
+                        )
+
+                    def dispatch_stop() -> None:
+                        nonlocal stop_outcome
+                        stop_outcome = self._stop_outcome(
+                            process, argv=argv, record=record,
+                            request=stop_request, cwd=cwd,
+                        )
+                    stop_thread = threading.Thread(target=dispatch_stop, daemon=True)
+                    stop_thread.start()
+            process_exited = process.poll() is not None
+            if process_exited and closed >= 2:
+                break
+            if (
+                stop_outcome is not None
+                and stop_outcome.state in {"SAFE_STOP_TIMEOUT", "SIGNAL_FAILED"}
+                and not process_exited
+            ):
+                # The GUI/CLI regains control while an unresolved process stays
+                # alive. Reader threads remain daemonized to drain any later
+                # output without blocking this return path.
+                break
+        if process.poll() is not None:
+            if stop_outcome is None:
+                stop_outcome = self._finalize_exited(
+                    record, process, before=before, request=None, cwd=cwd,
+                )
+            elif stop_outcome.state == "PROCESS_EXITED":
+                # The stop dispatcher confirms exit; retain the post-exit
+                # checkpoint gate before choosing a workflow terminal state.
+                checkpoint = self._verify_checkpoint(
+                    record, request=stop_request, before=before, cwd=cwd,
+                )
+            else:
+                checkpoint = None
+        else:
+            checkpoint = None
+        for thread in readers:
+            if process.poll() is not None:
+                thread.join(timeout=2)
+        if writer:
+            writer.join(timeout=2)
+        if stop_thread and process.poll() is not None:
+            stop_thread.join()
+        code = 130 if cancelled else 124 if timed_out else process.returncode
+        result = CommandResult(argv, code,
+            ''.join(collected['stdout']).replace('\r\n', '\n').replace('\r', '\n'),
+            ''.join(collected['stderr']).replace('\r\n', '\n').replace('\r', '\n'), cwd)
+        if callback_error is not None:
+            self._publish_runtime(
+                "FAILED", request=stop_request, record=record,
+                outcome=stop_outcome, cwd=cwd,
+                detail=f"控制台输出失败：{callback_error}",
+            )
+            raise CommandExecutionError(f'控制台输出失败：{callback_error}') from callback_error
+        if stop_outcome is not None and stop_outcome.state == "PROCESS_EXITED":
+            if stop_request is None or timed_out:
+                terminal = "PROCESS_EXITED"
+            else:
+                terminal = (
+                    "STOPPED_SAFE"
+                    if checkpoint is None or bool(getattr(checkpoint, "valid", False))
+                    else str(getattr(checkpoint, "status", "FAILED"))
+                )
+            stop_outcome = replace_outcome_state(stop_outcome, terminal)
+            self._publish_runtime(
+                terminal, request=stop_request, record=record,
+                outcome=stop_outcome, cwd=cwd,
+            )
+        return result, timed_out, cancelled, stop_outcome
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        stdin: Optional[str] = None,
+        required_inputs: Iterable[Path] = (),
+        expected_outputs: Iterable[Path] = (),
+        env: Optional[Mapping[str, str]] = None,
+        timeout: Optional[float] = None,
+        allow_failure: bool = False,
+        on_output: Callable[[str, str], None] | None = None,
+        stage: str | None = None,
+        replica: int = 1,
+        checkpoint_paths: Iterable[Path] = (),
+    ) -> CommandResult:
+        """Execute one command, checking its inputs, status and outputs."""
+        cwd = Path(cwd)
+        cwd.mkdir(parents=True, exist_ok=True)
+        required_paths = [Path(path) for path in required_inputs]
+        expected_paths = [Path(path) for path in expected_outputs]
+        missing = [str(path) for path in required_paths if not path.is_file()]
+        if missing:
+            raise ValidationError("Missing command input file(s): " + ", ".join(missing))
+
+        argv = tuple(str(item) for item in command)
+        display = self._display(argv)
+        stamp = datetime.now(timezone.utc).isoformat()
+        environment_overrides = self._audited_environment_overrides(env)
+        self.logger.info("RUN cwd=%s command=%s", cwd, display)
+        self.raise_if_cancelled()
+
+        checkpoint_path: Path | None = None
+        checkpoint_identity: dict[str, object] | None = None
+        if self.resume and expected_paths:
+            checkpoint_path, checkpoint_identity = self._command_checkpoint(
+                argv, cwd, stdin, required_paths, expected_paths,
+            )
+            if self._reusable_command_checkpoint(
+                checkpoint_path, checkpoint_identity, expected_paths, migrate=True,
+            ):
+                try:
+                    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    checkpoint = {}
+                current_outputs = output_fingerprints(expected_paths)
+                if (
+                    checkpoint.get("identity") == checkpoint_identity
+                    and checkpoint.get("output_fingerprints") == current_outputs
+                    and all(
+                        not item.get("missing") and int(item.get("size", 0)) > 0
+                        for item in current_outputs
+                    )
+                ):
+                    result = CommandResult(
+                        argv, 0, "[AutoGMX] 已从命令断点复用已验证输出。", "", cwd,
+                    )
+                    record = {
+                        "timestamp_utc": stamp,
+                        "cwd": str(cwd),
+                        "command": list(argv),
+                        "stdin": stdin,
+                        "returncode": 0,
+                        "stdout": result.stdout,
+                        "stderr": "",
+                        "timed_out": False,
+                        "cancelled": False,
+                        "resumed": True,
+                        "timeout_seconds": timeout,
+                        "environment_overrides": environment_overrides,
+                    }
+                    self._append_command_record(record)
+                    return result
+
+        timed_out = False
+        cancelled = False
+        stop_outcome: ProcessStopOutcome | None = None
+        checkpoint_paths = tuple(Path(path) for path in checkpoint_paths)
+        if not checkpoint_paths:
+            checkpoint_paths = self._checkpoint_paths(expected_paths, None)
+        if self.dry_run:
+            result = CommandResult(argv, 0, "[dry-run]", "", cwd)
+        else:
+            process_env = os.environ.copy()
+            if env:
+                process_env.update({str(k): str(v) for k, v in env.items()})
+            process_options: dict[str, object] = {}
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                # The GUI already captures stdout/stderr into its log panel.
+                # Stoppable tasks need a real (hidden) console/process group so
+                # CTRL_BREAK reaches native GROMACS and lets it write a fresh
+                # checkpoint. Non-stoppable helpers use CREATE_NO_WINDOW.
+                if (
+                    self.stop_file is not None
+                    and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP")
+                ):
+                    # CREATE_NEW_CONSOLE causes CREATE_NEW_PROCESS_GROUP to be
+                    # ignored on Windows.  Keep the process-group contract
+                    # valid; hiding the window is secondary to signalability.
+                    process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    process_options["creationflags"] = subprocess.CREATE_NO_WINDOW
+            callback = on_output or CONSOLE_OUTPUT
+            execute = self._run_streaming if callback else self._run_interruptible
+            result, timed_out, cancelled, stop_outcome = execute(
+                argv,
+                cwd=cwd,
+                stdin=stdin,
+                env=process_env,
+                timeout=timeout,
+                process_options=process_options,
+                stage=stage,
+                replica=replica,
+                checkpoint_paths=checkpoint_paths,
+                **({'on_output': callback} if callback else {}),
+            )
+
+        record = {
+            "timestamp_utc": stamp,
+            "cwd": str(cwd),
+            "command": list(argv),
+            "stdin": stdin,
+            "returncode": result.returncode,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "stop_state": stop_outcome.state if stop_outcome else None,
+            "resumed": False,
+            "timeout_seconds": timeout,
+            "environment_overrides": environment_overrides,
+        }
+        self._append_command_record(record)
+
+        combined = f"{result.stdout}\n{result.stderr}"
+        if cancelled:
+            request = self._matching_stop_request(cwd) or {}
+            reason = str(request.get("reason") or "用户请求停止")
+            state = (
+                self._aggregate_state(stop_outcome.state)
+                if stop_outcome is not None else "STOP_REQUESTED"
+            )
+            if state == "SAFE_STOP_TIMEOUT" and allow_failure:
+                return result
+            if state == "SIGNAL_FAILED" and allow_failure:
+                return result
+            raise WorkflowCancelled(self._cancel_message(state, reason))
+        if timed_out and not allow_failure:
+            tail = combined[-4000:].strip()
+            detail = f"\n{tail}" if tail else ""
+            raise CommandExecutionError(
+                f"命令在 {float(timeout or 0):g} 秒后超时，已停止：{display}{detail}"
+            )
+        if timed_out:
+            return result
+        fatal_tokens = ("Fatal error", "Particle coordinate is nan")
+        if (result.returncode != 0 or any(t in combined for t in fatal_tokens)) and not allow_failure:
+            tail = combined[-4000:].strip()
+            raise CommandExecutionError(
+                f"Command failed (exit {result.returncode}): {display}\n{tail}"
+            )
+
+        if not self.dry_run:
+            missing_outputs = [
+                str(Path(p))
+                for p in expected_paths
+                if not Path(p).is_file() or Path(p).stat().st_size == 0
+            ]
+            if missing_outputs and not allow_failure:
+                raise ValidationError(
+                    "Command completed but expected output is absent/empty: "
+                    + ", ".join(missing_outputs)
+                )
+        if (
+            self.resume
+            and checkpoint_path is not None
+            and checkpoint_identity is not None
+            and expected_paths
+            and not self.dry_run
+            and result.returncode == 0
+        ):
+            self._write_json_atomic(checkpoint_path, {
+                "schema_version": 1,
+                "completed_utc": datetime.now(timezone.utc).isoformat(),
+                "identity": checkpoint_identity,
+                "output_fingerprints": output_fingerprints(expected_paths),
+            })
+        return result

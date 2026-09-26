@@ -1,0 +1,12 @@
+; Reference only. Runtime files are generated from project.yaml.
+integrator = md
+dt = 0.002
+continuation = yes
+tcoupl = V-rescale
+tc-grps = Solute Solvent_and_ions
+pcoupl = Parrinello-Rahman
+pcoupltype = isotropic
+constraints = h-bonds
+coulombtype = PME
+cutoff-scheme = Verlet
+

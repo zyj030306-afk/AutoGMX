@@ -1,0 +1,7 @@
+; Reference only. Runtime files are generated from project.yaml.
+integrator = steep
+nsteps = 500
+emtol = 1000
+cutoff-scheme = Verlet
+coulombtype = Cut-off
+pbc = xyz

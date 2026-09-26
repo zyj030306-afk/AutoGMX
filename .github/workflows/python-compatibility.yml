@@ -1,0 +1,39 @@
+name: Python bootstrap compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**/*.py"
+      - "pyproject.toml"
+      - "environment*.yml"
+      - ".github/workflows/python-compatibility.yml"
+  pull_request:
+
+jobs:
+  bootstrap:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install test-only bootstrap dependencies
+        run: python -m pip install --disable-pip-version-check pytest PyYAML
+      - name: Compile all source files
+        run: python -m compileall -q analysis app config configs installer virtualization workflow *.py
+      - name: Run compatibility and installer safety tests
+        run: >-
+          python -m pytest -q
+          tests/test_python_compatibility_v056.py
+          tests/test_version_policy.py
+          tests/test_installer_layer_v055.py
+          tests/test_install_verify_readonly_v055.py
+          tests/test_wsl_backend_v055.py
+

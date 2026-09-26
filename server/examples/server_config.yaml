@@ -1,0 +1,37 @@
+project:
+  name: server_md_example
+  input_structure: ../input/complex.pdb
+  output_directory: ../projects/server_md_example
+components:
+  selected: [component_1]
+  proteins: [component_1]
+  ligands: []
+  protein: component_1
+  ligand: null
+environment:
+  ph: 7.4
+  salt:
+    enabled: false
+    component: null
+    amount_mM: 0
+    neutralize: true
+  solution:
+    category: ion
+    component: NaCl
+    amount: 0
+    unit: mM
+    incorporation: automatic
+forcefield:
+  protein: amber99sb-ildn
+  ligand: gaff2
+  water: tip3p
+simulation:
+  temperature_K: 300
+  pressure_bar: 1.0
+  timestep_fs: 2
+  production_time_ns: 10
+  replicas: 1
+hardware:
+  use_gpu: false
+  mpi_ranks: 1
+  openmp_threads: 8

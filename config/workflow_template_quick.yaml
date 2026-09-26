@@ -1,0 +1,37 @@
+schema_version: 1
+id: quick_check
+version: 1
+title: 快速预检
+description: 用短模拟发现拓扑、构象、环境和性能问题，不用于正式收敛结论。
+defaults:
+  box:
+    selection_mode: auto
+    type: dodecahedron
+    distance_nm: 1.0
+  simulation:
+    temperature_K: 300
+    pressure_bar: 1.0
+    nvt_time_ps: 250
+    npt_time_ps: 500
+    production_time_ns: 10
+    replicas: 1
+    trajectory_interval_ps: 10
+    energy_interval_ps: 2
+  environment:
+    salt:
+      enabled: true
+      component: NaCl
+      amount_mM: 150
+      neutralize: true
+protocol:
+  heating:
+    enabled: false
+    start_K: 50
+    duration_ps: 0
+  restraint_schedule_kj_mol_nm2: [1000, 0]
+  npt_auto_extend_ps: 0
+  npt_max_total_ps: 500
+  publication_claim: exploratory-only
+evidence:
+  type: autogmx
+  note: 该模板只做技术预检，报告必须显示探索性警告。

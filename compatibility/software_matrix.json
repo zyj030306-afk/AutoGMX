@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {"name": "PowerShell", "minimum": "5.1", "status": "syntax-tested", "capabilities": ["script parser", "TLS 1.2", "UAC relaunch"]},
+    {"name": "WSL", "minimum": "WSL2", "status": "capability-test-required", "capabilities": ["--status", "--version", "--list --verbose", "bash", "python3"]},
+    {"name": "Micromamba", "status": "pinned-sha256", "capabilities": ["--version", "create", "run"]},
+    {"name": "Open Babel", "status": "optional-capability-test", "capabilities": ["obabel -V"]},
+    {"name": "AmberTools", "status": "optional-capability-test", "capabilities": ["antechamber -h", "parmchk2 -h", "tleap -h"]},
+    {"name": "NVIDIA", "status": "optional-capability-test", "capabilities": ["nvidia-smi", "nvcc --version"]}
+  ]
+}

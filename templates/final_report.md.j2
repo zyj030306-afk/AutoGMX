@@ -1,0 +1,50 @@
+# Molecular Dynamics Simulation Report
+
+This optional template is retained for downstream customization. The built-in
+reporter writes only evidence found in the project directory and never invents
+missing values.
+
+{% if figures is defined %}
+{% for figure in figures %}
+{% set meta = figure.figure_metadata | default({}) %}
+{% set object_a = meta.object_a | default({}) %}
+{% set object_b = meta.object_b | default(none) %}
+## Figure {{ loop.index }} — {{ figure.title | default("Untitled analysis") }}
+
+{% if figure.image is defined %}![{{ figure.title | default("analysis figure") }}]({{ figure.image }}){% endif %}
+
+**Objects and selections**
+
+- Object A: {{ object_a.name | default("not recorded") }}; component ID
+  {{ object_a.component_id | default("not recorded") }}; role
+  {{ object_a.role | default("not recorded") }}; index/atom group
+  {{ object_a.selection | default("not recorded") }}.
+{% if object_b %}
+- Object B: {{ object_b.name | default("not recorded") }}; component ID
+  {{ object_b.component_id | default("not recorded") }}; role
+  {{ object_b.role | default("not recorded") }}; index/atom group
+  {{ object_b.selection | default("not recorded") }}.
+{% else %}
+- Object B: not applicable (single-object analysis).
+{% endif %}
+- Method: {{ meta.method | default("not recorded") }}.
+- Atom/index selections: {{ meta.selections | default("not recorded") }}.
+- Reference/fitting: {{ meta.reference | default("not recorded") }}.
+- Time interval: {{ meta.time_range | default("not recorded") }}.
+- Units: {{ meta.units | default("not recorded") }}.
+- Question answered: {{ meta.question | default("not recorded") }}.
+
+**Caption**
+
+{{ figure.caption | default("No evidence-backed caption was generated.") }}
+
+**Data-backed interpretation**
+
+{{ figure.analysis | default("No numeric data were available; no trend was inferred.") }}
+
+**Limitations**
+
+{{ figure.caution | default("The figure is descriptive and does not establish causality.") }}
+
+{% endfor %}
+{% endif %}

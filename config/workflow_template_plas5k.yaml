@@ -1,0 +1,55 @@
+schema_version: 1
+id: plas5k
+version: 1
+title: PLAS-5k 协议复现
+description: 复现PLAS-5k公开方法中的盒、质子化、升温、平衡和五重复生产设置。
+defaults:
+  forcefield:
+    protein: amber14sb
+    ligand: gaff2
+  analysis:
+    start_time_ns: null
+  box:
+    selection_mode: manual
+    type: triclinic
+    semantic_type: orthorhombic
+    angles_deg: [90, 90, 90]
+    distance_nm: 1.0
+  simulation:
+    temperature_K: 300
+    pressure_bar: 1.01325
+    nvt_time_ps: 1000
+    npt_time_ps: 2000
+    production_time_ns: 4
+    replicas: 5
+    trajectory_interval_ps: 100
+    energy_interval_ps: 2
+  environment:
+    ph: 7.4
+    protonation:
+      method: hpp-import
+      allow_default_protonation: false
+    salt:
+      enabled: false
+      component: NaCl
+      amount_mM: 0
+      neutralize: true
+    special_components:
+      structural_water: review-retain
+      retain_cofactors: true
+protocol:
+  heating:
+    enabled: true
+    start_K: 50
+    duration_ps: 50
+  restraint_schedule_kcal_mol_a2:
+    start: 10
+    halvings: 10
+    final: 0
+  npt_auto_extend_ps: 0
+  npt_max_total_ps: 2000
+  publication_claim: protocol-reproduction
+evidence:
+  type: publication
+  citation: https://doi.org/10.1038/s41597-022-01631-9
+  note: 原文使用OpenMM；AutoGMX/GROMACS只能做方法语义复现，报告必须列出引擎差异。

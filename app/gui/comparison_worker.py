@@ -1,0 +1,102 @@
+"""Qt wrapper for the Qt-free comparison engine."""
+from __future__ import annotations
+
+from PySide6.QtCore import QObject, Signal, Slot
+
+from analysis.comparison import ComparisonCancelled, ComparisonEngine
+
+
+class ComparisonWorker(QObject):
+    started = Signal()
+    progress = Signal(str, float)
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, request, datasets, cancel_event) -> None:
+        super().__init__()
+        self.request = request
+        self.datasets = datasets
+        self.cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        event = self.cancel_event
+        checker = getattr(event, "is_set", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(event)
+
+    @Slot()
+    def run(self) -> None:
+        self.started.emit()
+        try:
+            engine = ComparisonEngine(
+                self.request,
+                self.datasets,
+                progress=lambda message, percent: self.progress.emit(message, float(percent)),
+                cancelled=self._cancelled,
+            )
+            result = engine.run()
+        except ComparisonCancelled as exc:
+            self.cancelled.emit(str(exc) or "comparison cancelled")
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced to GUI
+            self.failed.emit(str(exc))
+            return
+        self.finished.emit(result)
+
+
+class ComparisonColorRerenderWorker(QObject):
+    """Rerender completed comparison plots without rediscovering or recomputing data."""
+
+    started = Signal()
+    progress = Signal(str, float)
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, results, output_root, system_colors, cancel_event) -> None:
+        super().__init__()
+        self.results = tuple(results)
+        self.output_root = output_root
+        self.system_colors = dict(system_colors)
+        self.cancel_event = cancel_event
+
+    def _cancelled(self) -> bool:
+        checker = getattr(self.cancel_event, "is_set", None)
+        return bool(checker()) if callable(checker) else bool(self.cancel_event)
+
+    @Slot()
+    def run(self) -> None:
+        self.started.emit()
+        try:
+            from analysis.comparison_plotting import rerender_pairwise_plots
+            from analysis.comparison_reporting import write_comparison_report
+
+            self.progress.emit("正在更新比较图形颜色…", 0.2)
+            manifest = rerender_pairwise_plots(
+                self.results,
+                self.output_root,
+                self.system_colors,
+                cancelled=self._cancelled,
+            )
+            if self._cancelled():
+                raise ComparisonCancelled("comparison color rerender cancelled")
+            summary_path = self.output_root / "comparison_summary.json"
+            report_path = write_comparison_report(
+                self.output_root,
+                summary_path,
+                manifest,
+                cancelled=self._cancelled,
+            )
+            self.progress.emit("比较图形颜色已更新。", 1.0)
+        except ComparisonCancelled as exc:
+            self.cancelled.emit(str(exc) or "comparison color rerender cancelled")
+            return
+        except Exception as exc:  # noqa: BLE001 - surfaced to GUI
+            self.failed.emit(str(exc))
+            return
+        self.finished.emit({"status": "succeeded", "report_path": report_path, "plot_manifest": manifest})
+
+
+__all__ = ["ComparisonWorker", "ComparisonColorRerenderWorker"]
