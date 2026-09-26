@@ -132,6 +132,11 @@ def test_source_archive_uses_active_release_identity(tmp_path: Path, monkeypatch
         "ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md",
         "RELEASE_NOTES_v0.6.22.md",
         "docs/releases/v0.6.22.md",
+        "ANALYSIS_V12_PRE_REPAIR_AUDIT.md",
+        "ANALYSIS_SCIENTIFIC_CORRECTNESS_V12_REPORT.md",
+        "REAL_GROMACS_VALIDATION_CHECKLIST.md",
+        "RELEASE_NOTES_v0.6.23.md",
+        "docs/releases/v0.6.23.md",
         f"docs/releases/v{current}.md",
     } <= paths
 

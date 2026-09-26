@@ -14,6 +14,8 @@ import re
 from typing import Any, Mapping, Sequence
 
 from .result_model import AnalysisStatus
+from .scientific_identity import SASA_IMAGE_POLICY_ID
+from .trajectory_roles import METRIC_TRAJECTORY_ROLES
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,145 @@ class TrajectoryScientificValidator:
         if data.get("effective_pbc_reference") is not None and not data.get("effective_pbc_reference_sha256"):
             return _suspect("PBC_REFERENCE_IDENTITY_MISSING", "Effective PBC reference path is recorded without a content identity")
         return _pass("Trajectory PBC and fit policy are internally consistent")
+
+
+class TrajectoryRoleProvenanceValidator:
+    """Ensure the recorded trajectory role matches the actual command fit."""
+
+    def validate(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+        data = _mapping(evidence)
+        parameters = _mapping(data.get("parameters")) or data
+        trajectory_policy = _mapping(data.get("trajectory_policy"))
+        role = str(
+            parameters.get("trajectory_role")
+            or trajectory_policy.get("metric_trajectory_role")
+            or ""
+        )
+        if not role:
+            return _suspect("TRAJECTORY_PROVENANCE_INCOMPLETE", "Trajectory role is not recorded")
+        known_roles = set(METRIC_TRAJECTORY_ROLES.values())
+        if role not in known_roles:
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_ROLE_UNKNOWN",
+                "Trajectory role is not one of the canonical Analysis roles",
+                trajectory_role=role,
+                known_roles=sorted(known_roles),
+            )
+        policy_role = trajectory_policy.get("metric_trajectory_role")
+        parameter_role = parameters.get("trajectory_role")
+        metric_policy = _mapping(parameters.get("metric_pbc_policy"))
+        definition = _mapping(parameters.get("trajectory_definition"))
+        role_evidence = [
+            value for value in (
+                policy_role, parameter_role, metric_policy.get("trajectory_role"),
+                definition.get("role"),
+            ) if value not in {None, ""}
+        ]
+        if any(str(value) != role for value in role_evidence):
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Trajectory role evidence differs across plan, metric PBC policy and trajectory definition",
+                trajectory_role=role, role_evidence=role_evidence,
+            )
+        fit = _mapping(data.get("fit"))
+        applied_evidence = [
+            value for value in (
+                fit.get("applied"), parameters.get("fit_applied"),
+                definition.get("fitting_applied"),
+            ) if value is not None
+        ]
+        if any(type(value) is not bool for value in applied_evidence) or len(set(applied_evidence)) > 1:
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Explicit fit-applied evidence is malformed or contradictory",
+                trajectory_role=role, fit_applied_evidence=applied_evidence,
+            )
+        fit_applied = applied_evidence[0] if applied_evidence else None
+        fit_group_evidence = [
+            str(value) for value in (
+                fit.get("group"), parameters.get("fit_group"), definition.get("fit_group"),
+            ) if value not in {None, ""}
+        ]
+        fit_reference_evidence = [
+            str(value) for value in (
+                fit.get("reference"), parameters.get("fit_reference"), definition.get("fit_reference"),
+            ) if value not in {None, ""}
+        ]
+        if len(set(fit_group_evidence)) > 1 or len(set(fit_reference_evidence)) > 1:
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Fit group or fit reference evidence contradicts across provenance fields",
+                trajectory_role=role,
+                fit_group_evidence=fit_group_evidence,
+                fit_reference_evidence=fit_reference_evidence,
+            )
+        fit_group = fit_group_evidence[0] if fit_group_evidence else None
+        fit_reference = fit_reference_evidence[0] if fit_reference_evidence else None
+        command = _mapping(parameters.get("actual_command") or data.get("actual_command"))
+        argv = [str(item) for item in (command.get("argv") or ())]
+        command_fit_flags = command.get("fit_flags", command.get("fit_flag", ()))
+        if not isinstance(command_fit_flags, Sequence) or isinstance(command_fit_flags, (str, bytes)):
+            command_fit_flags = ()
+        if role == "geometry" and (
+            fit_applied is True
+            or fit_group not in {None, ""}
+            or fit_reference not in {None, ""}
+            or any(str(flag) == "-fit" for flag in command_fit_flags)
+            or "-fit" in argv
+        ):
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Geometry metrics record or execute a metric-specific fit",
+                trajectory_role=role, fit_applied=fit_applied,
+                fit_group=fit_group, fit_reference=fit_reference,
+                fit_flags=list(command_fit_flags),
+            )
+        if role == "geometry" and fit_applied is not False:
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Geometry trajectory must explicitly record fitting_applied=false",
+                trajectory_role=role, fit_applied=fit_applied,
+            )
+        if role == "geometry" and (
+            not definition
+            or definition.get("role") != "geometry"
+            or definition.get("fitting_applied") is not False
+        ):
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Geometry trajectory definition must explicitly separate its role and no-fit semantics",
+                trajectory_role=role,
+                definition_role=definition.get("role"),
+                definition_fitting_applied=definition.get("fitting_applied"),
+            )
+        if role == "aligned" and fit_applied is not True:
+            return _invalid(
+                "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                "Aligned trajectory must explicitly record that fitting was applied",
+                trajectory_role=role, fit_applied=fit_applied,
+            )
+        parameter_path = parameters.get("trajectory_path")
+        command_path = None
+        if "-f" in argv and argv.index("-f") + 1 < len(argv):
+            command_path = argv[argv.index("-f") + 1]
+        recorded_path = trajectory_policy.get("metric_trajectory_path") or parameter_path
+        if command_path and recorded_path:
+            try:
+                from pathlib import Path
+                if Path(command_path).resolve() != Path(str(recorded_path)).resolve():
+                    return _invalid(
+                        "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                        "Actual command trajectory path differs from role provenance",
+                        command_path=command_path, recorded_path=str(recorded_path),
+                    )
+            except OSError:
+                if str(command_path) != str(recorded_path):
+                    return _invalid(
+                        "TRAJECTORY_PROVENANCE_INCONSISTENT",
+                        "Actual command trajectory path differs from role provenance",
+                        command_path=command_path, recorded_path=str(recorded_path),
+                    )
+        return _pass("Trajectory role, fit semantics and resolved command are consistent", trajectory_role=role)
 
 
 class SamplingScientificValidator:
@@ -414,6 +555,12 @@ class SASASurfaceGeometryValidator:
                 str(spatial.get("reason") or code or "SASA surface spatial assembly failed"),
                 assembly_status=status, assembly_code=code,
             )
+        if spatial.get("image_policy_id") != SASA_IMAGE_POLICY_ID:
+            return _invalid(
+                "SASA_IMAGE_POLICY_ID_INVALID",
+                "SASA spatial assembly does not expose the canonical per-frame image policy",
+                image_policy_id=spatial.get("image_policy_id"),
+            )
         if (
             spatial.get("trajectory_role") != "SASAAnalysisTrajectory"
             or spatial.get("fitting_applied") is not False
@@ -497,13 +644,13 @@ class SASASurfaceGeometryValidator:
                 "SASA_SURFACE_GEOMETRY_INVALID",
                 "SASA spatial components do not partition the canonical surface",
             )
-        from .periodic_assembly import validate_frame_image_diagnostics
-        diagnostics = validate_frame_image_diagnostics(spatial)
+        from .periodic_assembly import validate_sasa_frame_evidence
+        diagnostics = validate_sasa_frame_evidence(spatial)
         continuity = _mapping(spatial.get("continuity_validation"))
         if diagnostics.get("status") != "VALID":
             return _invalid(
                 "SASA_SURFACE_PBC_SPLIT",
-                "SASA surface frame-to-frame image continuity is invalid or ambiguous",
+                "SASA surface spatial frame evidence is invalid or ambiguous",
                 continuity=continuity, diagnostics=dict(diagnostics),
             )
         internal = str(spatial.get("internal_geometry_status") or "")
@@ -1404,6 +1551,7 @@ class ClusteringScientificValidator:
 
 _VALIDATORS = {
     "trajectory": TrajectoryScientificValidator,
+    "trajectory_role_provenance": TrajectoryRoleProvenanceValidator,
     "sampling": SamplingScientificValidator,
     "rmsd": RMSDScientificValidator,
     "sasa": SASAScientificValidator,
@@ -1437,6 +1585,7 @@ def validate_scientific_evidence(kind: str, evidence: Mapping[str, Any] | None) 
 
 __all__ = [
     "ScientificValidationResult", "TrajectoryScientificValidator",
+    "TrajectoryRoleProvenanceValidator",
     "SamplingScientificValidator", "RMSDScientificValidator",
     "SASAScientificValidator", "HbondScientificValidator",
     "PCAScientificValidator", "XVGScientificValidator",

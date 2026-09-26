@@ -10,6 +10,7 @@ from analysis.plan import (
     build_analysis_plan, build_planned_analysis_definition, planned_metric_definitions,
 )
 from analysis.provenance import planned_analysis_definition_digest
+from analysis.scientific_identity import SASA_COMPONENT_IMAGE_REFERENCE, SASA_IMAGE_POLICY_ID
 
 
 def _planned_digest(definitions: dict[str, object]) -> str:
@@ -157,7 +158,10 @@ def test_sasa_comparison_requires_context_surface_and_probe_parity() -> None:
         },
         "sasa_spatial_definition": {
             "status": "VALID", "trajectory_role": "SASAAnalysisTrajectory",
+            "image_policy_id": SASA_IMAGE_POLICY_ID,
+            "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
             "assembly_policy": {"policy": "multi_component_bound_complex"},
+            "compactness_validation_policy": "representative-atom-contact-exact-lattice-v2",
         },
         "metric_pbc_policy": {
             "trajectory_role": "SASAAnalysisTrajectory", "measurement_pbc_policy": "enabled",

@@ -1000,8 +1000,54 @@ def test_engine_local_metric_failure_does_not_suppress_later_success(tmp_path: P
 
 
 def test_engine_hbond_count_compares_and_distribution_is_not_implemented(tmp_path: Path) -> None:
+    hbond_parameters = {
+        "trajectory_role": "geometry",
+        "backend_semantic_family": "modern-selection",
+        "distance_definition": "donor-acceptor",
+        "distance_cutoff_nm": 0.35,
+        "angle_definition": "hydrogen-donor-acceptor",
+        "angle_cutoff_degrees": 30,
+        "angle_convention": "D-H-A angle >= 150 degrees",
+        "donor_elements": ["N", "O"],
+        "acceptor_elements": ["N", "O"],
+        "merge_policy": "merge duplicate donor-acceptor pairs",
+        "selection_semantics": "modern-selection-pairs",
+        "metric_pbc_policy": {
+            "trajectory_role": "geometry",
+            "measurement_pbc_policy": "enabled",
+            "minimum_image_policy": "enabled",
+            "tool_rmpbc_policy": "disabled_after_upstream_reconstruction",
+            "trajectory_reconstruction_owner": "AutoGMX",
+            "molecule_reconstruction_policy": "upstream",
+        },
+    }
+    receptor = {
+        "group": "Receptor", "role": "receptor",
+        "selection_identity": {
+            "status": "VALID", "semantic_type": "protein", "atom_count": 2,
+            "membership_sha256": "a" * 64, "component_ids": ["Receptor"],
+            "component_roles": [{"role": "receptor"}],
+        },
+    }
+    ligand = {
+        "group": "Ligand_A", "role": "ligand",
+        "selection_identity": {
+            "status": "VALID", "semantic_type": "ligand", "atom_count": 2,
+            "membership_sha256": "b" * 64, "component_ids": ["Ligand_A"],
+            "component_roles": [{"role": "selected_component"}],
+        },
+    }
+    hbond_identity = {
+        "parameters": hbond_parameters,
+        "selection": {"measure": ["Receptor", "Ligand_A"]},
+        "object_a": receptor,
+        "object_b": ligand,
+    }
     specs = [
-        _rmsd_spec(metric="hbond", target="receptor-LIG", output_kind="count", unit="count", y=[1.0, 2.0, 3.0]),
+        _rmsd_spec(
+            metric="hbond", target="receptor-LIG", output_kind="count", unit="count",
+            y=[1.0, 2.0, 3.0], **hbond_identity,
+        ),
         _rmsd_spec(
             metric="hbond",
             target="receptor-LIG",
@@ -1261,7 +1307,7 @@ def test_engine_csv_atomic_replace_failure_keeps_existing_target_and_cleans_temp
     assert not list(request.output_root.glob(".comparison_summary.*.tmp"))
 
 
-def test_engine_top_level_reference_fallback_difference_is_incompatible(tmp_path: Path) -> None:
+def test_engine_top_level_reference_is_not_misinterpreted_as_fit_reference(tmp_path: Path) -> None:
     datasets = {
         "one": _metric_dataset(
             tmp_path,
@@ -1277,8 +1323,7 @@ def test_engine_top_level_reference_fallback_difference_is_incompatible(tmp_path
 
     result = ComparisonEngine(_request(tmp_path), datasets).compare_all()[0]
 
-    assert result.status == "incompatible"
-    assert "fit" in str(result.warning).casefold()
+    assert result.status == "ok"
 
 
 def test_atomic_summary_write_failure_removes_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

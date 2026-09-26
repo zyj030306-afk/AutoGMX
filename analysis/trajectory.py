@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from workflow.runner import CommandRunner
 from workflow.errors import ValidationError
+from .scientific_identity import SASA_IMAGE_POLICY_ID
 
 
 def capture_effective_first_frame(
@@ -882,7 +883,7 @@ def prepare_v10_spatial_analysis_trajectories(
                 anchor_components=spatial["anchor_components"],
                 components=spatial["components"],
                 surface_atom_indices=spatial["surface_atom_indices"],
-                policy="PER_FRAME_NEAREST_IMAGE_ASSEMBLY",
+                policy=SASA_IMAGE_POLICY_ID,
             )
             definition.update(evidence)
             definition["receptor_chain_partition"] = spatial.get(

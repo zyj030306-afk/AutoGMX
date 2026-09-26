@@ -13,6 +13,11 @@ from .provenance import digest_json
 from .sasa_surface import audit_sasa_surface
 from .selection_identity import build_selection_identity
 from .trajectory_roles import AnalysisTrajectoryRouter, METRIC_TRAJECTORY_ROLES
+from .scientific_identity import (
+    SASA_COMPONENT_IMAGE_REFERENCE,
+    SASA_IMAGE_POLICY_ID,
+    SASA_MAPPING_DESCRIPTION,
+)
 from workflow.components import COFACTORS
 from workflow.system_builder import read_index_atom_groups
 
@@ -130,7 +135,10 @@ def planned_metric_definitions(
             "surface_components": spatial.get("components"),
             "assembly_policy": assembly,
             "trajectory_role": "SASAAnalysisTrajectory",
-            "periodic_image_policy": "continuous minimum-image relative to receptor anchor",
+            "image_policy_id": SASA_IMAGE_POLICY_ID,
+            "mapping_description": SASA_MAPPING_DESCRIPTION,
+            "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
+            "temporal_status": "NOT_APPLICABLE",
             "fitting_applied": False,
             "compactness_validation_policy": SASA_CONTACT_VALIDATION_POLICY,
         }
@@ -140,7 +148,10 @@ def planned_metric_definitions(
             "surface_selection": "SASA_Surface",
             "surface_membership_sha256": surface.get("surface_membership_sha256"),
             "assembly_policy": assembly,
-            "image_policy": "PER_FRAME_NEAREST_IMAGE_ASSEMBLY",
+            "image_policy_id": SASA_IMAGE_POLICY_ID,
+            "mapping_description": SASA_MAPPING_DESCRIPTION,
+            "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
+            "temporal_status": "NOT_APPLICABLE",
             "compactness_validation_policy": SASA_CONTACT_VALIDATION_POLICY,
             "requires": ["canonical_surface", "output_subset", "spatial_assembly", "compactness"],
         }

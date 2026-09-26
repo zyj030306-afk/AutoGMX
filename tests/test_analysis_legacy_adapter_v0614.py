@@ -72,6 +72,21 @@ def test_scientific_invalid_outcome_preserves_v10_reason_code(tmp_path, run):
     assert result.failure.reason_code == "SASA_SURFACE_PBC_SPLIT"
 
 
+def test_global_invalid_validation_dominates_local_suspect(tmp_path, run):
+    path = output(tmp_path)
+    data = standard(path)
+    data["provenance"][str(path)]["reference_mode"] = "first_analyzed_frame"
+    data["trajectory_validation"] = {
+        "status": "INVALID", "code": "TRAJECTORY_INVALID",
+        "message": "Trajectory evidence failed",
+    }
+
+    result = adapt(tmp_path, run, data).freeze().results[0]
+
+    assert result.status is AnalysisStatus.INVALID
+    assert result.failure.reason_code == "GLOBAL_SCIENTIFIC_VALIDATION_FAILED"
+
+
 @pytest.mark.parametrize('analysis,target,path,expected', [
     ('hbond', 'receptor-ligand', 'receptor_ligand_count.xvg', 'hbond_count'),
     ('hbond', 'receptor-ligand', 'receptor_ligand_distance_distribution.xvg', 'hbond_distance'),

@@ -23,6 +23,11 @@ from analysis.artifact_manifest import ArtifactManifest, _safe_path
 from analysis.legacy_result_adapter import load_snapshot_or_legacy, _verified_publication
 from analysis.result_model import AnalysisStatus
 from analysis.result_registry import load_frozen_registry
+from analysis.scientific_identity import (
+    SASA_COMPONENT_IMAGE_REFERENCE,
+    SASA_IMAGE_POLICY_ID,
+    canonical_hbond_backend_family,
+)
 
 
 _LEGACY_COMPARISON_WARNING = (
@@ -1146,11 +1151,36 @@ def _compatibility(reference: SeriesSource, comparator: SeriesSource) -> tuple[s
         right = _contact_scientific_identity(cmp_provenance)
         if left is None or right is None or left != right:
             return None, "SCIENTIFIC_COMPARISON_INCOMPATIBLE: CONTACT_COMPARISON_INCOMPATIBLE: atom basis, geometry trajectory or metric PBC definition differs or is unrecorded"
+    if metric == "distance":
+        left = _distance_scientific_identity(ref_provenance)
+        right = _distance_scientific_identity(cmp_provenance)
+        if left is None or right is None or left != right:
+            return None, (
+                "SCIENTIFIC_COMPARISON_INCOMPATIBLE: "
+                "DISTANCE_COMPARISON_INCOMPATIBLE: measurement definition, "
+                "selection semantics, trajectory role or metric PBC definition "
+                "differs or is unrecorded"
+            )
+    if metric == "hbond":
+        left = _hbond_scientific_identity(ref_provenance)
+        right = _hbond_scientific_identity(cmp_provenance)
+        if left is None or right is None or left != right:
+            return None, (
+                "SCIENTIFIC_COMPARISON_INCOMPATIBLE: "
+                "HBOND_COMPARISON_INCOMPATIBLE: effective backend geometry, "
+                "selection semantics, trajectory role or metric PBC definition "
+                "differs or is unrecorded"
+            )
     if metric == "sasa":
         left = _sasa_scientific_identity(ref_provenance)
         right = _sasa_scientific_identity(cmp_provenance)
         if left is None or right is None or left != right:
-            return None, "SCIENTIFIC_COMPARISON_INCOMPATIBLE: SASA_COMPARISON_INCOMPATIBLE: context, surface definition, probe, ndots or metric PBC differs or is unrecorded"
+            return None, (
+                "SCIENTIFIC_COMPARISON_INCOMPATIBLE: SASA_COMPARISON_INCOMPATIBLE: "
+                "image policy, component image reference, assembly/compactness, "
+                "context, surface, probe, ndots, trajectory role or metric PBC "
+                "differs or is unrecorded"
+            )
     if metric in {"rmsd", "ligand_rmsd", "rmsf"}:
         reference_parameters = ref_provenance.get("parameters")
         comparator_parameters = cmp_provenance.get("parameters")
@@ -1288,10 +1318,10 @@ def _fit_identity(provenance: Mapping[str, object]) -> object:
     fit = provenance.get("fit")
     if not isinstance(fit, Mapping):
         fit = {}
-    payload = dict(fit)
-    if "reference" not in payload and provenance.get("reference") is not None:
-        payload["reference"] = provenance.get("reference")
-    return _without_ignored_local_fields(payload)
+    # ``reference`` at the provenance root describes a trajectory in older
+    # records, but it is not evidence of a fit reference.  Only the explicit
+    # fit object participates in fit compatibility.
+    return _without_ignored_local_fields(dict(fit))
 
 
 def rmsd_reference_policy(provenance: Mapping[str, object]) -> str | None:
@@ -1404,6 +1434,266 @@ def _contact_scientific_identity(provenance: Mapping[str, object]) -> object | N
     }
 
 
+def _provenance_parameters(provenance: Mapping[str, object]) -> Mapping[str, object]:
+    parameters = provenance.get("parameters")
+    return parameters if isinstance(parameters, Mapping) else {}
+
+
+def _metric_trajectory_role(provenance: Mapping[str, object], parameters: Mapping[str, object]) -> str | None:
+    policy = parameters.get("metric_pbc_policy")
+    trajectory_policy = provenance.get("trajectory_policy")
+    roles = [str(value).strip() for value in (
+        parameters.get("trajectory_role"),
+        policy.get("trajectory_role") if isinstance(policy, Mapping) else None,
+        trajectory_policy.get("metric_trajectory_role")
+        if isinstance(trajectory_policy, Mapping) else None,
+    ) if value is not None and str(value).strip()]
+    return roles[0] if roles and all(value == roles[0] for value in roles) else None
+
+
+def _selection_semantics_for_pair(
+    provenance: Mapping[str, object], parameters: Mapping[str, object],
+) -> object | None:
+    """Return stable, membership-bound identities for both measured groups."""
+
+    def selection_identity(value: object) -> object | None:
+        if not isinstance(value, Mapping) or value.get("status") != "VALID":
+            return None
+        semantic_type = str(value.get("semantic_type") or "").strip()
+        membership = str(value.get("membership_sha256") or "").strip().lower()
+        try:
+            atom_count = int(value.get("atom_count"))
+        except (TypeError, ValueError):
+            return None
+        if (
+            not semantic_type or atom_count < 1 or len(membership) != 64
+            or any(character not in "0123456789abcdef" for character in membership)
+        ):
+            return None
+        roles = value.get("component_roles")
+        component_ids = value.get("component_ids")
+        return {
+            "semantic_type": semantic_type,
+            "atom_count": atom_count,
+            "membership_sha256": membership,
+            "component_ids": _without_ignored_local_fields(component_ids),
+            "component_roles": _without_ignored_local_fields(roles),
+        }
+
+    objects = []
+    for key in ("object_a", "object_b"):
+        value = provenance.get(key)
+        if not isinstance(value, Mapping) or not value.get("group") or not value.get("role"):
+            return None
+        identity = selection_identity(value.get("selection_identity"))
+        if identity is None:
+            return None
+        objects.append({
+            "group": _without_ignored_local_fields(value.get("group")),
+            "role": value.get("role"),
+            "selection_identity": identity,
+        })
+    selection = provenance.get("selection")
+    selection_semantics = parameters.get("selection_semantics")
+    measure = selection.get("measure") if isinstance(selection, Mapping) else None
+    if measure is None or not str(selection_semantics or "").strip():
+        return None
+    return {
+        "object_a": objects[0],
+        "object_b": objects[1],
+        "measure": _without_ignored_local_fields(measure),
+        "declared": selection_semantics,
+    }
+
+
+def _distance_scientific_identity(provenance: Mapping[str, object]) -> object | None:
+    """Return the complete identity of a distance observable.
+
+    Distance values are only quantitatively comparable when the center/atom
+    definition, selections, trajectory role, effective PBC policy and backend
+    semantics are all evidenced.  Raw GROMACS version strings are deliberately
+    excluded from this identity.
+    """
+
+    parameters = _provenance_parameters(provenance)
+    policy = parameters.get("metric_pbc_policy")
+    policy = policy if isinstance(policy, Mapping) else {}
+    command = parameters.get("actual_command")
+    command = command if isinstance(command, Mapping) else {}
+    metric_text = " ".join(
+        str(provenance.get("metric") or "").casefold()
+        .replace("_", " ").replace("-", " ").split()
+    )
+    measurement_type = parameters.get("measurement_type") or parameters.get("distance_definition")
+    if measurement_type is None:
+        if "center of mass" in metric_text or "com" in metric_text:
+            measurement_type = "center_of_mass_separation"
+        elif "center of geometry" in metric_text or "cog" in metric_text:
+            measurement_type = "center_of_geometry_separation"
+        elif "minimum" in metric_text or "atom pair" in metric_text:
+            measurement_type = "minimum_atom_pair_distance"
+    if measurement_type is None:
+        return None
+    center_definition = parameters.get("center_definition")
+    if center_definition is None:
+        if str(measurement_type) == "center_of_mass_separation":
+            center_definition = "center_of_mass"
+        elif str(measurement_type) == "center_of_geometry_separation":
+            center_definition = "center_of_geometry"
+        elif str(measurement_type) == "minimum_atom_pair_distance":
+            center_definition = "atom_pair"
+    role = _metric_trajectory_role(provenance, parameters)
+    measurement_pbc = (
+        policy.get("measurement_pbc_policy")
+        or parameters.get("measurement_pbc_policy")
+        or parameters.get("measurement_pbc")
+    )
+    minimum_image = (
+        policy.get("minimum_image_policy")
+        or parameters.get("minimum_image_policy")
+        or parameters.get("minimum_image_pbc")
+    )
+    rmpbc = (
+        policy.get("tool_rmpbc_policy")
+        or parameters.get("tool_rmpbc_policy")
+        or parameters.get("rmpbc_ownership")
+    )
+    backend = (
+        parameters.get("backend_semantic_family")
+        or parameters.get("backend")
+        or command.get("backend")
+    )
+    selection = _selection_semantics_for_pair(provenance, parameters)
+    mass_weighting = (
+        parameters.get("mass_weighting_semantics")
+        or parameters.get("mass_weighting")
+        or command.get("mass_weighting")
+    )
+    if mass_weighting is None:
+        mass_weighting = "not_applicable" if center_definition != "center_of_mass" else None
+    if any(value is None or value == "" for value in (
+        role, center_definition, mass_weighting, measurement_pbc,
+        minimum_image, rmpbc, backend, selection,
+    )):
+        return None
+    if str(measurement_type) not in {
+        "center_of_mass_separation", "center_of_geometry_separation",
+        "atom_pair_distance", "minimum_atom_pair_distance",
+    }:
+        return None
+    if str(center_definition) not in {
+        "center_of_mass", "center_of_geometry", "atom", "atom_pair",
+    }:
+        return None
+    return {
+        "measurement_type": str(measurement_type),
+        "trajectory_role": str(role),
+        "selection": selection,
+        "selection_semantics": parameters.get("selection_semantics"),
+        "center_definition": center_definition,
+        "mass_weighting_semantics": mass_weighting,
+        "measurement_pbc_policy": measurement_pbc,
+        "minimum_image_policy": minimum_image,
+        "rmpbc_ownership": rmpbc,
+        "backend_semantic_family": backend,
+    }
+
+
+def _hbond_scientific_identity(provenance: Mapping[str, object]) -> object | None:
+    """Return the effective H-bond definition, independent of raw version."""
+
+    parameters = _provenance_parameters(provenance)
+    effective = parameters.get("effective_geometry")
+    effective = effective if isinstance(effective, Mapping) else {}
+    policy = parameters.get("metric_pbc_policy")
+    policy = policy if isinstance(policy, Mapping) else {}
+    command = parameters.get("actual_command")
+    command = command if isinstance(command, Mapping) else {}
+    backend_families = []
+    for backend in (
+        parameters.get("backend_semantic_family"), parameters.get("backend"),
+        effective.get("backend"), command.get("backend"),
+    ):
+        if backend is None or not str(backend).strip():
+            continue
+        family = canonical_hbond_backend_family(backend)
+        if family is None:
+            return None
+        backend_families.append(family)
+    if not backend_families or any(
+        family != backend_families[0] for family in backend_families[1:]
+    ):
+        return None
+    backend_family = backend_families[0]
+
+    def first(*keys: str) -> object:
+        for key in keys:
+            if key in parameters and parameters.get(key) is not None:
+                return parameters.get(key)
+            if key in effective and effective.get(key) is not None:
+                return effective.get(key)
+        return None
+
+    distance_definition = first("distance_definition")
+    distance_cutoff = first("distance_cutoff_nm")
+    angle_definition = first("angle_definition")
+    angle_cutoff = first("angle_cutoff_degrees")
+    angle_convention = first("angle_convention")
+    donor_elements = first("donor_elements")
+    acceptor_elements = first("acceptor_elements")
+    donor_rule = first("donor_rule")
+    nitrogen_acceptors = first("nitrogen_acceptors")
+    merge_policy = first("merge_policy")
+    merge_pairs = first("merge_duplicate_donor_acceptor_pairs")
+    if angle_definition is None and angle_convention is not None:
+        angle_definition = str(angle_convention)
+    if donor_elements is None and donor_rule is not None:
+        donor_elements = ("topology-default", donor_rule)
+    if acceptor_elements is None and nitrogen_acceptors is not None:
+        acceptor_elements = ("nitrogen_acceptors", bool(nitrogen_acceptors))
+    if merge_policy is None and merge_pairs is not None:
+        merge_policy = "merge duplicate donor-acceptor pairs" if bool(merge_pairs) else "keep duplicate donor-acceptor pairs separate"
+    role = _metric_trajectory_role(provenance, parameters)
+    measurement_pbc = policy.get("measurement_pbc_policy") or parameters.get("measurement_pbc_policy")
+    minimum_image = policy.get("minimum_image_policy") or parameters.get("minimum_image_policy")
+    rmpbc = policy.get("tool_rmpbc_policy") or parameters.get("tool_rmpbc_policy")
+    reconstruction_owner = policy.get("trajectory_reconstruction_owner") or parameters.get(
+        "trajectory_reconstruction_owner"
+    )
+    molecule_reconstruction = policy.get("molecule_reconstruction_policy") or parameters.get(
+        "molecule_reconstruction_policy"
+    )
+    selection = _selection_semantics_for_pair(provenance, parameters)
+    if any(value is None or value == "" for value in (
+        distance_definition, distance_cutoff, angle_definition, angle_cutoff,
+        angle_convention, donor_elements, acceptor_elements, merge_policy,
+        role, measurement_pbc, minimum_image, rmpbc, reconstruction_owner,
+        molecule_reconstruction, selection,
+    )):
+        return None
+    return {
+        "backend_semantic_family": backend_family,
+        "distance_definition": distance_definition,
+        "distance_cutoff_nm": distance_cutoff,
+        "angle_definition": angle_definition,
+        "angle_cutoff_degrees": angle_cutoff,
+        "angle_convention": angle_convention,
+        "donor_elements": _without_ignored_local_fields(donor_elements),
+        "acceptor_elements": _without_ignored_local_fields(acceptor_elements),
+        "donor_rule": donor_rule,
+        "nitrogen_acceptors": nitrogen_acceptors,
+        "merge_policy": merge_policy,
+        "selection": selection,
+        "selection_semantics": parameters.get("selection_semantics"),
+        "measurement_pbc_policy": measurement_pbc,
+        "minimum_image_policy": minimum_image,
+        "tool_rmpbc_policy": rmpbc,
+        "trajectory_reconstruction_owner": reconstruction_owner,
+        "molecule_reconstruction_policy": molecule_reconstruction,
+        "trajectory_role": role,
+    }
+
+
 def _sasa_scientific_identity(provenance: Mapping[str, object]) -> object | None:
     parameters = provenance.get("parameters")
     if not isinstance(parameters, Mapping):
@@ -1446,6 +1736,11 @@ def _sasa_scientific_identity(provenance: Mapping[str, object]) -> object | None
     spatial = spatial if isinstance(spatial, Mapping) else None
     if context == "complex" and (spatial is None or spatial.get("status") != "VALID"):
         return None
+    if context == "complex" and (
+        policy.get("trajectory_role") != "SASAAnalysisTrajectory"
+        or spatial.get("trajectory_role") != "SASAAnalysisTrajectory"
+    ):
+        return None
     whole_details: Mapping[str, object] = {}
     if context == "isolated_ligand":
         whole = parameters.get("component_whole_definition")
@@ -1455,8 +1750,87 @@ def _sasa_scientific_identity(provenance: Mapping[str, object]) -> object | None
             whole_details = whole["details"]
     raw_assembly = spatial.get("assembly_policy") if spatial else {}
     assembly = raw_assembly if isinstance(raw_assembly, Mapping) else {}
+    if context == "complex":
+        machine_policy_values = [
+            parameters.get("image_policy_id"),
+            spatial.get("image_policy_id") if spatial else None,
+            parameters.get("sasa_image_policy"),
+            spatial.get("policy") if spatial else None,
+            assembly.get("image_policy_id"),
+        ]
+        machine_policy_values = [
+            str(value).strip() for value in machine_policy_values
+            if value is not None and value != ""
+        ]
+        if not machine_policy_values or len(set(machine_policy_values)) != 1:
+            return None
+        image_policy_id = machine_policy_values[0]
+        if image_policy_id != SASA_IMAGE_POLICY_ID:
+            return None
+        raw_component_references = [
+            value for value in (
+                parameters.get("component_image_reference"),
+                spatial.get("component_image_reference"),
+                assembly.get("component_image_reference"),
+            )
+            if value is not None
+        ]
+        if (
+            not raw_component_references
+            or any(not isinstance(value, Mapping) for value in raw_component_references)
+        ):
+            return None
+        normalized_references = [
+            _without_ignored_local_fields(value) for value in raw_component_references
+        ]
+        if any(value != normalized_references[0] for value in normalized_references[1:]):
+            return None
+        component_image_reference = normalized_references[0]
+        if (
+            component_image_reference.get("mode") != "center_of_geometry"
+            or component_image_reference.get("version") is None
+        ):
+            return None
+        assembly_records = [
+            value for value in (parameters.get("assembly_policy"), spatial.get("assembly_policy"))
+            if value is not None
+        ]
+        assembly_values: list[str] = []
+        for value in assembly_records:
+            if isinstance(value, Mapping):
+                if value.get("status") not in {None, "SUPPORTED"}:
+                    return None
+                value = value.get("policy")
+            if not isinstance(value, str) or not value.strip():
+                return None
+            assembly_values.append(value.strip())
+        if not assembly_values or any(value != assembly_values[0] for value in assembly_values[1:]):
+            return None
+        assembly_policy = assembly_values[0]
+        compactness_values = [
+            value for value in (
+                parameters.get("compactness_validation_policy"),
+                spatial.get("compactness_validation_policy"),
+            ) if value is not None
+        ]
+        if any(not isinstance(value, str) or not value.strip() for value in compactness_values):
+            return None
+        if any(value != compactness_values[0] for value in compactness_values[1:]):
+            return None
+        compactness_policy = compactness_values[0] if compactness_values else None
+        if not isinstance(compactness_policy, str) or not compactness_policy.strip():
+            return None
+    else:
+        # Isolated-ligand SASA runs on a whole Geometry component and does not
+        # use the complex-context per-frame image assembly policy.
+        image_policy_id = "NOT_APPLICABLE"
+        component_image_reference = "NOT_APPLICABLE"
+        assembly_policy = "NOT_APPLICABLE"
+        compactness_policy = whole_details.get("definition_version")
     return {
         "context": context,
+        "image_policy_id": image_policy_id,
+        "component_image_reference": component_image_reference,
         "surface_group_class": surface_class,
         "surface_group": surface.get("surface_group"),
         "output_selection": parameters.get("output_selection"),
@@ -1468,8 +1842,8 @@ def _sasa_scientific_identity(provenance: Mapping[str, object]) -> object | None
         "minimum_image_policy": policy.get("minimum_image_policy"),
         "tool_rmpbc_policy": policy.get("tool_rmpbc_policy"),
         "spatial_role": spatial.get("trajectory_role") if spatial else None,
-        "assembly_policy": assembly.get("policy"),
-        "compactness_validation_policy": spatial.get("compactness_validation_policy") if spatial else None,
+        "assembly_policy": assembly_policy,
+        "compactness_validation_policy": compactness_policy,
         "whole_definition_version": whole_details.get("definition_version"),
     }
 

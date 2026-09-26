@@ -793,7 +793,14 @@ def build_figure_metadata(
         selections["sasa_assembly_policy"] = str(policy.get("policy") or "unresolved")
         selections["sasa_spatial_status"] = str(sasa_spatial.get("status") or "unresolved")
         selections["sasa_surface_atom_count"] = str(sasa_spatial.get("surface_atom_count") or 0)
-        reference["sasa_periodic_image_policy"] = str(sasa_spatial.get("periodic_image_policy") or "unrecorded")
+        reference["sasa_image_policy_id"] = str(
+            sasa_spatial.get("image_policy_id") or "unrecorded"
+        )
+        reference["sasa_periodic_image_policy"] = str(
+            sasa_spatial.get("mapping_description")
+            or sasa_spatial.get("periodic_image_policy")
+            or "unrecorded"
+        )
     if parameters.get("cutoff_nm") is not None:
         selections.setdefault("cutoff", f"{parameters['cutoff_nm']} nm")
     # Thermodynamic output has two intentionally different statistical layers:

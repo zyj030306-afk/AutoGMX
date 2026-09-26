@@ -34,6 +34,7 @@ from .provenance import (
 from .scientific_validation import validate_scientific_evidence
 from .result_model import AnalysisStatus
 from .result_registry import write_frozen_registry
+from .scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 
 from .free_energy import run_mmpbsa
 from .capabilities import probe_analysis_features, scientific_backend_fingerprint
@@ -293,7 +294,7 @@ def _planned_analysis_definition(
         "hbond_definition": str(
             scientific_options.get("hbond_definition", "backend-default-geometry")
         ),
-        "analysis_implementation_generation": "v0.6.19-analysis-scientific-correctness-v8",
+        "analysis_implementation_generation": ANALYSIS_IMPLEMENTATION_GENERATION,
         "pca_split_half_overlap_method": (
             "covar-trr-canonical-subspace-svd-v1"
         ),

@@ -14,6 +14,12 @@ import numpy as np
 from workflow.components import COFACTORS
 from workflow.solvent_selection import METAL_RESIDUES
 from workflow.system_builder import read_index_atom_groups
+from .scientific_identity import (
+    SASA_COMPONENT_IMAGE_REFERENCE,
+    SASA_IMAGE_POLICY_ID,
+    SASA_MAPPING_DESCRIPTION,
+    SASA_IMAGE_POLICY_PER_FRAME_NEAREST_IMAGE,
+)
 
 
 SASA_ASSEMBLY_POLICIES = frozenset({
@@ -24,7 +30,7 @@ SASA_ASSEMBLY_POLICIES = frozenset({
 })
 
 # V11 keeps the SASA and ligand image contracts explicit and separate.
-SASA_IMAGE_POLICY = "PER_FRAME_NEAREST_IMAGE_ASSEMBLY"
+SASA_IMAGE_POLICY = SASA_IMAGE_POLICY_PER_FRAME_NEAREST_IMAGE
 SASA_CONTACT_VALIDATION_POLICY = "representative-atom-contact-exact-lattice-v2"
 COMPONENT_WHOLE_POLICY_VERSION = "component-whole-v2-exact-lattice"
 MULTICHAIN_ANCHOR_POLICY_VERSION = "multichain-geometry-cluster-spatial-v3"
@@ -62,7 +68,9 @@ class SASAAssemblyPolicy(TypedDict, total=False):
     system_type: str
     component_count: int
     anchor_policy: str
-    periodic_image_policy: str
+    image_policy_id: str
+    mapping_description: str
+    component_image_reference: dict[str, Any]
     threshold_kind: str
     heuristic: bool
     reason: str
@@ -81,6 +89,9 @@ class SASASurfaceSpatialDefinition(TypedDict, total=False):
     component_atom_counts: dict[str, int]
     component_roles: dict[str, str]
     assembly_policy: SASAAssemblyPolicy
+    image_policy_id: str
+    mapping_description: str
+    component_image_reference: dict[str, Any]
     trajectory_role: str
     path: str
     sha256: str
@@ -226,7 +237,9 @@ def resolve_sasa_assembly_policy(
         "system_type": system,
         "component_count": int(component_count),
         "anchor_policy": "receptor_group_center_of_geometry",
-        "periodic_image_policy": "frame_continuous_minimum_image_relative_to_anchor",
+        "image_policy_id": SASA_IMAGE_POLICY_ID,
+        "mapping_description": SASA_MAPPING_DESCRIPTION,
+        "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
         "threshold_kind": "none; lattice-image consistency only",
         "heuristic": True,
     }
@@ -756,6 +769,7 @@ def validate_sasa_component_topology(
     except Exception as exc:
         return {
             "status": "INVALID", "code": "SASA_COMPONENT_NOT_TRANSLATION_COHERENT",
+            "allows_scientific_interpretation": False,
             "reason": f"topology could not be opened: {exc}", "component_id": None,
             "topology_evidence": {},
         }
@@ -776,6 +790,7 @@ def validate_sasa_component_topology(
             if not component_id or not raw_indices or any(i < 1 or i > n_atoms for i in raw_indices):
                 return {
                     "status": "INVALID", "code": "SASA_COMPONENT_NOT_TRANSLATION_COHERENT",
+                    "allows_scientific_interpretation": False,
                     "reason": "component atom membership is empty or outside topology",
                     "component_id": component_id or None, "topology_evidence": evidence,
                 }
@@ -819,11 +834,13 @@ def validate_sasa_component_topology(
             if not coherent:
                 return {
                     "status": "INVALID", "code": "SASA_COMPONENT_NOT_TRANSLATION_COHERENT",
+                    "allows_scientific_interpretation": False,
                     "reason": "selected component contains disconnected independent topology units without explicit shared-image approval",
                     "component_id": component_id, "topology_evidence": evidence,
                 }
         return {
             "status": "VALID", "code": "SASA_COMPONENT_TOPOLOGY_VALID",
+            "allows_scientific_interpretation": True,
             "reason": "each non-anchor SASA component is one topology-connected unit or explicitly approved shared-image unit",
             "component_id": None, "topology_evidence": evidence,
         }
@@ -920,14 +937,20 @@ def _write_periodic_assembly_trajectory_impl(
         anchor_components=anchors,
         components=targets,
     ) if trajectory_role == "SASAAnalysisTrajectory" else {
-        "status": "VALID", "code": "SASA_COMPONENT_TOPOLOGY_NOT_APPLICABLE",
+        "status": "NOT_APPLICABLE",
+        "code": "SASA_COMPONENT_TOPOLOGY_NOT_APPLICABLE",
+        "allows_scientific_interpretation": False,
         "reason": "receptor-relative ligand trajectory uses its dedicated temporal policy",
         "component_id": None, "topology_evidence": {},
     }
-    if topology_validation.get("status") != "VALID":
+    if (
+        trajectory_role == "SASAAnalysisTrajectory"
+        and topology_validation.get("status") != "VALID"
+    ):
         return {
             "status": "INVALID",
             "code": "SASA_COMPONENT_NOT_TRANSLATION_COHERENT",
+            "allows_scientific_interpretation": False,
             "reason": topology_validation.get("reason"),
             "trajectory_role": trajectory_role,
             "component_topology_validation": topology_validation,
@@ -1128,14 +1151,31 @@ def _write_periodic_assembly_trajectory_impl(
     temp_output.replace(output)
     mapping_payload = json.dumps(frame_evidence, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     time_differences = np.diff(np.asarray(input_times, dtype=np.float64))
+    time_axis_status = (
+        "strictly_increasing" if len(input_times) > 1
+        else "SINGLE_FRAME" if len(input_times) == 1
+        else "INSUFFICIENT_DATA"
+    )
     time_evidence = {
         "status": "OK", "frame_count": len(input_times),
         "timestamps_ps": input_times,
-        "time_axis_status": "strictly_increasing" if len(input_times) > 1 else "INSUFFICIENT_DATA",
+        "time_axis_status": time_axis_status,
         "median_dt_ps": float(np.median(time_differences)) if time_differences.size else None,
     }
     geometry_status = "VALID" if max_internal_residual <= max_translation_residual else "INVALID"
-    continuity_status = "INSUFFICIENT_DATA" if ambiguous or len(input_times) < 2 else "VALID"
+    if temporal:
+        temporal_status = "INSUFFICIENT_DATA" if ambiguous or len(input_times) < 2 else "VALID"
+        continuity_status = temporal_status
+    else:
+        temporal_status = "INVALID" if ambiguous else "NOT_APPLICABLE"
+        continuity_status = temporal_status
+    continuity_codes = {
+        "VALID": "PERIODIC_IMAGE_CONTINUITY_VALID",
+        "NOT_APPLICABLE": "PERIODIC_IMAGE_CONTINUITY_NOT_APPLICABLE",
+        "INSUFFICIENT_DATA": "PERIODIC_IMAGE_CONTINUITY_INSUFFICIENT_DATA",
+        "INVALID": "PERIODIC_IMAGE_CONTINUITY_INVALID",
+    }
+    continuity_code = continuity_codes[continuity_status]
 
     def representative_members(spec: Mapping[str, Any]) -> list[int]:
         explicit = spec.get("representative_atom_indices")
@@ -1173,11 +1213,21 @@ def _write_periodic_assembly_trajectory_impl(
         "pairwise_disjoint": True,
         "chains": anchor_records if len(anchors) > 1 else [],
     }
+    assembly_status = "VALID" if geometry_status == "VALID" and (
+        continuity_status == "VALID" or continuity_status == "NOT_APPLICABLE"
+    ) else "INVALID"
+    if assembly_status == "VALID":
+        assembly_code = "PERIODIC_ASSEMBLY_VALID"
+    elif ambiguous:
+        assembly_code = "PERIODIC_IMAGE_MAPPING_AMBIGUOUS"
+    elif temporal and continuity_status == "INSUFFICIENT_DATA":
+        assembly_code = "PERIODIC_IMAGE_TEMPORAL_EVIDENCE_INSUFFICIENT"
+    else:
+        assembly_code = "COMPONENT_INTERNAL_GEOMETRY_CHANGED"
     return {
-        "status": "VALID" if geometry_status == "VALID" and continuity_status == "VALID" else "INVALID",
-        "code": "PERIODIC_ASSEMBLY_VALID" if not ambiguous and geometry_status == "VALID" else (
-            "PERIODIC_IMAGE_MAPPING_AMBIGUOUS" if ambiguous else "COMPONENT_INTERNAL_GEOMETRY_CHANGED"
-        ),
+        "status": assembly_status,
+        "code": assembly_code,
+        "allows_scientific_interpretation": assembly_status == "VALID",
         "trajectory_role": trajectory_role,
         "topology_path": str(topology.resolve()),
         "path": str(output.resolve()),
@@ -1189,6 +1239,14 @@ def _write_periodic_assembly_trajectory_impl(
         "parent_role": "geometry",
         "parent_sha256": _hash_bytes(source),
         "policy": policy,
+        "image_policy_id": (
+            SASA_IMAGE_POLICY_ID if trajectory_role == "SASAAnalysisTrajectory" else policy
+        ),
+        "mapping_description": (
+            SASA_MAPPING_DESCRIPTION if trajectory_role == "SASAAnalysisTrajectory"
+            else "temporal nearest-image reconstruction of ligand-minus-receptor displacement"
+        ),
+        "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
         **({
             "image_anchor": str(anchors[0]["component_id"]),
             "mapping_policy": (
@@ -1223,6 +1281,13 @@ def _write_periodic_assembly_trajectory_impl(
         "atom_identity_sha256": _atom_identity_hash(universe),
         "atom_order_sha256": sha256(json.dumps(list(range(1, n_atoms + 1)), separators=(",", ":")).encode("ascii")).hexdigest(),
         "time_evidence": time_evidence,
+        "time_axis_status": time_axis_status,
+        "temporal_status": temporal_status,
+        "temporal_validation": {
+            "status": temporal_status,
+            "code": continuity_code,
+            "allows_scientific_interpretation": temporal_status == "VALID",
+        },
         "source_frame_count": len(input_times),
         "box_preserved": True,
         "atom_order_preserved": True,
@@ -1232,6 +1297,8 @@ def _write_periodic_assembly_trajectory_impl(
         "internal_geometry_precision_bound_angstrom": max_translation_residual,
         "continuity_validation": {
             "status": continuity_status,
+            "code": continuity_code,
+            "allows_scientific_interpretation": continuity_status == "VALID",
             "periodic_image_jump_frames_corrected": corrected_frames,
             "initial_image_assembly_shifts": initial_image_shifts,
             "jump_diagnostics": [
@@ -1250,9 +1317,12 @@ def _write_periodic_assembly_trajectory_impl(
             ],
             "ambiguous_frames": ambiguous,
             "frame_mapping_sha256": sha256(mapping_payload).hexdigest(),
-            "image_policy": (
-                "continuous minimum-image relative to receptor anchor"
-                if temporal else "per-frame nearest-image relative to receptor anchor"
+            "image_policy_id": (
+                policy if temporal else SASA_IMAGE_POLICY_ID
+            ),
+            "mapping_description": (
+                "temporal nearest-image reconstruction of ligand-minus-receptor displacement"
+                if temporal else SASA_MAPPING_DESCRIPTION
             ),
             "heuristic": True,
         },
@@ -1282,6 +1352,7 @@ def write_sasa_assembly_trajectory(
         return {
             "status": "UNSUPPORTED",
             "code": "SASA_ASSEMBLY_POLICY_UNSUPPORTED",
+            "allows_scientific_interpretation": False,
             "reason": "SASA writer requires the per-frame nearest-image policy",
             "policy": policy,
             "trajectory_role": "SASAAnalysisTrajectory",
@@ -1296,8 +1367,10 @@ def write_sasa_assembly_trajectory(
         temporal=False,
     )
     evidence["policy"] = policy
-    evidence["component_image_reference"] = {"mode": "center_of_geometry", "version": 1}
-    evidence["mapping_policy"] = "per-frame nearest-image assembly relative to receptor anchor"
+    evidence["component_image_reference"] = dict(SASA_COMPONENT_IMAGE_REFERENCE)
+    evidence["image_policy_id"] = SASA_IMAGE_POLICY_ID
+    evidence["mapping_description"] = SASA_MAPPING_DESCRIPTION
+    evidence["mapping_policy"] = SASA_MAPPING_DESCRIPTION
     evidence["compactness_validation_policy"] = SASA_CONTACT_VALIDATION_POLICY
     # The first target's per-frame reference is retained as explicit evidence;
     # this is intentionally independent of any previous output coordinates.
@@ -1396,7 +1469,7 @@ def write_receptor_relative_ligand_trajectory(
     )
     evidence["policy"] = policy
     evidence["assumption"] = LIGAND_NEAREST_IMAGE_ASSUMPTION
-    evidence["component_image_reference"] = {"mode": "center_of_geometry", "version": 1}
+    evidence["component_image_reference"] = dict(SASA_COMPONENT_IMAGE_REFERENCE)
     evidence["temporal_unwrap_assessment"] = assess_ligand_temporal_unwrap(
         evidence.get("_frame_evidence") or [],
         evidence.get("time_evidence", {}).get("timestamps_ps") or [],
@@ -1515,3 +1588,191 @@ def validate_frame_image_diagnostics(definition: Mapping[str, Any]) -> dict[str,
         return {"status": "VALID", "code": "PERIODIC_IMAGE_DIAGNOSTICS_VALID"}
     except Exception:
         return {"status": "INVALID", "code": "PERIODIC_IMAGE_DIAGNOSTICS_INVALID"}
+
+
+def _validate_sasa_frame_evidence_impl(definition: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate SASA spatial evidence without imposing a temporal contract.
+
+    SASA is a per-frame spatial observable.  A single frame has enough spatial
+    information when its component memberships, box, image mapping and final
+    compactness evidence are present; temporal jump diagnostics belong to the
+    receptor-relative ligand observable only.
+    """
+
+    try:
+        if definition.get("trajectory_role") != "SASAAnalysisTrajectory":
+            return {"status": "INVALID", "code": "SASA_SPATIAL_ROLE_INVALID"}
+        if definition.get("image_policy_id") != SASA_IMAGE_POLICY_ID:
+            return {"status": "INVALID", "code": "SASA_IMAGE_POLICY_ID_INVALID"}
+        if definition.get("component_image_reference") != dict(SASA_COMPONENT_IMAGE_REFERENCE):
+            return {"status": "INVALID", "code": "SASA_COMPONENT_IMAGE_REFERENCE_INVALID"}
+        assembly = definition.get("assembly_policy")
+        if (
+            not isinstance(assembly, Mapping)
+            or assembly.get("status") != "SUPPORTED"
+            or assembly.get("policy") not in {"single_bound_complex", "multi_component_bound_complex"}
+        ):
+            return {"status": "INVALID", "code": "SASA_ASSEMBLY_POLICY_INVALID"}
+        topology = definition.get("component_topology_validation")
+        if (
+            not isinstance(topology, Mapping)
+            or topology.get("status") != "VALID"
+            or topology.get("code") != "SASA_COMPONENT_TOPOLOGY_VALID"
+            or topology.get("allows_scientific_interpretation") is not True
+        ):
+            return {"status": "INVALID", "code": "SASA_COMPONENT_TOPOLOGY_INVALID"}
+        time_evidence = definition.get("time_evidence")
+        if not isinstance(time_evidence, Mapping) or time_evidence.get("status") != "OK":
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TIME_EVIDENCE_MISSING"}
+        frame_count = int(time_evidence.get("frame_count") or 0)
+        if frame_count < 1:
+            return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_COUNT_INVALID"}
+        time_axis = str(time_evidence.get("time_axis_status") or "")
+        if (
+            frame_count == 1 and time_axis != "SINGLE_FRAME"
+            or frame_count > 1 and time_axis != "strictly_increasing"
+        ):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TIME_AXIS_INVALID"}
+        timestamps = time_evidence.get("timestamps_ps")
+        if not isinstance(timestamps, Sequence) or isinstance(timestamps, (str, bytes)) or len(timestamps) != frame_count:
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TIME_EVIDENCE_INVALID"}
+        values = [float(value) for value in timestamps]
+        if not all(math.isfinite(value) for value in values):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TIME_EVIDENCE_INVALID"}
+        if frame_count > 1 and any(right <= left for left, right in zip(values, values[1:])):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TIME_AXIS_INVALID"}
+        continuity = definition.get("continuity_validation")
+        if (
+            not isinstance(continuity, Mapping)
+            or continuity.get("status") != "NOT_APPLICABLE"
+            or continuity.get("code") != "PERIODIC_IMAGE_CONTINUITY_NOT_APPLICABLE"
+            or continuity.get("allows_scientific_interpretation") is not False
+            or continuity.get("ambiguous_frames")
+        ):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TEMPORAL_STATUS_INVALID"}
+        anchors = definition.get("anchor_components")
+        frames = definition.get("frame_evidence")
+        if not isinstance(anchors, Sequence) or isinstance(anchors, (str, bytes)) or not anchors:
+            return {"status": "INVALID", "code": "SASA_SPATIAL_ANCHORS_UNRESOLVED"}
+        if not isinstance(frames, Sequence) or isinstance(frames, (str, bytes)) or len(frames) != frame_count:
+            return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_INCOMPLETE"}
+        components = definition.get("components")
+        if not isinstance(components, Sequence) or isinstance(components, (str, bytes)):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENTS_UNRESOLVED"}
+        surface_indices = [int(value) for value in (definition.get("surface_atom_indices") or ())]
+        if (
+            not surface_indices or len(surface_indices) != len(set(surface_indices))
+            or any(value < 1 for value in surface_indices)
+            or int(definition.get("surface_atom_count") or -1) != len(surface_indices)
+            or definition.get("membership_sha256") != _member_hash(surface_indices)
+        ):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_SURFACE_MEMBERSHIP_INVALID"}
+        all_components = [*anchors, *components]
+        component_names: list[str] = []
+        covered: set[int] = set()
+        component_counts = definition.get("component_atom_counts")
+        if not isinstance(component_counts, Mapping):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_COUNTS_INVALID"}
+        for item in all_components:
+            if not isinstance(item, Mapping) or not item.get("component_id"):
+                return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENTS_UNRESOLVED"}
+            component_id = str(item["component_id"])
+            if component_id in component_names:
+                return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENTS_OVERLAP"}
+            component_names.append(component_id)
+            indices = [int(value) for value in (item.get("atom_indices") or ())]
+            if not indices or len(indices) != len(set(indices)) or covered.intersection(indices):
+                return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENTS_OVERLAP"}
+            if (
+                item.get("membership_sha256") != _member_hash(indices)
+                or int(component_counts.get(component_id) or -1) != len(indices)
+            ):
+                return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_COUNTS_INVALID"}
+            covered.update(indices)
+        if covered != set(surface_indices):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_PARTITION_INVALID"}
+        topology_evidence = topology.get("topology_evidence")
+        if not isinstance(topology_evidence, Mapping) or any(
+            not isinstance(topology_evidence.get(str(item.get("component_id"))), Mapping)
+            or topology_evidence[str(item.get("component_id"))].get("translation_coherent") is not True
+            for item in components
+        ):
+            return {"status": "INVALID", "code": "SASA_COMPONENT_TOPOLOGY_INVALID"}
+        # The primary chain defines the reference; every other chain and each
+        # selected cofactor/ligand receives a per-frame lattice mapping.
+        frame_component_names = set(component_names[1:])
+        for expected_frame, frame in enumerate(frames):
+            if not isinstance(frame, Mapping) or int(frame.get("frame", -1)) != expected_frame:
+                return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_INVALID"}
+            box = np.asarray(frame.get("box_vectors_angstrom"), dtype=np.float64)
+            determinant = float(np.linalg.det(box)) if box.shape == (3, 3) else 0.0
+            frame_time = float(frame.get("time_ps"))
+            if (
+                box.shape != (3, 3) or not np.all(np.isfinite(box))
+                or not math.isfinite(determinant) or determinant <= np.finfo(float).tiny
+                or not math.isfinite(frame_time)
+                or not math.isclose(frame_time, values[expected_frame], rel_tol=1e-10, abs_tol=1e-7)
+            ):
+                return {"status": "INVALID", "code": "SASA_SPATIAL_BOX_INVALID"}
+            observed = frame.get("components")
+            if not isinstance(observed, Mapping) or set(observed) != frame_component_names:
+                return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_EVIDENCE_INCOMPLETE"}
+            for component_id in frame_component_names:
+                details = observed.get(component_id)
+                if not isinstance(details, Mapping):
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_EVIDENCE_INVALID"}
+                raw = np.asarray(details.get("raw_relative_center_angstrom"), dtype=np.float64)
+                imaged = np.asarray(details.get("imaged_relative_center_angstrom"), dtype=np.float64)
+                raw_shift = np.asarray(details.get("lattice_shift"), dtype=np.float64)
+                if raw.shape != (3,) or imaged.shape != (3,) or raw_shift.shape != (3,):
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_EVIDENCE_INVALID"}
+                if (
+                    not np.all(np.isfinite(raw)) or not np.all(np.isfinite(imaged))
+                    or not np.all(np.isfinite(raw_shift))
+                    or not np.array_equal(raw_shift, np.rint(raw_shift))
+                ):
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_COMPONENT_EVIDENCE_INVALID"}
+                try:
+                    expected_imaged, expected_shift, tied = _minimum_image(raw, box)
+                except ValueError:
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_IMAGE_MAPPING_INVALID"}
+                if tied:
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_IMAGE_MAPPING_AMBIGUOUS"}
+                if (
+                    not np.array_equal(raw_shift.astype(np.int64), expected_shift)
+                    or not np.allclose(imaged, expected_imaged, rtol=1e-10, atol=1e-8)
+                ):
+                    return {"status": "INVALID", "code": "SASA_SPATIAL_IMAGE_MAPPING_INVALID"}
+        temporal_validation = definition.get("temporal_validation")
+        if (
+            definition.get("temporal_status") != "NOT_APPLICABLE"
+            or not isinstance(temporal_validation, Mapping)
+            or temporal_validation.get("status") != "NOT_APPLICABLE"
+            or temporal_validation.get("code") != "PERIODIC_IMAGE_CONTINUITY_NOT_APPLICABLE"
+            or temporal_validation.get("allows_scientific_interpretation") is not False
+        ):
+            return {"status": "INVALID", "code": "SASA_SPATIAL_TEMPORAL_STATUS_INVALID"}
+        return {"status": "VALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_VALID"}
+    except (TypeError, ValueError, OverflowError):
+        return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_INVALID"}
+
+
+def validate_sasa_frame_evidence(definition: Mapping[str, Any]) -> dict[str, Any]:
+    """Return spatial validation under the shared status/code/trust contract."""
+
+    result = _validate_sasa_frame_evidence_impl(definition)
+    status = result.get("status")
+    code = result.get("code")
+    if (
+        status not in {"VALID", "INVALID"}
+        or not isinstance(code, str) or not code.strip()
+        or status == "VALID" and not code.endswith("VALID")
+        or status == "INVALID" and code.endswith("VALID")
+    ):
+        return {
+            "status": "INVALID",
+            "code": "SASA_SPATIAL_STATUS_CODE_CONTRACT_INVALID",
+            "allows_scientific_interpretation": False,
+        }
+    result["allows_scientific_interpretation"] = status == "VALID"
+    return result

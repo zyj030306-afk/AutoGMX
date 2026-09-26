@@ -721,6 +721,23 @@ def test_multichain_p450_sasa_assembles_receptor_before_heme_and_ligand(tmp_path
         and "Ligand_Component_1" in frame["components"]
         for frame in result["frame_evidence"]
     )
+    from analysis.periodic_assembly import validate_sasa_frame_evidence
+
+    # The production trajectory-preparation boundary combines discovery and
+    # resolved policy with the writer's frame evidence before validating it.
+    from analysis.periodic_assembly import (
+        resolve_sasa_assembly_policy, surface_membership_hash,
+    )
+    full_definition = {
+        **definition,
+        **result,
+        "assembly_policy": resolve_sasa_assembly_policy(
+            system_type="metalloenzyme", component_count=3,
+        ),
+        "membership_sha256": surface_membership_hash(result["surface_atom_indices"]),
+    }
+    frame_validation = validate_sasa_frame_evidence(full_definition)
+    assert frame_validation["status"] == "VALID", frame_validation
     compactness = validate_scientific_evidence(
         "sasa_compactness", {"analysis": "sasa", "parameters": {"sasa_assembly": result}},
     )

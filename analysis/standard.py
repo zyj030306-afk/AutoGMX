@@ -21,6 +21,13 @@ from analysis.result_model import AnalysisStatus
 from analysis.scientific_validation import validate_scientific_evidence
 from analysis.sasa_surface import audit_sasa_surface, validate_sasa_output_subset
 from analysis.trajectory_roles import AnalysisTrajectoryRouter
+from analysis.scientific_identity import (
+    GEOMETRY_UNFITTED_METRICS,
+    SASA_COMPONENT_IMAGE_REFERENCE,
+    SASA_IMAGE_POLICY_ID,
+    SASA_MAPPING_DESCRIPTION,
+    canonical_hbond_backend_family,
+)
 from analysis.pca_convergence import (
     build_anaeig_overlap_command,
     build_covariance_half_command,
@@ -132,6 +139,39 @@ def _hbond_not_applicable(error: str | None) -> bool:
         flags=re.IGNORECASE,
     )
     return bool(no_donor and no_acceptor)
+
+
+def _aggregate_sasa_trust(items: Sequence[Mapping[str, Any]]) -> str:
+    """Aggregate SASA trust with an explicit fail-closed precedence."""
+
+    if not items:
+        return "INVALID"
+    if any(item.get("status") != "produced" for item in items):
+        return "INVALID"
+    severity = {
+        "INVALID": 3, "FAILED": 3, "BLOCKED": 3,
+        "SUSPECT": 2, "WARNING": 2, "LEGACY_UNVERIFIED": 2,
+        "VALID": 1, "SUCCESS": 1, "PASS": 1,
+    }
+    worst = 0
+    for item in items:
+        records = [item.get("scientific_validation")]
+        provenance_record = item.get("provenance")
+        if not isinstance(provenance_record, Mapping):
+            return "INVALID"
+        records.append(provenance_record.get("scientific_validation"))
+        if any(not isinstance(record, Mapping) for record in records):
+            return "INVALID"
+        for record in records:
+            status = str(record.get("status") or "").upper()
+            if status not in severity:
+                return "INVALID"
+            worst = max(worst, severity[status])
+    if worst >= 3:
+        return "INVALID"
+    if worst == 2:
+        return "SUSPECT"
+    return "VALID"
 
 
 def _index_group_sizes(path: Path, *names: str) -> tuple[int | None, ...]:
@@ -1377,6 +1417,97 @@ def run_standard_analyses(
             if role and isinstance(role_evidence, Mapping) else None
         )
         metric_parameters = dict(parameters or {})
+        # Geometry observables consume the canonical PBC-reconstructed
+        # trajectory directly.  A number of historical call sites still pass
+        # the aligned trajectory's ``Backbone`` fit description; normalize it
+        # here at the provenance boundary so the actual command, cache identity
+        # and scientific report cannot disagree.
+        geometry_unfitted = role == "geometry" and analysis in GEOMETRY_UNFITTED_METRICS
+        no_fit_trajectory = role in {"geometry", "SASAAnalysisTrajectory"}
+        effective_fit_group = None if no_fit_trajectory else fit_group
+        effective_fit_reference = None if no_fit_trajectory else reference
+        if no_fit_trajectory:
+            selection["fit"] = None
+        # A static isolated-ligand observable may retain a human-readable
+        # trajectory description at the provenance root; it is still kept out
+        # of fit.reference below.  Geometry pair metrics use no root reference
+        # so legacy text cannot be mistaken for fit evidence.
+        top_level_reference = (
+            None if geometry_unfitted or role == "SASAAnalysisTrajectory"
+            else reference
+        )
+        if role == "geometry":
+            trajectory_definition_record = {
+                "role": "geometry",
+                "human_name": "GeometryAnalysisTrajectory",
+                "fitting_applied": False,
+                "scientific_description": (
+                    "canonical PBC-reconstructed geometry trajectory before "
+                    "global rot+trans fitting"
+                ),
+            }
+            metric_parameters.setdefault("trajectory_definition", trajectory_definition_record)
+            metric_parameters.setdefault("fit_applied", False)
+        elif role == "SASAAnalysisTrajectory":
+            trajectory_definition_record = {
+                "role": "SASAAnalysisTrajectory",
+                "human_name": "SASAAnalysisTrajectory",
+                "fitting_applied": False,
+                "scientific_description": SASA_MAPPING_DESCRIPTION,
+                "image_policy_id": SASA_IMAGE_POLICY_ID,
+                "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
+            }
+            metric_parameters.setdefault("trajectory_definition", trajectory_definition_record)
+            metric_parameters.setdefault("image_policy_id", SASA_IMAGE_POLICY_ID)
+            metric_parameters.setdefault("mapping_description", SASA_MAPPING_DESCRIPTION)
+            metric_parameters.setdefault(
+                "component_image_reference", dict(SASA_COMPONENT_IMAGE_REFERENCE)
+            )
+            metric_parameters.setdefault("fit_applied", False)
+        elif role == "aligned":
+            metric_parameters.setdefault("trajectory_definition", {
+                "role": "aligned",
+                "human_name": "AlignedAnalysisTrajectory",
+                "fitting_applied": True,
+                "fit_group": fit_group,
+                "fit_reference": reference,
+                "scientific_description": "globally rot+trans fitted analysis trajectory",
+            })
+            metric_parameters.setdefault("fit_applied", True)
+        elif isinstance(trajectory_definition, Mapping):
+            metric_parameters.setdefault("trajectory_definition", dict(trajectory_definition))
+        if analysis == "distance":
+            metric_text = " ".join(
+                str(metric).casefold().replace("_", " ").replace("-", " ").split()
+            )
+            metric_parameters.setdefault(
+                "measurement_type",
+                "center_of_mass_separation"
+                if "center of mass" in metric_text or re.search(r"\bcom\b", metric_text)
+                else "center_of_geometry_separation"
+                if "center of geometry" in metric_text or re.search(r"\bcog\b", metric_text)
+                else "minimum_atom_pair_distance"
+                if "minimum" in metric_text
+                else "atom_pair_distance",
+            )
+            metric_parameters.setdefault(
+                "center_definition",
+                "center_of_mass" if metric_parameters["measurement_type"] == "center_of_mass_separation"
+                else "center_of_geometry"
+                if metric_parameters["measurement_type"] == "center_of_geometry_separation"
+                else "atom_pair"
+                if metric_parameters["measurement_type"] == "minimum_atom_pair_distance"
+                else "atom",
+            )
+            metric_parameters.setdefault(
+                "mass_weighting_semantics",
+                "mass-weighted COM" if metric_parameters["center_definition"] == "center_of_mass"
+                else "not_applicable",
+            )
+            metric_parameters.setdefault("selection_semantics", "explicit object_a/object_b selections")
+        elif analysis == "hbond":
+            metric_parameters.setdefault("selection_semantics", "explicit receptor/ligand selections")
+            metric_parameters.setdefault("backend_semantic_family", "unresolved-until-command-evidence")
         if role:
             metric_parameters.setdefault("trajectory_role", role)
             if isinstance(trajectory_definition, Mapping):
@@ -1409,10 +1540,15 @@ def run_standard_analyses(
             "object_b": object_b,
             "selection": selection,
             "fit": {
-                "group": fit_group,
-                "reference": reference,
+                "applied": bool(
+                    metric_parameters.get("fit_applied")
+                    if "fit_applied" in metric_parameters
+                    else not no_fit_trajectory
+                ),
+                "group": effective_fit_group,
+                "reference": effective_fit_reference,
             },
-            "reference": reference,
+            "reference": top_level_reference,
             "time_window_ns": dict(time_window_ns),
             "metric": metric,
             "unit": unit,
@@ -1499,11 +1635,73 @@ def run_standard_analyses(
                             hash_file_sha256(trajectory_path) if trajectory_path.is_file() else None
                         )
                     if role == "geometry":
-                        trace["reference"] = "GeometryAnalysisTrajectory; no rotational fitting"
-                        trace["fit"] = {"group": None, "reference": trace["reference"]}
+                        # A geometry observable consumes the canonical
+                        # PBC-reconstructed trajectory directly.  Its
+                        # trajectory description is not a fit reference.
+                        if analysis in GEOMETRY_UNFITTED_METRICS:
+                            trace["reference"] = None
+                        trace["fit"] = {
+                            "applied": False, "group": None, "reference": None,
+                        }
                         selection = dict(trace.get("selection") or {})
                         selection["fit"] = None
                         trace["selection"] = selection
+                        parameters["fit_applied"] = False
+                        parameters.setdefault("trajectory_definition", {
+                            "role": "geometry",
+                            "human_name": "GeometryAnalysisTrajectory",
+                            "fitting_applied": False,
+                            "scientific_description": (
+                                "canonical PBC-reconstructed geometry trajectory before "
+                                "global rot+trans fitting"
+                            ),
+                        })
+                    elif role == "SASAAnalysisTrajectory":
+                        trace["reference"] = None
+                        trace["fit"] = {
+                            "applied": False, "group": None, "reference": None,
+                        }
+                        parameters["fit_applied"] = False
+                        parameters.setdefault("image_policy_id", SASA_IMAGE_POLICY_ID)
+                        parameters.setdefault("mapping_description", SASA_MAPPING_DESCRIPTION)
+                        parameters.setdefault(
+                            "component_image_reference",
+                            dict(SASA_COMPONENT_IMAGE_REFERENCE),
+                        )
+                        parameters.setdefault("trajectory_definition", {
+                            "role": "SASAAnalysisTrajectory",
+                            "human_name": "SASAAnalysisTrajectory",
+                            "fitting_applied": False,
+                            "scientific_description": SASA_MAPPING_DESCRIPTION,
+                            "image_policy_id": SASA_IMAGE_POLICY_ID,
+                            "component_image_reference": dict(SASA_COMPONENT_IMAGE_REFERENCE),
+                        })
+                    if analysis == "distance":
+                        parameters.setdefault(
+                            "backend_semantic_family",
+                            f"gromacs-{str(primary_command.get('backend') or 'distance')}-com",
+                        )
+                        parameters.setdefault(
+                            "selection_semantics",
+                            "explicit object_a/object_b selections",
+                        )
+                    elif analysis == "hbond":
+                        backend_name = str(primary_command.get("backend") or "")
+                        backend_family = canonical_hbond_backend_family(backend_name)
+                        if backend_family is not None:
+                            parameters["backend_semantic_family"] = backend_family
+                            parameters["selection_semantics"] = (
+                                "modern-selection-pairs"
+                                if backend_family == "modern-selection"
+                                else "legacy-index-groups"
+                            )
+                    if analysis == "sasa":
+                        parameters.setdefault("image_policy_id", SASA_IMAGE_POLICY_ID)
+                        parameters.setdefault("mapping_description", SASA_MAPPING_DESCRIPTION)
+                        parameters.setdefault(
+                            "component_image_reference",
+                            dict(SASA_COMPONENT_IMAGE_REFERENCE),
+                        )
                     trajectory_policy = dict(trace.get("trajectory_policy") or {})
                     trajectory_policy["metric_trajectory_role"] = role
                     trajectory_policy["metric_measurement_pbc_policy"] = metric_policy.get(
@@ -1554,6 +1752,11 @@ def run_standard_analyses(
             validation_record = common_provenance.get("scientific_validation")
             if isinstance(validation_record, Mapping):
                 outcome["scientific_validation"] = dict(validation_record)
+            role_validation = validate_scientific_evidence(
+                "trajectory_role_provenance", resolved_common_provenance,
+            )
+            if role_validation.status is not AnalysisStatus.SUCCESS:
+                outcome["scientific_validation"] = role_validation.to_dict()
             common_parameters = common_provenance.get("parameters") or {}
             if (
                 isinstance(common_parameters, Mapping)
@@ -1563,8 +1766,17 @@ def run_standard_analyses(
                 spatial_check = validate_scientific_evidence(
                     "sasa_geometry", resolved_common_provenance,
                 )
-                if spatial_check.status is not AnalysisStatus.SUCCESS:
-                    outcome["scientific_validation"] = spatial_check.to_dict()
+                outcome["scientific_validation"] = spatial_check.to_dict()
+            elif analysis == "sasa" and status == "produced":
+                # Isolated-ligand SASA is validated by the component-whole
+                # contract before the command runs; expose an explicit
+                # success state so trust aggregation never treats a missing
+                # validation record as an implicit pass.
+                outcome.setdefault("scientific_validation", {
+                    "status": "SUCCESS",
+                    "code": "SASA_ISOLATED_OBSERVABLE_VALID",
+                    "message": "Isolated SASA component-whole evidence is valid",
+                })
             if isinstance(
                 (common_provenance.get("parameters") or {}).get("ligand_image_definition"),
                 Mapping,
@@ -1581,6 +1793,11 @@ def run_standard_analyses(
                         "code": "CONTACT_HEAVY_GROUP_UNAVAILABLE",
                         "message": "Contact analysis used an explicit all-atom fallback",
                     }
+            if isinstance(outcome.get("scientific_validation"), Mapping):
+                resolved_common_provenance["scientific_validation"] = dict(
+                    outcome["scientific_validation"]
+                )
+                outcome["provenance"] = resolved_common_provenance
         analysis_outcomes.append(outcome)
         for raw_path in output_paths:
             path = Path(raw_path)
@@ -1590,6 +1807,11 @@ def run_standard_analyses(
                 else dict(common_provenance or {})
             )
             item = with_command_evidence(item)
+            role_validation = validate_scientific_evidence(
+                "trajectory_role_provenance", item,
+            )
+            if role_validation.status is not AnalysisStatus.SUCCESS:
+                item["scientific_validation"] = role_validation.to_dict()
             if isinstance(
                 (item.get("parameters") or {}).get("ligand_image_definition"),
                 Mapping,
@@ -1605,6 +1827,12 @@ def run_standard_analyses(
                 item["scientific_validation"] = validate_scientific_evidence(
                     "sasa_geometry", item,
                 ).to_dict()
+            elif analysis == "sasa" and status == "produced":
+                item.setdefault("scientific_validation", {
+                    "status": "SUCCESS",
+                    "code": "SASA_ISOLATED_OBSERVABLE_VALID",
+                    "message": "Isolated SASA component-whole evidence is valid",
+                })
             item.update({
                 "outcome_id": outcome["id"],
                 "status": status,
@@ -2135,6 +2363,7 @@ def run_standard_analyses(
         # callers without a probe retain the historical modern-first behavior,
         # but a probed 2020.x build is never sent modern selection flags.
         hbond_backend = str(features.get("hbond_backend") or "modern-selection")
+        hbond_backend_family = canonical_hbond_backend_family(hbond_backend)
         hbond_probe_available = "hbond_backend" in features
         hbond_legacy_available = bool(
             features.get("hbond_legacy_available")
@@ -2200,6 +2429,7 @@ def run_standard_analyses(
             )
             hbond_parameters = {
                 "backend": hbond_backend,
+                "backend_semantic_family": hbond_backend_family or "unresolved",
                 "gromacs_version": features.get("gromacs_version"),
                 "effective_geometry": effective_hbond_geometry,
                 "geometry_flags_explicit": bool(
@@ -2225,6 +2455,9 @@ def run_standard_analyses(
                 "angle_cutoff_degrees": effective_hbond_geometry.get(
                     "angle_cutoff_degrees"
                 ),
+                "angle_definition": effective_hbond_geometry.get(
+                    "angle_definition"
+                ) or effective_hbond_geometry.get("angle_convention"),
                 "angle_convention": effective_hbond_geometry.get(
                     "angle_convention"
                 ),
@@ -2243,8 +2476,9 @@ def run_standard_analyses(
                 ),
                 "selection_semantics": (
                     "modern-selection-pairs"
-                    if hbond_backend == "modern-selection"
-                    else "legacy-index-groups"
+                    if hbond_backend_family == "modern-selection" else
+                    "legacy-index-groups"
+                    if hbond_backend_family == "legacy-hbond" else "unresolved"
                 ),
                 "pbc_policy": "geometry trajectory plus backend-specific periodic measurement",
                 "pbc_flag": None,
@@ -2391,6 +2625,7 @@ def run_standard_analyses(
                             **hbond_parameters,
                             "implementation": "hbond-legacy",
                             "backend": "legacy-subcommand",
+                            "backend_semantic_family": "legacy-hbond",
                             "gromacs_version": features.get("gromacs_version"),
                             "initial_backend": hbond_backend,
                             "initial_failure_reason": _concise_error(error),
@@ -2413,6 +2648,9 @@ def run_standard_analyses(
                             "distance_cutoff_nm": legacy_hbond_geometry.get(
                                 "distance_cutoff_nm"
                             ),
+                            "angle_definition": legacy_hbond_geometry.get(
+                                "angle_definition"
+                            ) or legacy_hbond_geometry.get("angle_convention"),
                             "angle_cutoff_degrees": legacy_hbond_geometry.get(
                                 "angle_cutoff_degrees"
                             ),
@@ -3065,6 +3303,34 @@ def run_standard_analyses(
                     "context": context,
                     "isolated": bool(isolated),
                     "observable_type": observable_type,
+                    "image_policy_id": (
+                        None if isolated else sasa_spatial_definition.get(
+                            "image_policy_id", SASA_IMAGE_POLICY_ID,
+                        )
+                    ),
+                    "mapping_description": (
+                        None if isolated else sasa_spatial_definition.get(
+                            "mapping_description", SASA_MAPPING_DESCRIPTION,
+                        )
+                    ),
+                    "component_image_reference": (
+                        None if isolated else sasa_spatial_definition.get(
+                            "component_image_reference", dict(SASA_COMPONENT_IMAGE_REFERENCE),
+                        )
+                    ),
+                    "assembly_policy": (
+                        None if isolated else sasa_spatial_definition.get("assembly_policy")
+                    ),
+                    "compactness_validation_policy": (
+                        None if isolated else sasa_spatial_definition.get(
+                            "compactness_validation_policy",
+                        )
+                    ),
+                    "temporal_status": (
+                        None if isolated else sasa_spatial_definition.get(
+                            "temporal_status", "NOT_APPLICABLE",
+                        )
+                    ),
                     "trajectory_path": str(observable_xtc or ""),
                     "probe_radius_nm": requested_probe,
                     "ndots": requested_ndots,
@@ -3093,7 +3359,18 @@ def run_standard_analyses(
                 "ndots": requested_ndots,
                 **({
                     "surface_membership_sha256": surface_definition.get("surface_membership_sha256"),
-                    "sasa_image_policy": sasa_spatial_definition.get("image_policy"),
+                    "image_policy_id": sasa_spatial_definition.get(
+                        "image_policy_id", SASA_IMAGE_POLICY_ID,
+                    ),
+                    "mapping_description": sasa_spatial_definition.get(
+                        "mapping_description", SASA_MAPPING_DESCRIPTION,
+                    ),
+                    "component_image_reference": sasa_spatial_definition.get(
+                        "component_image_reference", dict(SASA_COMPONENT_IMAGE_REFERENCE),
+                    ),
+                    "sasa_image_policy": sasa_spatial_definition.get(
+                        "image_policy_id", SASA_IMAGE_POLICY_ID,
+                    ),
                     "sasa_assembly_policy": sasa_spatial_definition.get("assembly_policy"),
                     "sasa_spatial_status": sasa_spatial_definition.get("status"),
                     "compactness_validation_policy": sasa_spatial_definition.get("compactness_validation_policy"),
@@ -4183,25 +4460,12 @@ def run_standard_analyses(
     sasa_statuses: dict[str, Any] = {}
     complex_sasa = [item for item in analysis_outcomes if item.get("observable_type") == "complex_context_sasa"]
     isolated_sasa = [item for item in analysis_outcomes if item.get("observable_type") == "isolated_ligand_sasa"]
-    def sasa_trust(items: Sequence[Mapping[str, Any]]) -> str:
-        if any(item.get("status") != "produced" for item in items):
-            return "INVALID"
-        if any(
-            str(_mapping.get("status") or "").upper() == "SUSPECT"
-            for item in items
-            for _mapping in [
-                (item.get("provenance") or {}).get("scientific_validation") or {}
-            ]
-            if isinstance(_mapping, Mapping)
-        ):
-            return "SUSPECT"
-        return "VALID"
     if complex_sasa:
-        sasa_statuses["ComplexContextSASAStatus"] = sasa_trust(complex_sasa)
+        sasa_statuses["ComplexContextSASAStatus"] = _aggregate_sasa_trust(complex_sasa)
     if isolated_sasa:
-        sasa_statuses["IsolatedLigandSASAStatus"] = sasa_trust(isolated_sasa)
+        sasa_statuses["IsolatedLigandSASAStatus"] = _aggregate_sasa_trust(isolated_sasa)
         sasa_statuses["isolated_ligands"] = {
-            str(item.get("target")): sasa_trust([item])
+            str(item.get("target")): _aggregate_sasa_trust([item])
             for item in isolated_sasa
         }
     return {

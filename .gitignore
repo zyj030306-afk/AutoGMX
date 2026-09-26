@@ -24,6 +24,7 @@ htmlcov/
 .pytest*/
 .pytest-*
 .pytest_*
+pytest-tmp-*/
 .test-*/
 .task*/
 .tmp-*/

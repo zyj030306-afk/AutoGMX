@@ -5,6 +5,7 @@ from pathlib import Path
 
 from analysis.sasa_surface import audit_sasa_surface, validate_sasa_output_subset
 from analysis.scientific_validation import validate_scientific_evidence
+from analysis.scientific_identity import SASA_IMAGE_POLICY_ID
 from workflow.system_builder import write_analysis_index
 
 
@@ -119,6 +120,7 @@ def test_sasa_surface_validator_checks_subset_probe_and_trajectory(tmp_path: Pat
             "sasa_spatial_definition": {
                 "status": "VALID", "code": "PERIODIC_ASSEMBLY_VALID",
                 "trajectory_role": "SASAAnalysisTrajectory", "fitting_applied": False,
+                "image_policy_id": SASA_IMAGE_POLICY_ID,
                 "box_preserved": True, "atom_order_preserved": True,
                 "membership_sha256": surface["surface_membership_sha256"],
                 "parent_role": "geometry", "parent_sha256": "g" * 64,

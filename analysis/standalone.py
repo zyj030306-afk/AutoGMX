@@ -72,6 +72,7 @@ from .provenance import (
     realized_analysis_definition_digest,
 )
 from .scientific_validation import validate_scientific_evidence
+from .scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 from .result_model import AnalysisResult, AnalysisStatus
 from .result_registry import FrozenAnalysisResultRegistry, write_frozen_registry
 from .provenance import digest_json
@@ -1021,9 +1022,7 @@ def _analysis_cache_signature(
             "contact_atom_basis must be 'heavy-atom' or 'all_atom_fallback'"
         )
     scientific_payload: dict[str, Any] = {
-        "analysis_implementation_generation": (
-            "v0.6.19-analysis-scientific-correctness-v8"
-        ),
+        "analysis_implementation_generation": ANALYSIS_IMPLEMENTATION_GENERATION,
         "pca_split_half_overlap_method": (
             "covar-trr-canonical-subspace-svd-v1"
         ),

@@ -395,19 +395,21 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                         item['stability'] = None
             if warnings and status is AnalysisStatus.SUCCESS:
                 status = AnalysisStatus.WARNING
-            if status in {AnalysisStatus.SUCCESS, AnalysisStatus.WARNING}:
-                if AnalysisStatus.INVALID in global_validations:
-                    status = AnalysisStatus.INVALID
-                    validation_failure = _failure(
-                        "GLOBAL_SCIENTIFIC_VALIDATION_FAILED",
-                        "Trajectory or sampling scientific validation failed",
-                    )
-                elif AnalysisStatus.SUSPECT in global_validations:
-                    status = AnalysisStatus.SUSPECT
-                    warnings += (AnalysisWarning(
-                        "GLOBAL_SCIENTIFIC_VALIDATION_SUSPECT",
-                        "Trajectory or sampling evidence is suspect; deterministic interpretation is suppressed",
-                    ),)
+            if AnalysisStatus.INVALID in global_validations:
+                status = AnalysisStatus.INVALID
+                validation_failure = _failure(
+                    "GLOBAL_SCIENTIFIC_VALIDATION_FAILED",
+                    "Trajectory or sampling scientific validation failed",
+                )
+            elif (
+                status in {AnalysisStatus.SUCCESS, AnalysisStatus.WARNING}
+                and AnalysisStatus.SUSPECT in global_validations
+            ):
+                status = AnalysisStatus.SUSPECT
+                warnings += (AnalysisWarning(
+                    "GLOBAL_SCIENTIFIC_VALIDATION_SUSPECT",
+                    "Trajectory or sampling evidence is suspect; deterministic interpretation is suppressed",
+                ),)
             if validation_failure is not None:
                 registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
                     dependencies=dependencies, failure=validation_failure))
