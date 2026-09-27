@@ -1,6 +1,6 @@
-# AutoGMX v0.6.24 — GUI Contract Closure V13 (candidate)
+# AutoGMX v0.6.24 — GUI Contract Closure V13
 
-This document describes the v0.6.24 candidate while the checked source still reports **0.6.23**. See the [V13 evidence report](GUI_CONTRACT_V13_REPORT.md) and [practical GUI checklist](GUI_RUNTIME_VALIDATION_CHECKLIST.md). Release version synchronization and archive qualification are subsequent steps.
+This release closes the V13 GUI-to-worker/backend contracts. Version identity, source test gates, archive checks, and remaining manual-runtime boundaries are recorded in the [V13 report](GUI_CONTRACT_V13_REPORT.md) and [practical GUI checklist](GUI_RUNTIME_VALIDATION_CHECKLIST.md).
 
 ## Bug Fix
 
@@ -28,7 +28,7 @@ This document describes the v0.6.24 candidate while the checked source still rep
 
 ## Validation boundary
 
-- Focused V13: **62 passed**; supported GUI: **266 passed**; Analysis: **874 passed, 13 skipped, 79 warnings**. Full suite on the byte-preserving source copy: **3,862 passed, 33 skipped, 86 warnings, 12 subtests passed in 1017.14s**; `compileall` exited 0. A CRLF-sensitive archive-test assertion found in a separate Git-archive extraction was corrected; the affected test passes under both LF and CRLF source copies. The final version-synchronized suite and archive checks remain required.
-- `GUI_BACKEND_SOURCE_GATE = PASS` for the tested v0.6.23 source identity. `GUI_RUNTIME_GATE = PASS` for automated real-PySide6 offscreen tests; the 18-step practical desktop walkthrough is pending.
+- Version-synchronized focused GUI/release gates: **120 passed, 2 platform skips**; supported GUI: **266 passed**; Analysis: **874 passed, 13 skipped, 79 warnings**. Final full suite: **3,862 passed, 33 skipped, 86 warnings, 12 subtests passed in 967.68s**; `compileall` and version check passed. A CRLF-sensitive archive-test assertion found in a Git-archive extraction was corrected and passes under LF and CRLF trees.
+- Source ZIP verified with **969 manifest files / 970 ZIP entries** and its extracted tree passed the full suite (**3,862 passed, 33 skipped, 86 warnings, 12 subtests passed**) plus compileall. Linux TAR.GZ verified with **915 entries**, matching SHA-256 sidecar and installer mode 0755. `GUI_BACKEND_SOURCE_GATE = PASS`; `GUI_RUNTIME_GATE = PASS` for automated real-PySide6 offscreen tests; the 18-step practical desktop walkthrough is pending.
 - `SCIENTIFIC_RUNTIME_VALIDATION_GATE = USER_VALIDATION_REQUIRED / NOT RUN`: real GROMACS 2020.3 and modern runtime validation has not been performed. No release archive count, manifest result or SHA-256 is claimed yet.
 - `ANALYSIS_IMPLEMENTATION_GENERATION` remains the V12 value. V13 exposes an existing RMSD scientific option through the GUI and changes wording/triggering, without a global scientific cache invalidation.

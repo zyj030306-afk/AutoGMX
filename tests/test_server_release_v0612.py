@@ -16,6 +16,7 @@ from build_server_release import (  # noqa: E402
     build_server_release,
     project_version,
     sha256,
+    sanitized_archive_payload,
 )
 
 
@@ -29,16 +30,27 @@ def test_linux_release_has_platform_name_checksum_and_no_zip(tmp_path: Path) -> 
     assert result.tar_checksum.read_text(encoding="ascii").split()[0] == sha256(result.tarball)
     assert list(tmp_path.glob("*.zip")) == []
 
-    expected_notes = (ROOT / f"docs/updates/v{VERSION}.md").read_text(encoding="utf-8")
+    notes_path = ROOT / f"docs/updates/v{VERSION}.md"
+    expected_notes = notes_path.read_text(encoding="utf-8")
+    expected_archive_notes = sanitized_archive_payload(notes_path) or notes_path.read_bytes()
     prefix = f"AutoGMX-Linux-v{VERSION}/"
     with tarfile.open(result.tarball, "r:gz") as archive:
         names = archive.getnames()
         assert prefix + f"docs/updates/v{VERSION}.md" in names
+        assert {
+            prefix + "docs/updates/GUI_CONTRACT_V13_PRE_REPAIR_AUDIT.md",
+            prefix + "docs/updates/GUI_CONTRACT_V13_REPORT.md",
+            prefix + "docs/updates/GUI_RUNTIME_VALIDATION_CHECKLIST.md",
+            prefix + "docs/updates/RELEASE_NOTES_v0.6.24.md",
+            prefix + "docs/updates/v0.6.24.md",
+        } <= set(names)
         root_notes = archive.extractfile(prefix + "RELEASE_NOTES.md")
         archived_notes = archive.extractfile(prefix + f"docs/updates/v{VERSION}.md")
         assert root_notes is not None and archived_notes is not None
         assert root_notes.read().decode("utf-8") == expected_notes
-        assert archived_notes.read().decode("utf-8") == expected_notes
+        # The versioned source record follows the source-payload sanitation
+        # contract byte-for-byte; generated root notes are text-decoded above.
+        assert archived_notes.read() == expected_archive_notes
         source_reports = [
             archive.extractfile(name).read()
             for name in names

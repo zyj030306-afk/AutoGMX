@@ -2,25 +2,27 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计和专项修复报告。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)；设计与实施计划留在 `docs/superpowers/`。
 
-## 当前版本：0.6.23
+## 当前版本：0.6.24
 
 | 用途 | 文件 |
 | --- | --- |
-| 版本发布记录 | [v0.6.23](v0.6.23.md) |
-| 详细更新说明 | [RELEASE_NOTES_v0.6.23](RELEASE_NOTES_v0.6.23.md) |
-| 科学正确性结论 | [Analysis V12 报告](ANALYSIS_SCIENTIFIC_CORRECTNESS_V12_REPORT.md) |
-| 修复前基线 | [Analysis V12 审计](ANALYSIS_V12_PRE_REPAIR_AUDIT.md) |
+| 版本发布记录 | [v0.6.24](v0.6.24.md) |
+| 详细更新说明 | [RELEASE_NOTES_v0.6.24](RELEASE_NOTES_v0.6.24.md) |
+| GUI/Backend 契约报告 | [V13 报告](GUI_CONTRACT_V13_REPORT.md) |
+| 修复前基线 | [V13 审计](GUI_CONTRACT_V13_PRE_REPAIR_AUDIT.md) |
+| 桌面实机逐项检查 | [GUI 验证清单](GUI_RUNTIME_VALIDATION_CHECKLIST.md) |
 | 本次仓库整理 | [2026-09-27 仓库与文档更新](2026-09-27-repository-documentation-update.md) |
 | 尚需人工执行的真实 GROMACS 验证 | [验证清单](../../REAL_GROMACS_VALIDATION_CHECKLIST.md) |
 
-截至 V12 源码验收，完整测试为 **3,799 passed、33 skipped、0 failed**；源码 ZIP 和 Linux TAR.GZ 已完成当时的清单与校验和核对。真实 GROMACS 2020.3/现代版本运行仍为 **USER_VALIDATION_REQUIRED / NOT RUN**。仓库文档整理不改变这一结论，也不把旧归档的文件数当作新归档的文件数。
+v0.6.24 最终全量测试为 **3,862 passed、33 skipped、86 warnings、12 subtests passed**；`compileall` 和版本一致性检查通过。源码 ZIP 清单含 969 个文件（另有 manifest，共 970 entries），Linux TAR.GZ 有 915 entries；两者 SHA-256 sidecar 均核对通过，Linux 安装脚本为 0755。详细证据见 [V13 报告](GUI_CONTRACT_V13_REPORT.md)。真实 GROMACS 2020.3/现代版本及桌面逐项检查仍为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码或归档测试替代。
 
 ## 历史版本
 
-发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.23 的记录见上方，历史验证结论不随版本递增而改写。
+发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.24 的记录见上方，历史验证结论不随版本递增而改写。
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.6.23](v0.6.23.md) | Analysis V12：科学身份、来源、SASA 与比较可信度 |
 | [0.6.22](v0.6.22.md) | Analysis V11：SASA 空间组装与配体成像 |
 | [0.6.21](v0.6.21.md) | Analysis V10：SASA 组装、NDX 成员身份 |
 | [0.6.20](v0.6.20.md) | Analysis V9：双科学轨迹与指标级 PBC |
