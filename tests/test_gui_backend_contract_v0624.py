@@ -10,6 +10,12 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox
 
+from analysis.batch_analysis import (
+    AnalysisBatchState,
+    BatchItemStatus,
+    BatchRunItem,
+)
+from analysis.comparison import ComparisonRequest
 from selected_residue_v0601_helpers import make_analysis_page
 from test_selected_residue_analysis_gui_v0601 import (
     _FakeThread, _FakeWorker, _two_dataset_discovery,
@@ -103,6 +109,95 @@ def test_batch_explicit_output_reaches_batch_start(
             tmp_path / "batch_output"
         ).resolve()
     finally:
+        page.deleteLater()
+
+
+def _comparison_results(tmp_path: Path, reference_status="succeeded", comparator_status="succeeded"):
+    return {
+        "ref": SimpleNamespace(
+            dataset_id="ref", label="Reference", output_dir=tmp_path / "ref",
+            status=reference_status,
+        ),
+        "cmp": SimpleNamespace(
+            dataset_id="cmp", label="Comparator", output_dir=tmp_path / "cmp",
+            status=comparator_status,
+        ),
+    }
+
+
+def test_auto_comparison_non_start_reasons_prioritize_auto_switch(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
+    try:
+        page.comparison_panel.auto_compare_checkbox.setChecked(False)
+        code, text = page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path, reference_status="failed"), True,
+        )
+        assert code == "auto_disabled"
+        assert text == "比较已配置，但未启用‘自动比较’；本次分析完成后未自动运行比较。"
+
+        page.comparison_panel.auto_compare_checkbox.setChecked(True)
+        assert page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path), True,
+        )[0] == "batch_stopped"
+        assert page._comparison_non_start_reason(request, {"cmp": object()}, False)[0] == "reference_missing"
+        assert page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path, reference_status="failed"), False,
+        )[0] == "reference_failed"
+        assert page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path, comparator_status="failed"), False,
+        )[0] == "comparator_unready"
+        page._comparison_thread = object()
+        page._comparison_status = "running"
+        assert page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path), False,
+        )[0] == "comparison_running"
+    finally:
+        page.deleteLater()
+
+
+def test_auto_comparison_off_reports_clear_reason_without_starting(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    started = []
+    request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
+    jobs = tuple(
+        SimpleNamespace(
+            dataset=SimpleNamespace(dataset_id=dataset_id, label=dataset_id),
+            output_dir=tmp_path / dataset_id,
+            details={},
+        )
+        for dataset_id in ("ref", "cmp")
+    )
+    state = AnalysisBatchState.create(tuple(
+        BatchRunItem(job.dataset.dataset_id, job.dataset.label, job.output_dir)
+        for job in jobs
+    ))
+    try:
+        for _ in jobs:
+            assert state.begin_next() is not None
+            state.finish_current(BatchItemStatus.SUCCEEDED)
+        page._batch_state = state
+        page._batch_jobs = jobs
+        page._batch_jobs_by_id = {job.dataset.dataset_id: job for job in jobs}
+        page._pending_comparison_request = request
+        page.comparison_panel.auto_compare_checkbox.setChecked(False)
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+        monkeypatch.setattr(page, "_start_comparison", lambda *_args: started.append(True))
+
+        page._finalize_batch()
+
+        assert started == []
+        assert page._comparison_status == "unavailable"
+        assert page.stage_label.text() == (
+            "比较未启动：比较已配置，但未启用‘自动比较’；本次分析完成后未自动运行比较。"
+        )
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
         page.deleteLater()
 
 

@@ -11631,6 +11631,41 @@ class AnalysisPage(QWidget):
             self._append_analysis_log(f"批量汇总写入失败：{exc}")
         self._update_batch_report_buttons()
 
+    def _comparison_non_start_reason(
+        self,
+        request: ComparisonRequest,
+        datasets: Mapping[str, ComparisonDatasetResult],
+        batch_stop_requested: bool,
+    ) -> tuple[str, str] | None:
+        """Return the user-facing reason an otherwise frozen comparison cannot start."""
+        if not self.comparison_panel.auto_compare_checkbox.isChecked():
+            return (
+                "auto_disabled",
+                "比较已配置，但未启用‘自动比较’；本次分析完成后未自动运行比较。",
+            )
+        if batch_stop_requested:
+            return "batch_stopped", "批量分析已停止；本次分析完成后未自动运行比较。"
+        reference = datasets.get(request.reference_dataset_id)
+        if reference is None:
+            return "reference_missing", "Reference 缺失；本次分析完成后未自动运行比较。"
+        if reference.status != BatchItemStatus.SUCCEEDED.value:
+            return (
+                "reference_failed",
+                f"Reference 未成功（状态：{reference.status}）；本次分析完成后未自动运行比较。",
+            )
+        if not any(
+            (record := datasets.get(dataset_id)) is not None
+            and record.status == BatchItemStatus.SUCCEEDED.value
+            for dataset_id in request.comparator_dataset_ids
+        ):
+            return (
+                "comparator_unready",
+                "没有成功完成的 Comparator；本次分析完成后未自动运行比较。",
+            )
+        if self._comparison_thread is not None and self._comparison_status == "running":
+            return "comparison_running", "数据集比较正在运行；本次分析完成后未自动运行比较。"
+        return None
+
     def _finalize_batch(self) -> None:
         state = self._batch_state
         if state is None:
@@ -11703,18 +11738,13 @@ class AnalysisPage(QWidget):
         self._batch_report = None
         self._update_batch_report_buttons()
         # Comparison runs only after the immutable batch snapshot is complete.
-        should_start = bool(
-            pending_comparison is not None
-            and self.comparison_panel.auto_compare_checkbox.isChecked()
-            and not state.stop_requested
-            and comparison_datasets.get(pending_comparison.reference_dataset_id) is not None
-            and comparison_datasets[pending_comparison.reference_dataset_id].status
-            == BatchItemStatus.SUCCEEDED.value
-            and any(
-                dataset_id in comparison_datasets
-                for dataset_id in pending_comparison.comparator_dataset_ids
+        non_start_reason = (
+            self._comparison_non_start_reason(
+                pending_comparison, comparison_datasets, state.stop_requested,
             )
+            if pending_comparison is not None else None
         )
+        should_start = pending_comparison is not None and non_start_reason is None
         if should_start:
             self._comparison_schedule_token += 1
             schedule_token = self._comparison_schedule_token
@@ -11734,12 +11764,9 @@ class AnalysisPage(QWidget):
         elif pending_comparison is not None:
             self._pending_comparison_request = None
             self._comparison_status = "unavailable"
-            reference_record = comparison_datasets.get(pending_comparison.reference_dataset_id)
-            if reference_record is None:
-                reason = "Reference 缺失"
-            else:
-                reason = f"Reference 状态为 {reference_record.status}"
-            self.stage_label.setText(f"比较未启动：{reason}。")
+            assert non_start_reason is not None
+            _reason_code, reason_text = non_start_reason
+            self.stage_label.setText(f"比较未启动：{reason_text}")
             self._update_batch_report_buttons()
 
     def _launch_scheduled_comparison(self, request, datasets, batch_generation, schedule_token) -> None:

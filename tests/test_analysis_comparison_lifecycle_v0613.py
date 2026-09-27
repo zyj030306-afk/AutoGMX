@@ -105,7 +105,7 @@ def _queue_completed_batch(lifecycle):
                                  output_dir=lifecycle.root / name, details={})
                  for name in ("ref", "cmp"))
     page._start_batch(jobs, request)
-    for status in (BatchItemStatus.SUCCEEDED, BatchItemStatus.FAILED):
+    for status in (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED):
         assert page._batch_state.begin_next() is not None
         page._batch_state.finish_current(status)
     page._finalize_batch()
@@ -162,7 +162,7 @@ def test_stale_thread_finish_preserves_new_generation_and_retries_exactly_once(l
     assert new_thread.start_count == 1
     assert new_worker.request is request
     assert new_worker.datasets == scheduled[1]
-    assert new_worker.datasets["cmp"].status == "failed"
+    assert new_worker.datasets["cmp"].status == "succeeded"
     assert page._scheduled_comparison is None
     assert not page._comparison_retry_queued
     assert not lifecycle.callbacks
