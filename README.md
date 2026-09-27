@@ -19,6 +19,51 @@ python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.23 
 
 Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.23` 传入，包装器会原样交给 Python 发行入口。迁移前 V12 源码 ZIP 与 Linux TAR.GZ 已完成归档核对；Windows EXE 成对发行尚未完成。此后重建的归档以当次生成的清单和校验和为准。
 
+## 0.6.23 Analysis Scientific Correctness V12（当前版本）
+
+- 收紧 Analysis 的科学身份、来源追溯、单帧 SASA、比较兼容性和信任判定；详见 [0.6.23 发布记录](docs/updates/v0.6.23.md)及[详细更新说明](docs/updates/RELEASE_NOTES_v0.6.23.md)。
+- 当时的完整源码测试为 **3,799 passed、33 skipped、0 failed**，源码 ZIP 与 Linux TAR.GZ 已核对；真实 GROMACS 2020.3/现代版本运行仍为 **NOT RUN**，Windows EXE 成对发行尚未完成。
+
+## 0.6.22 Analysis Scientific Correctness V11
+
+- 区分逐帧 SASA 空间组装和随时间的配体成像，加入多链受体锚点、Geometry 轨迹及配体位置可信度检查；详见 [0.6.22 发布记录](docs/updates/v0.6.22.md)。
+- 修正后的源码验收以独立干净目录中的测试与归档核对为依据；真实 GROMACS 验证未运行。
+
+## 0.6.21 Analysis Scientific Correctness V10
+
+- 加入失败时保守停止的 SASA 空间组装、相对受体的配体成像，以及依据实际 NDX 成员确定的选择身份；详见 [0.6.21 发布记录](docs/updates/v0.6.21.md)。
+
+## 0.6.20 Analysis Scientific Correctness V9
+
+- 修复双科学轨迹、按指标区分的周期性边界处理、标准化 SASA 表面与科学身份；详见 [0.6.20 发布记录](docs/updates/v0.6.20.md)。
+
+## 0.6.19 Analysis Scientific Correctness V8
+
+- 强化 RMSD 容差来源、分析缓存身份、EDR 能量解析、PCA 可比性、GROMACS 命令参数记录和氢键语义信任；详见 [0.6.19 发布记录](docs/updates/v0.6.19.md)。
+
+## 0.6.18 Analysis Scientific Correctness V7
+
+- 补齐计划值与实际值定义、续跑、PCA/FEL、热力学、回转半径、接触、SASA、聚类及 Windows 发布事务的源码级缺口；详见 [0.6.18 发布记录](docs/updates/v0.6.18.md)。
+
+## 0.6.17 P0 修复与 Linux/HPC 可移植执行包
+
+- 修复多组分溶液规划、科学身份失效、崩溃恢复、孤儿任务接管、事务日志和 CPT 续跑门禁，并完善 P450/heme 结构语义；新增薄型 Linux/HPC 任务导出和目标端执行计划；详见 [0.6.17 发布记录](docs/updates/v0.6.17.md)。
+- 源码及模拟环境测试通过；真实 GROMACS、Windows 及目标 HPC 工具链验证未运行。
+
+## 0.6.16 源码包身份
+
+- 同步版本身份并核对源码 ZIP 的清单、文件大小和 SHA-256；该次变更只发布源码包，未生成 Windows/Linux 平台归档；详见 [0.6.16 发布记录](docs/updates/v0.6.16.md)。
+
+## 0.6.15 Windows 安全停止状态机
+
+- 安全停止只有在所属进程退出且所需 checkpoint 有效后才成立；信号失败、超时及显式强制停止分别记录，保留既有项目续跑兼容性；详见 [0.6.15 发布记录](docs/updates/v0.6.15.md)。
+- 真实 Windows 子进程信号测试通过，但真实 GROMACS checkpoint/续跑集成未验证。
+
+## 0.6.14 来源优先的分析与比较
+
+- 引入不可变分析结果、来源与产物清单、过期结果保护、可信结果比较及稳定的数据集配色；详见 [0.6.14 发布记录](docs/updates/v0.6.14.md)。
+- 不声称已修复 PBC、测得结合自由能或完成真实 Windows/GROMACS 进程控制验证。
+
 ## 0.6.13 双平台发行与 Comparative Analysis
 
 - 每个 AutoGMX 正式版本必须成对交付：`AutoGMX-Windows-v<version>.zip` 用于 Windows GUI/安装器，`AutoGMX-Linux-v<version>.tar.gz` 用于 Linux CLI/服务器/Slurm。
