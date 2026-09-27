@@ -38,6 +38,7 @@ else:
         comparisonEnabledChanged = Signal(bool)
         metricsChanged = Signal(object)
         colorsChanged = Signal(object)
+        runComparisonRequested = Signal()
 
         METRICS = (
             ("rmsd", "RMSD"),
@@ -106,7 +107,14 @@ else:
             self.auto_compare_checkbox = QCheckBox("自动比较")
             self.auto_compare_checkbox.setChecked(False)
             layout.addWidget(self.auto_compare_checkbox)
+            self.run_comparison_button = QPushButton("立即运行比较")
+            self.run_comparison_button.setEnabled(False)
+            self.run_comparison_button.clicked.connect(self.runComparisonRequested.emit)
+            layout.addWidget(self.run_comparison_button)
             self._refresh_widgets()
+
+        def set_manual_run_available(self, available: bool) -> None:
+            self.run_comparison_button.setEnabled(bool(available) and self._comparison_enabled)
 
         def set_datasets(self, datasets: Iterable[AnalysisDataset]) -> None:
             old = self._snapshot()

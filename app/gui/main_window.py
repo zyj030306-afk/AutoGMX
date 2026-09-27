@@ -7978,6 +7978,14 @@ class AnalysisPage(QWidget):
         outer.addWidget(self.dataset_panel)
         self.comparison_panel = AnalysisComparisonPanel()
         self.comparison_panel.colorsChanged.connect(self._on_comparison_colors_changed)
+        self.comparison_panel.runComparisonRequested.connect(self._run_manual_comparison)
+        for signal in (
+            self.comparison_panel.comparisonEnabledChanged,
+            self.comparison_panel.referenceDatasetChanged,
+            self.comparison_panel.checkedComparatorIdsChanged,
+            self.comparison_panel.metricsChanged,
+        ):
+            signal.connect(self._update_manual_comparison_button)
         outer.addWidget(self.comparison_panel)
         self.detected = QPlainTextEdit(readOnly=True)
         self.detected.setObjectName("Console")
@@ -11281,6 +11289,13 @@ class AnalysisPage(QWidget):
         if not comparators:
             return None
         root = Path(plan[0].output_dir).parent / "comparison"
+        return self._create_comparison_request(reference, comparators, metrics, root)
+
+    def _create_comparison_request(
+        self, reference: str, comparators: tuple[str, ...],
+        metrics: tuple[str, ...], root: Path,
+    ) -> ComparisonRequest:
+        """Freeze selected IDs, metrics and colors for both launch paths."""
         colors = self.comparison_panel.system_colors()
         request = ComparisonRequest(
             reference,
@@ -11295,6 +11310,67 @@ class AnalysisPage(QWidget):
         )
         request.validate()
         return request
+
+    def _manual_comparison_datasets(self) -> dict[str, ComparisonDatasetResult] | None:
+        if (
+            self._completed_batch_state is None
+            or self._completed_batch_root is None
+            or self._batch_active
+            or self._batch_state is not None
+            or self._thread is not None
+            or self._comparison_thread is not None
+            or self._comparison_status in {"running", "stopping"}
+            or self._closing
+            or not self.comparison_panel.comparison_enabled()
+        ):
+            return None
+        reference = self.comparison_panel.reference_dataset_id()
+        comparators = self.comparison_panel.checked_comparator_ids()
+        datasets = self._comparison_datasets
+        if not reference or not comparators or not self.comparison_panel.selected_metrics():
+            return None
+        if (
+            reference not in datasets
+            or datasets[reference].status != BatchItemStatus.SUCCEEDED.value
+            or not any(
+                dataset_id in datasets
+                and datasets[dataset_id].status == BatchItemStatus.SUCCEEDED.value
+                for dataset_id in comparators
+            )
+        ):
+            return None
+        return {
+            dataset_id: datasets[dataset_id]
+            for dataset_id in (reference, *comparators)
+            if dataset_id in datasets
+        }
+
+    def _update_manual_comparison_button(self, *_args) -> None:
+        self.comparison_panel.set_manual_run_available(
+            self._manual_comparison_datasets() is not None
+        )
+
+    def _run_manual_comparison(self) -> None:
+        datasets = self._manual_comparison_datasets()
+        if datasets is None:
+            self._update_manual_comparison_button()
+            return
+        reference = self.comparison_panel.reference_dataset_id()
+        comparators = tuple(self.comparison_panel.checked_comparator_ids())
+        metrics = tuple(self.comparison_panel.selected_metrics())
+        try:
+            request = self._create_comparison_request(
+                reference, comparators, metrics,
+                self._completed_batch_root / "comparison",
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "比较配置无效", str(exc))
+            return
+        self._comparison_schedule_token += 1
+        self._scheduled_comparison = None
+        self._comparison_retry_queued = False
+        self._start_comparison(request, datasets)
+        self._update_manual_comparison_button()
 
     def _start_batch(
         self,
@@ -11335,6 +11411,7 @@ class AnalysisPage(QWidget):
         self._completed_comparison_root = None
         self._completed_comparison_results = ()
         self._comparison_datasets = {}
+        self._update_manual_comparison_button()
         self.log.clear()
         self._analysis_cancel_requested = False
         self.run_button.setEnabled(False)
@@ -11848,6 +11925,7 @@ class AnalysisPage(QWidget):
         generation = self._comparison_generation
         self._pending_comparison_request = request
         self._comparison_status = "running"
+        self._update_manual_comparison_button()
         self._comparison_terminal_seen = False
         self._completed_comparison_report = None
         self._completed_comparison_root = Path(request.output_root)
@@ -12382,6 +12460,7 @@ class AnalysisPage(QWidget):
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._analysis_finished)
         self._thread = thread
+        self._update_manual_comparison_button()
         # Keep a Python-side strong reference.  Without it PySide may collect
         # the worker before QThread emits started(), leaving the UI at 0%.
         self._analysis_worker = worker
@@ -12916,6 +12995,7 @@ class AnalysisPage(QWidget):
         if relay is not None:
             relay.deleteLater()
         self._thread = None
+        self._update_manual_comparison_button()
         self._analysis_worker = None
         self._analysis_worker_has_started = False
         self._update_vmd_buttons()
@@ -13002,6 +13082,7 @@ class AnalysisPage(QWidget):
             QMessageBox.information(self, "报告尚未生成", "请先完成一次分析。")
 
     def _update_batch_report_buttons(self) -> None:
+        self._update_manual_comparison_button()
         if not hasattr(self, "open_current_dataset_report_button"):
             return
         dataset_id = self.dataset_panel.current_dataset_id()

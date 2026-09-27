@@ -133,6 +133,7 @@ def _prepare_finalizable_batch(
             dataset=SimpleNamespace(dataset_id=dataset_id, label=dataset_id),
             output_dir=tmp_path / dataset_id,
             details={},
+            big_thesis_request=None,
         )
         for dataset_id in dataset_ids
     )
@@ -147,6 +148,67 @@ def _prepare_finalizable_batch(
     page._batch_jobs = jobs
     page._batch_jobs_by_id = {job.dataset.dataset_id: job for job in jobs}
     page._pending_comparison_request = request
+
+
+def test_manual_comparison_click_uses_completed_snapshot(tmp_path: Path, monkeypatch) -> None:
+    page = make_analysis_page(monkeypatch)
+    started = []
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page.comparison_panel.set_checked_dataset_ids(("one", "two"))
+        assert not page.comparison_panel.run_comparison_button.isEnabled()
+        _prepare_finalizable_batch(
+            page, tmp_path, None,
+            (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED),
+            dataset_ids=("one", "two"),
+        )
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+        page._finalize_batch()
+        page.comparison_panel.set_system_color("one", "#112233")
+        monkeypatch.setattr(page, "_start_comparison", lambda request, datasets: started.append((request, datasets)))
+        assert page.comparison_panel.run_comparison_button.isEnabled()
+        page.comparison_panel.run_comparison_button.click()
+        assert len(started) == 1
+        request, datasets = started[0]
+        assert isinstance(request, ComparisonRequest)
+        assert request.reference_dataset_id == "one"
+        assert request.comparator_dataset_ids == ("two",)
+        assert request.output_root == tmp_path / "comparison"
+        assert request.color_for("one") == "#112233"
+        assert set(datasets) == {"one", "two"}
+        assert all(record.status == "succeeded" for record in datasets.values())
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("invalid", ("reference_failed", "comparator_failed", "no_metrics", "analysis_active", "comparison_active"))
+def test_manual_comparison_disabled_for_unavailable_state(tmp_path: Path, monkeypatch, invalid: str) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page.comparison_panel.set_checked_dataset_ids(("one", "two"))
+        statuses = (
+            BatchItemStatus.FAILED if invalid == "reference_failed" else BatchItemStatus.SUCCEEDED,
+            BatchItemStatus.FAILED if invalid == "comparator_failed" else BatchItemStatus.SUCCEEDED,
+        )
+        _prepare_finalizable_batch(page, tmp_path, None, statuses, dataset_ids=("one", "two"))
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+        page._finalize_batch()
+        if invalid == "no_metrics":
+            for row in range(page.comparison_panel.metrics_list.count()):
+                page.comparison_panel.metrics_list.item(row).setCheckState(Qt.CheckState.Unchecked)
+        elif invalid == "analysis_active":
+            page._batch_active = True
+        elif invalid == "comparison_active":
+            page._comparison_thread = object()
+        page._update_manual_comparison_button()
+        assert not page.comparison_panel.run_comparison_button.isEnabled()
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
 
 
 def test_auto_comparison_non_start_reasons_prioritize_auto_switch(
