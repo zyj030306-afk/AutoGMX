@@ -125,14 +125,16 @@ def _comparison_results(tmp_path: Path, reference_status="succeeded", comparator
     }
 
 
-def _prepare_finalizable_batch(page, tmp_path: Path, request, statuses) -> None:
+def _prepare_finalizable_batch(
+    page, tmp_path: Path, request, statuses, dataset_ids=("ref", "cmp"),
+) -> None:
     jobs = tuple(
         SimpleNamespace(
             dataset=SimpleNamespace(dataset_id=dataset_id, label=dataset_id),
             output_dir=tmp_path / dataset_id,
             details={},
         )
-        for dataset_id in ("ref", "cmp")
+        for dataset_id in dataset_ids
     )
     state = AnalysisBatchState.create(tuple(
         BatchRunItem(job.dataset.dataset_id, job.dataset.label, job.output_dir)
@@ -239,6 +241,49 @@ def test_finalized_comparison_distinguishes_failed_comparator_analysis(
         assert page._comparison_status == "unavailable"
         assert page._comparison_non_start_reason_code == expected_code
         assert "Comparator" in page.stage_label.text()
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_successful_comparator_still_starts_comparison_with_failed_peer(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from app.gui import main_window
+
+    page = make_analysis_page(monkeypatch)
+    callbacks, started = [], []
+    request = ComparisonRequest(
+        "ref", ("good", "failed"), ("rmsd",), tmp_path / "comparison",
+    )
+    try:
+        _prepare_finalizable_batch(
+            page, tmp_path, request,
+            (
+                BatchItemStatus.SUCCEEDED,
+                BatchItemStatus.SUCCEEDED,
+                BatchItemStatus.FAILED,
+            ),
+            dataset_ids=("ref", "good", "failed"),
+        )
+        page.comparison_panel.auto_compare_checkbox.setChecked(True)
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+        monkeypatch.setattr(page, "isVisible", lambda: True)
+        monkeypatch.setattr(
+            main_window.QTimer, "singleShot", lambda _ms, callback: callbacks.append(callback),
+        )
+        monkeypatch.setattr(
+            page, "_start_comparison", lambda frozen_request, datasets: started.append((frozen_request, datasets)),
+        )
+
+        page._finalize_batch()
+
+        assert len(callbacks) == 1
+        callbacks.pop()()
+        assert started[0][0] is request
+        assert started[0][1]["good"].status == "succeeded"
+        assert started[0][1]["failed"].status == "failed"
     finally:
         page._analysis_log_timer.stop()
         page._analysis_eta_timer.stop()

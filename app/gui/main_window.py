@@ -11667,7 +11667,11 @@ class AnalysisPage(QWidget):
             record for dataset_id in request.comparator_dataset_ids
             if (record := datasets.get(dataset_id)) is not None
         )
-        if any(
+        has_successful_comparator = any(
+            record.status == BatchItemStatus.SUCCEEDED.value
+            for record in comparator_records
+        )
+        if not has_successful_comparator and any(
             record.status == BatchItemStatus.FAILED.value
             for record in comparator_records
         ):
@@ -11675,10 +11679,7 @@ class AnalysisPage(QWidget):
                 "ANALYSIS_FAILED",
                 "Comparator 分析失败；本次分析完成后未自动运行比较。",
             )
-        if not any(
-            record.status == BatchItemStatus.SUCCEEDED.value
-            for record in comparator_records
-        ):
+        if not has_successful_comparator:
             return (
                 "comparator_unready",
                 "没有成功完成的 Comparator；本次分析完成后未自动运行比较。",
