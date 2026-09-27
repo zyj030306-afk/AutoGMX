@@ -18,7 +18,7 @@ from analysis.batch_analysis import (
 from analysis.comparison import ComparisonRequest
 from selected_residue_v0601_helpers import make_analysis_page
 from test_selected_residue_analysis_gui_v0601 import (
-    _FakeThread, _FakeWorker, _two_dataset_discovery,
+    _FakeThread, _FakeWorker, _analysis_dataset, _two_dataset_discovery,
 )
 
 
@@ -183,7 +183,7 @@ def test_manual_comparison_click_uses_completed_snapshot(tmp_path: Path, monkeyp
         page.deleteLater()
 
 
-@pytest.mark.parametrize("invalid", ("reference_failed", "comparator_failed", "no_metrics", "analysis_active", "comparison_active"))
+@pytest.mark.parametrize("invalid", ("reference_failed", "comparator_failed", "no_metrics", "analysis_active", "residue_active", "comparison_active"))
 def test_manual_comparison_disabled_for_unavailable_state(tmp_path: Path, monkeypatch, invalid: str) -> None:
     page = make_analysis_page(monkeypatch)
     try:
@@ -201,10 +201,41 @@ def test_manual_comparison_disabled_for_unavailable_state(tmp_path: Path, monkey
                 page.comparison_panel.metrics_list.item(row).setCheckState(Qt.CheckState.Unchecked)
         elif invalid == "analysis_active":
             page._batch_active = True
+        elif invalid == "residue_active":
+            page._residue_dynamics_thread = object()
         elif invalid == "comparison_active":
             page._comparison_thread = object()
         page._update_manual_comparison_button()
         assert not page.comparison_panel.run_comparison_button.isEnabled()
+        if invalid == "residue_active":
+            page._residue_dynamics_finished()
+            assert page.comparison_panel.run_comparison_button.isEnabled()
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_manual_comparison_requires_every_selected_completed_result(tmp_path: Path, monkeypatch) -> None:
+    page = make_analysis_page(monkeypatch)
+    started = []
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        _prepare_finalizable_batch(
+            page, tmp_path, None,
+            (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED),
+            dataset_ids=("one", "two"),
+        )
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+        page._finalize_batch()
+        existing = page.comparison_panel._datasets
+        page.comparison_panel.set_datasets((*existing, _analysis_dataset(tmp_path, "three", "replica_3")))
+        page.comparison_panel.set_checked_dataset_ids(("one", "two", "three"))
+        monkeypatch.setattr(page, "_start_comparison", lambda *_args: started.append(True))
+        page._update_manual_comparison_button()
+        assert not page.comparison_panel.run_comparison_button.isEnabled()
+        page._run_manual_comparison()
+        assert started == []
     finally:
         page._analysis_log_timer.stop()
         page._analysis_eta_timer.stop()

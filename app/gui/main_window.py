@@ -10362,6 +10362,7 @@ class AnalysisPage(QWidget):
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._residue_dynamics_finished)
         self._residue_dynamics_thread = thread
+        self._update_manual_comparison_button()
         self._residue_dynamics_worker = worker
         self._residue_dynamics_output_dir = output_dir
         self._output_dir = output_dir
@@ -10520,6 +10521,7 @@ class AnalysisPage(QWidget):
 
     def _residue_dynamics_finished(self) -> None:
         self._residue_dynamics_thread = None
+        self._update_manual_comparison_button()
         self._residue_dynamics_worker = None
         self._residue_dynamics_output_dir = None
         self.stop_analysis_button.setEnabled(False)
@@ -11318,6 +11320,7 @@ class AnalysisPage(QWidget):
             or self._batch_active
             or self._batch_state is not None
             or self._thread is not None
+            or self._residue_dynamics_thread is not None
             or self._comparison_thread is not None
             or self._comparison_status in {"running", "stopping"}
             or self._closing
@@ -11329,21 +11332,18 @@ class AnalysisPage(QWidget):
         datasets = self._comparison_datasets
         if not reference or not comparators or not self.comparison_panel.selected_metrics():
             return None
+        selected = (reference, *comparators)
+        if any(dataset_id not in datasets for dataset_id in selected):
+            return None
         if (
-            reference not in datasets
-            or datasets[reference].status != BatchItemStatus.SUCCEEDED.value
+            datasets[reference].status != BatchItemStatus.SUCCEEDED.value
             or not any(
-                dataset_id in datasets
-                and datasets[dataset_id].status == BatchItemStatus.SUCCEEDED.value
+                datasets[dataset_id].status == BatchItemStatus.SUCCEEDED.value
                 for dataset_id in comparators
             )
         ):
             return None
-        return {
-            dataset_id: datasets[dataset_id]
-            for dataset_id in (reference, *comparators)
-            if dataset_id in datasets
-        }
+        return {dataset_id: datasets[dataset_id] for dataset_id in selected}
 
     def _update_manual_comparison_button(self, *_args) -> None:
         self.comparison_panel.set_manual_run_available(
