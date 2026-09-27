@@ -85,6 +85,7 @@ def test_geometry_report_copy_does_not_claim_metric_fit() -> None:
     assert metadata["reference"]["trajectory_preprocessing"] == (
         "周期性边界校正后的 GeometryAnalysisTrajectory；此几何测量未执行指标专属拟合"
     )
+    assert "trajectory_preprocess_fit" not in metadata["selections"]
 
 
 def test_output_copy_tracks_single_and_batch_modes(tmp_path: Path, monkeypatch) -> None:

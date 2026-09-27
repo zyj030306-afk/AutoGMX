@@ -569,6 +569,14 @@ def build_figure_metadata(
         **_mapping(record.get("figure_metadata")),
     }
     provenance = _mapping(record.get("provenance"))
+    parameters = _mapping(provenance.get("parameters"))
+    trajectory_role = str(
+        parameters.get("trajectory_role")
+        or _mapping(provenance.get("trajectory_policy")).get(
+            "metric_trajectory_role"
+        )
+        or ""
+    )
     context.update(_mapping(supplied.get("context")))
     context["rmsd_reference_mode"] = _resolved_reference_mode(context, provenance)
 
@@ -675,6 +683,8 @@ def build_figure_metadata(
     object_b = configured_identity(object_b)
 
     selections = _default_selections(kind, source, object_a, object_b, context)
+    if trajectory_role == "geometry":
+        selections.pop("trajectory_preprocess_fit", None)
     legacy_selection = supplied.get("atom_selection") or record.get("atom_selection")
     if legacy_selection:
         selections["legacy_atom_selection"] = str(legacy_selection)
@@ -716,14 +726,6 @@ def build_figure_metadata(
             "GROMACS `-s` 参考结构；具体帧/坐标由所记录 TPR 定义"
             if topology else "旧版元数据未记录具体参考结构",
         )
-    parameters = _mapping(provenance.get("parameters"))
-    trajectory_role = str(
-        parameters.get("trajectory_role")
-        or _mapping(provenance.get("trajectory_policy")).get(
-            "metric_trajectory_role"
-        )
-        or ""
-    )
     preprocess_fit = context.get("trajectory_fit_selection")
     if trajectory_role == "geometry":
         reference.setdefault(
