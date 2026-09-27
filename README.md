@@ -2,7 +2,7 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前源码发行候选版本为 **0.6.23**（2026-09-26，Analysis scientific correctness V12；完整源码测试已通过，最终版本化测试与归档复核正在进行，真实 GROMACS runtime validation 未运行）。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> 当前软件版本为 **0.6.23**（Analysis scientific correctness V12）。迁移前的 V12 源码提交已通过完整源码测试及源码 ZIP/Linux TAR.GZ 归档核对；这次仓库文档整理的验证记录见 [更新说明索引](docs/updates/README.md)。真实 GROMACS runtime validation 尚未运行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
 
 ## Release version synchronization
 
@@ -17,7 +17,7 @@ python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.23 
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。
 
-Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.23` 传入，包装器会原样交给 Python 发行入口。本轮 V12 尚未完成发行归档复核，也不代表已完成 Windows EXE 成对发行。
+Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.23` 传入，包装器会原样交给 Python 发行入口。迁移前 V12 源码 ZIP 与 Linux TAR.GZ 已完成归档核对；Windows EXE 成对发行尚未完成。此后重建的归档以当次生成的清单和校验和为准。
 
 ## 0.6.13 双平台发行与 Comparative Analysis
 
@@ -28,20 +28,20 @@ Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时�
 
 ## 0.6.12 历史章节：无体相盐
 
-0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/releases/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前源码发行候选版本为 v0.6.23；归档完整性复核完成后才可视为正式发行包。
+0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前软件版本为 v0.6.23；此前源码 ZIP 与 Linux TAR.GZ 已核对，Windows EXE 成对发行仍需独立完成。
 
 ## 0.6.11 实时 MD 进度刷新
 
 - 对持续增长的大型 GROMACS 日志使用同一文件句柄和最多 8 MiB 的有界尾部读取；区分日志缺失、短暂占用和尾部记录未写完整，不再把读取问题伪装成 Step 0。
 - 运行页和首页续跑页共用同一套进度新鲜度与 ETA 逻辑：只用实际前进的生产期 Step 校准速度，完成时间在两次有效进度之间保持固定。
 - 60 秒没有可信 Step 前进时清除数字 ETA，并显示“进度暂不可读，正在重新校准”；下一条有效进度出现后自动恢复。
-- 完整源码包和 SHA-256 将在源代码全量测试、独立解压测试及清单复核完成后生成；验证状态见 [0.6.11 发布记录](docs/releases/v0.6.11.md) 和 [测试报告](PYTHON_TEST_REPORT_V0611.md)。
+- 完整源码包和 SHA-256 将在源代码全量测试、独立解压测试及清单复核完成后生成；验证状态见 [0.6.11 发布记录](docs/updates/v0.6.11.md) 和 [测试报告](docs/updates/PYTHON_TEST_REPORT_V0611.md)。
 - 当前正在运行的远程 MD 不会被热更新、停止或改写。请等任务结束并关闭旧程序后，再从新的独立目录启动 0.6.11。
 
 ## 0.6.10 历史整合版
 
 - 下载完整包：[AutoGMX-Source-v0.6.10.zip](https://github.com/zyj030306-afk/AutoGMX/blob/main/releases/v0.6.10/AutoGMX-Source-v0.6.10.zip)。包内已经包含文字换行修复，不需要再打补丁。
-- [本版改动与验证记录](docs/releases/v0.6.10.md)；[SHA-256 校验文件](https://github.com/zyj030306-afk/AutoGMX/blob/main/releases/v0.6.10/AutoGMX-Source-v0.6.10.zip.sha256)。私有仓库下载需要登录授权账号。
+- [本版改动与验证记录](docs/updates/v0.6.10.md)；[SHA-256 校验文件](https://github.com/zyj030306-afk/AutoGMX/blob/main/releases/v0.6.10/AutoGMX-Source-v0.6.10.zip.sha256)。私有仓库下载需要登录授权账号。
 - 独立项目控制台：GUI/CLI 共用白名单命令、实时输出、项目运行互斥和安全停止。
 - 运行状态文字自动换行，长摘要可纵向滚动；安全停止／重新设置参数按钮保持可见，日志独立滚动。
 - 保留可审计的 MD 重新设置参数、旧结果归档和 cuFFT 安全降级流程；不改变本次界面修复之前的科学参数及分析算法。

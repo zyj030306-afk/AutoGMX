@@ -6,7 +6,7 @@
 
 后续增量：手动/旧项目电荷迁移校验、GUI AUTO 保存不固化手动、状态连续性审计（resolved==ITP==topology）均已完成；相关回归累计 249 passed in 37.90s。
 
-重要修正：上述“249 passed”及更早回归是在含 D 盘污染字节码的环境下得到的，不可作为最终结论。已清理 311 个指向 D 盘的 .pyc，并在干净缓存下复验：V4 相关 255 passed，md_restart 全系列 175 passed / 8 skipped。详见 docs/reports/2026-09-15-pycache-contamination-and-revalidation.md。
+重要修正：上述“249 passed”及更早回归是在含 D 盘污染字节码的环境下得到的，不可作为最终结论。已清理 311 个指向 D 盘的 .pyc，并在干净缓存下复验：V4 相关 255 passed，md_restart 全系列 175 passed / 8 skipped。详见 docs/updates/2026-09-15-pycache-contamination-and-revalidation.md。
 
 本次复查额外修复：pH=0 不再被 truthiness fallback 覆盖；prepare_ligand 使用 selected_state.target_ph 生成 MOL2，而不是重新读取不同的环境 pH。新增六项测试验证优先级与 WSL 参数转发。
 

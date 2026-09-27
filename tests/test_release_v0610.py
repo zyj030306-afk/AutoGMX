@@ -11,7 +11,7 @@ def test_v0610_console_entries_remain_packaged_under_newer_release():
         'workflow/console_session.py', 'tests/test_console_commands_v0610.py',
         'docs/superpowers/specs/2026-09-06-autogmx-project-console-design.md',
         'docs/superpowers/plans/2026-09-06-autogmx-project-console.md',
-        'MODIFIED_FILES_V0610.md', 'PYTHON_TEST_REPORT_V0610.md',
+        'docs/updates/MODIFIED_FILES_V0610.md', 'docs/updates/PYTHON_TEST_REPORT_V0610.md',
     }
     assert required <= set(archives.SOURCE_FILES)
     assert all((ROOT / path).is_file() for path in required)

@@ -13,8 +13,8 @@ import build_release_archives as archives  # noqa: E402
 
 def test_source_archive_reserves_v0595_release_records() -> None:
     listed = set(archives.SOURCE_FILES)
-    assert "MODIFIED_FILES_V0595.md" in listed
-    assert "PYTHON_TEST_REPORT_V0595.md" in listed
+    assert "docs/updates/MODIFIED_FILES_V0595.md" in listed
+    assert "docs/updates/PYTHON_TEST_REPORT_V0595.md" in listed
 
 
 def test_v0595_release_records_exist_and_are_discoverable() -> None:
@@ -22,6 +22,6 @@ def test_v0595_release_records_exist_and_are_discoverable() -> None:
         path.relative_to(ROOT).as_posix()
         for path in archives.source_paths()
     }
-    for name in ("MODIFIED_FILES_V0595.md", "PYTHON_TEST_REPORT_V0595.md"):
+    for name in ("docs/updates/MODIFIED_FILES_V0595.md", "docs/updates/PYTHON_TEST_REPORT_V0595.md"):
         assert (ROOT / name).is_file()
         assert name in discovered

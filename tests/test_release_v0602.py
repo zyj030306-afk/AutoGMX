@@ -16,12 +16,12 @@ REQUIRED_V0602_PATHS = {
     "tests/test_release_v0602.py",
     "docs/superpowers/specs/2026-08-30-multimer-md-analysis-design.md",
     "docs/superpowers/plans/2026-08-30-multimer-md-analysis.md",
-    "MODIFIED_FILES_V0602.md",
-    "PYTHON_TEST_REPORT_V0602.md",
+    "docs/updates/MODIFIED_FILES_V0602.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0602.md",
 }
 V0602_TOP_LEVEL_EVIDENCE = {
-    "MODIFIED_FILES_V0602.md",
-    "PYTHON_TEST_REPORT_V0602.md",
+    "docs/updates/MODIFIED_FILES_V0602.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0602.md",
 }
 
 

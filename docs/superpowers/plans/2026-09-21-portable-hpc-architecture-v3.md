@@ -33,7 +33,7 @@
 - Modify `workflow/runtime_state.py`/`workflow/project_lock.py` only where execution-instance/job metadata can be integrated without changing existing checkpoint semantics.
 - Modify `app/gui/linux_export_dialog.py`: account, qos, constraint, memory, walltime, GPU style, and profile round-trip fields.
 - Add focused tests under `tests/test_execution_models_v0617.py`, `tests/test_scheduler_backends_v0617.py`, `tests/test_portable_architecture_v0617.py`, and extend existing portable/P450/runtime suites.
-- Add `docs/reports/FINAL_ARCHITECTURE.md`, root-cause table, modified-file table, and final test report.
+- Add `docs/updates/FINAL_ARCHITECTURE.md`, root-cause table, modified-file table, and final test report.
 
 ### Task 1: Typed execution models and pure normalization
 
@@ -107,7 +107,7 @@
 
 ### Task 8: Documentation, release, and phase-gated verification
 
-**Files:** create `docs/reports/FINAL_ARCHITECTURE.md`, modify release/server docs, add tests/smoke report.
+**Files:** create `docs/updates/FINAL_ARCHITECTURE.md`, modify release/server docs, add tests/smoke report.
 
 - [ ] Document layer diagram, root-cause table (fake Slurm, ignored resources, split-brain config, checksum boundary, side-effect check, capability gate, module detection, path portability, PyInstaller, round-trip, scheduler ownership), modified files, and test status.
 - [ ] Run `python -m compileall -q app workflow server md_workflow.py` after every phase.

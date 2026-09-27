@@ -10,7 +10,7 @@
 
 - `app/gui/main_window.py`：整个进程树退出前延迟完成、保存前活动任务保护、超时显式确认、首页续跑一致处理。
 - `tests/test_stop_preflight_state_v0610.py`：模拟和真实子进程生命周期测试。
-- `docs/releases/v0.6.10-stop-preflight-20260908.md`：现场证据、修复范围和安全部署边界。
+- `docs/updates/v0.6.10-stop-preflight-20260908.md`：现场证据、修复范围和安全部署边界。
 
 ## 日志问题完整核对补丁
 
@@ -19,7 +19,7 @@
 - `analysis/plotting.py`、`analysis/energy_landscape.py`、`analysis/standalone.py`：补齐所有 PCA 两列消费者及独立自由能景观，CSV/统计不误标时间，保留显式列索引，缓存 schema 4。
 - `analysis/scientific_report.py`：缺失代表时间时输出明确说明，不显示 `None ps`。
 - `tests/test_log_issue_completion_v0610.py`、`tests/test_animation_xdr_recovery_v0610.py`、`tests/test_multimer_analysis_v0602.py`：原生中文路径 MP4、字节保护、别名清理、命令与拓扑预检、绘图/缓存回归。
-- `docs/releases/v0.6.10-log-issues.md`：逐问题状态、官方源码依据、用户端复验边界。
+- `docs/updates/v0.6.10-log-issues.md`：逐问题状态、官方源码依据、用户端复验边界。
 
 ## 分析警告恢复修复（2026-09-07）
 

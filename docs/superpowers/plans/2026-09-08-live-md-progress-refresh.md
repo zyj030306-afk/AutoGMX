@@ -32,7 +32,7 @@
 - Modify `version.py`, `app/__init__.py`, `workflow/__init__.py`, `pyproject.toml`, `packaging/installer.iss`, and `packaging/installer.nsi`: synchronize 0.6.11 identity.
 - Modify `packaging/build_release_archives.py`: include v0.6.11 release evidence files.
 - Create `tests/test_release_v0611.py`: version, source selection, and archive-content contract.
-- Modify `README.md` and `MODIFICATION_NOTES.md`; create `MODIFIED_FILES_V0611.md`, `PYTHON_TEST_REPORT_V0611.md`, and `docs/releases/v0.6.11.md`: accurate user-facing release/evidence records.
+- Modify `README.md` and `MODIFICATION_NOTES.md`; create `MODIFIED_FILES_V0611.md`, `PYTHON_TEST_REPORT_V0611.md`, and `docs/updates/v0.6.11.md`: accurate user-facing release/evidence records.
 
 ### Task 1: Status-aware bounded GROMACS log reader
 
@@ -738,7 +738,7 @@ Expected: no whitespace errors beyond pre-existing line-ending warnings.
 - Modify: `MODIFICATION_NOTES.md:1`
 - Create: `MODIFIED_FILES_V0611.md`
 - Create: `PYTHON_TEST_REPORT_V0611.md`
-- Create: `docs/releases/v0.6.11.md`
+- Create: `docs/updates/v0.6.11.md`
 - Create: `tests/test_release_v0611.py`
 - Modify: `tests/test_release_v0610.py:10-15`
 
@@ -757,7 +757,7 @@ def test_v0611_release_identity_and_progress_files():
         "tests/test_live_progress_gui_v0611.py",
         "MODIFIED_FILES_V0611.md",
         "PYTHON_TEST_REPORT_V0611.md",
-        "docs/releases/v0.6.11.md",
+        "docs/updates/v0.6.11.md",
     }
     assert required <= {p.relative_to(ROOT).as_posix() for p in archives.source_paths()}
 ```
@@ -797,7 +797,7 @@ Expected: all pass and every active version source reports 0.6.11.
 
 - [ ] **Step 8: Review the release diff**
 
-Run: `git diff --check -- version.py app/__init__.py workflow/__init__.py pyproject.toml packaging README.md MODIFICATION_NOTES.md MODIFIED_FILES_V0611.md PYTHON_TEST_REPORT_V0611.md docs/releases/v0.6.11.md tests/test_release_v0610.py tests/test_release_v0611.py`
+Run: `git diff --check -- version.py app/__init__.py workflow/__init__.py pyproject.toml packaging README.md MODIFICATION_NOTES.md MODIFIED_FILES_V0611.md PYTHON_TEST_REPORT_V0611.md docs/updates/v0.6.11.md tests/test_release_v0610.py tests/test_release_v0611.py`
 
 Expected: no whitespace errors beyond pre-existing CRLF warnings.
 
@@ -805,7 +805,7 @@ Expected: no whitespace errors beyond pre-existing CRLF warnings.
 
 **Files:**
 - Update: `PYTHON_TEST_REPORT_V0611.md`
-- Update: `docs/releases/v0.6.11.md`
+- Update: `docs/updates/v0.6.11.md`
 - Create outputs under: `dist/release-20260908-live-progress-v0611/`
 
 **Interfaces:**
@@ -832,7 +832,7 @@ Expected: all non-environment-skipped tests pass. Record exact pass/skip/warning
 
 - [ ] **Step 4: Replace pending evidence rows with actual results**
 
-Update `PYTHON_TEST_REPORT_V0611.md` and `docs/releases/v0.6.11.md` only with
+Update `PYTHON_TEST_REPORT_V0611.md` and `docs/updates/v0.6.11.md` only with
 observed commands, counts, warnings, and limitations. Run their scoped diff
 check afterward.
 

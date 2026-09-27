@@ -30,7 +30,7 @@
 - `analysis/provenance.py`, `analysis/standalone.py`, `analysis/pipeline.py`, `workflow/checkpoint.py`: path/content and execution/scientific identity boundaries.
 - `tests/test_analysis_v8_*.py` plus existing V6/V7 tests: focused regression contracts.
 - `ANALYSIS_V8_PRE_REPAIR_AUDIT.md`, `ANALYSIS_SCIENTIFIC_CORRECTNESS_V8_REPORT.md`, `RELEASE_NOTES_v0.6.19.md`: audit, final evidence and user-facing summary.
-- `version.py`, `pyproject.toml`, installer/portable metadata, `docs/releases/v0.6.19.md`: update only after the source gate.
+- `version.py`, `pyproject.toml`, installer/portable metadata, `docs/updates/v0.6.19.md`: update only after the source gate.
 
 ### Task 1: RMSD tolerance provenance and full-series equivalence
 
@@ -94,7 +94,7 @@
 
 ### Task 7: Source regression gate, separate runtime gate, version and archives
 
-**Files:** current version metadata, `docs/releases/v0.6.19.md`, V8 report/release notes, packaging manifests/builders and release tests.
+**Files:** current version metadata, `docs/updates/v0.6.19.md`, V8 report/release notes, packaging manifests/builders and release tests.
 
 - [x] Run focused V8 plus existing V6/V7 Analysis tests, full `python -m pytest -q`, and `python -m compileall -q .` in the available complete Python environment.
 - [x] Probe GROMACS 2020.3 and a modern executable/fixture if actually available; otherwise record each runtime row as `NOT RUN`.

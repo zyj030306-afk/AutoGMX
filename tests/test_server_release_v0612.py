@@ -29,13 +29,13 @@ def test_linux_release_has_platform_name_checksum_and_no_zip(tmp_path: Path) -> 
     assert result.tar_checksum.read_text(encoding="ascii").split()[0] == sha256(result.tarball)
     assert list(tmp_path.glob("*.zip")) == []
 
-    expected_notes = (ROOT / f"docs/releases/v{VERSION}.md").read_text(encoding="utf-8")
+    expected_notes = (ROOT / f"docs/updates/v{VERSION}.md").read_text(encoding="utf-8")
     prefix = f"AutoGMX-Linux-v{VERSION}/"
     with tarfile.open(result.tarball, "r:gz") as archive:
         names = archive.getnames()
-        assert prefix + f"docs/releases/v{VERSION}.md" in names
+        assert prefix + f"docs/updates/v{VERSION}.md" in names
         root_notes = archive.extractfile(prefix + "RELEASE_NOTES.md")
-        archived_notes = archive.extractfile(prefix + f"docs/releases/v{VERSION}.md")
+        archived_notes = archive.extractfile(prefix + f"docs/updates/v{VERSION}.md")
         assert root_notes is not None and archived_notes is not None
         assert root_notes.read().decode("utf-8") == expected_notes
         assert archived_notes.read().decode("utf-8") == expected_notes
@@ -83,7 +83,7 @@ def test_server_tar_preserves_shell_executable_bits(tmp_path: Path) -> None:
 def _seed_release_root(root: Path, version: str = "0.6.17") -> Path:
     (root / "packaging").mkdir(parents=True)
     (root / "workflow").mkdir()
-    (root / "docs" / "releases").mkdir(parents=True)
+    (root / "docs" / "updates").mkdir(parents=True)
     (root / "server").mkdir()
     (root / "version.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
     (root / "pyproject.toml").write_text(
@@ -98,7 +98,7 @@ def _seed_release_root(root: Path, version: str = "0.6.17") -> Path:
     (root / "workflow" / "runtime_capabilities.py").write_text(
         f'compatibility_generation: str = "v{version}"\n', encoding="utf-8"
     )
-    (root / "docs" / "releases" / f"v{version}.md").write_text("fixture notes\n", encoding="utf-8")
+    (root / "docs" / "updates" / f"v{version}.md").write_text("fixture notes\n", encoding="utf-8")
     (root / "server" / "install_server.sh").write_text("#!/bin/sh\n", encoding="utf-8")
     return root
 

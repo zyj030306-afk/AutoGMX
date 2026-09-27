@@ -38,12 +38,12 @@ Interface: _run_acpype_via_wsl(..., selected_state=None) receives the same objec
 
 ## Completed beyond the original plan
 
-- Cache integrity: schema-2 manifest binding cache key and artifact hashes (docs/reports/2026-09-15-ligand-cache-integrity.md).
-- State validation: representation-level checks in validate_selected_state (docs/reports/2026-09-15-selected-state-validation.md).
+- Cache integrity: schema-2 manifest binding cache key and artifact hashes (docs/updates/2026-09-15-ligand-cache-integrity.md).
+- State validation: representation-level checks in validate_selected_state (docs/updates/2026-09-15-selected-state-validation.md).
 - Post-normalization composition gate for native and WSL routes.
-- selected_state handoff for generate_gaff2_topology_from_structure and prepare_ligand (docs/reports/2026-09-15-structure-prepare-ligand-state.md).
-- ACPYPE ITP charge vs resolved-state continuity check on all three GAFF2 routes (docs/reports/2026-09-15-itp-state-continuity.md).
-- Resolved-state fingerprint in the ligand parameter cache key and audit record, with a verified reuse/regeneration test (docs/reports/2026-09-15-ligand-state-cache-binding.md).
+- selected_state handoff for generate_gaff2_topology_from_structure and prepare_ligand (docs/updates/2026-09-15-structure-prepare-ligand-state.md).
+- ACPYPE ITP charge vs resolved-state continuity check on all three GAFF2 routes (docs/updates/2026-09-15-itp-state-continuity.md).
+- Resolved-state fingerprint in the ligand parameter cache key and audit record, with a verified reuse/regeneration test (docs/updates/2026-09-15-ligand-state-cache-binding.md).
 
 ## Remaining V3 work (not covered by this bounded repair)
 

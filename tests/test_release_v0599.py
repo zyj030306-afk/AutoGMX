@@ -14,8 +14,8 @@ import build_release_archives as archives  # noqa: E402
 
 
 RELEASE_RECORDS = {
-    "MODIFIED_FILES_V0599.md",
-    "PYTHON_TEST_REPORT_V0599.md",
+    "docs/updates/MODIFIED_FILES_V0599.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0599.md",
 }
 REQUIRED_RELEASE_PATHS = {
     "analysis/residue_selection.py",

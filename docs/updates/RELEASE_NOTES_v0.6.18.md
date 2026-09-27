@@ -17,7 +17,7 @@ AutoGMX v0.6.18 closes the remaining Analysis identity and trust gaps while pres
 
 ### Verification boundary
 
-This source-only Windows environment does not contain GROMACS executables. Real GROMACS 2020.3, modern GROMACS, and full-series `gmx rms` equivalence are therefore reported as `NOT RUN`, never as mock PASS. See [ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md](../ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md) for the complete question matrix and recomputation policy.
+This source-only Windows environment does not contain GROMACS executables. Real GROMACS 2020.3, modern GROMACS, and full-series `gmx rms` equivalence are therefore reported as `NOT RUN`, never as mock PASS. See [ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md](ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md) for the complete question matrix and recomputation policy.
 
 The full project regression completed with 3584 passed, 33 skipped, and 12 subtests passed. Source compilation and version synchronization passed. The v0.6.18 source ZIP and Linux TAR.GZ were reopened and checked for manifest/version, paths, executable modes, and SHA-256 sidecars.
 

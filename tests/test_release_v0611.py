@@ -28,9 +28,9 @@ def test_v0611_progress_files_remain_packaged_under_newer_release() -> None:
     required = {
         "tests/test_live_progress_v0611.py",
         "tests/test_live_progress_gui_v0611.py",
-        "MODIFIED_FILES_V0611.md",
-        "PYTHON_TEST_REPORT_V0611.md",
-        "docs/releases/v0.6.11.md",
+        "docs/updates/MODIFIED_FILES_V0611.md",
+        "docs/updates/PYTHON_TEST_REPORT_V0611.md",
+        "docs/updates/v0.6.11.md",
     }
     packaged = {
         path.relative_to(ROOT).as_posix() for path in archives.source_paths()

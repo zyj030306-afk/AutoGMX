@@ -15,7 +15,7 @@
 - Do not run Git commands or create commits.
 - Do not install packages or introduce a versioning dependency.
 - Preserve Windows GUI, Linux/server packaging, Portable HPC, P450/heme, MCPB, checkpoint/resume, and the current `project.yaml` schema.
-- Historical release notes are immutable inputs; `docs/releases/vX.Y.Z.md` must exist before a formal build.
+- Historical release notes are immutable inputs; `docs/updates/vX.Y.Z.md` must exist before a formal build.
 - Every task ends with an explicit test checkpoint in place of a Git commit.
 
 ---
@@ -77,7 +77,7 @@ class VersionCheck:
         return not self.issues
 ```
 
-Define one exact regular-expression replacement contract for each derived field. Require exactly one match per file. `check_version_consistency` must only read files and must report a missing `docs/releases/v<version>.md` as a `VersionIssue` when `require_release_notes=True`.
+Define one exact regular-expression replacement contract for each derived field. Require exactly one match per file. `check_version_consistency` must only read files and must report a missing `docs/updates/v<version>.md` as a `VersionIssue` when `require_release_notes=True`.
 
 - [ ] **Step 4: Add failing transactional, rollback, and idempotence tests**
 
@@ -179,7 +179,7 @@ Use `from version import __version__` in `server/portable_bundle.py` and assign 
 
 - [ ] **Step 4: Make v0.6.17 tests historical**
 
-Keep the v0.6.17 archive/release-note boundary assertions, but move the active identity assertion to `tests/test_release_identity.py`. The historical file must not assert that the current runtime is forever `0.6.17`; it should continue checking `docs/releases/v0.6.17.md` and the v0.6.17 marker.
+Keep the v0.6.17 archive/release-note boundary assertions, but move the active identity assertion to `tests/test_release_identity.py`. The historical file must not assert that the current runtime is forever `0.6.17`; it should continue checking `docs/updates/v0.6.17.md` and the v0.6.17 marker.
 
 - [ ] **Step 5: Verify runtime identity and historical evidence**
 
@@ -272,7 +272,7 @@ Expected: all listed release-builder tests pass; unavailable real installer tool
 ### Task 4: Document and expose the release workflow
 
 **Files:**
-- Modify: `docs/releases/v0.6.17.md`
+- Modify: `docs/updates/v0.6.17.md`
 - Modify: `README.md`
 - Modify: `Build-AutoGMX-Releases.bat`
 - Modify: `build-windows-exe.ps1` only if its argument forwarding does not already preserve `--release-version`.
@@ -321,7 +321,7 @@ Expected: command documentation and argument-forwarding contracts pass.
 
 **Files:**
 - No new source file is planned for this verification task.
-- Record final results in: `docs/reports/FINAL_ARCHITECTURE.md` when the broader Portable HPC task reaches its final reporting phase.
+- Record final results in: `docs/updates/FINAL_ARCHITECTURE.md` when the broader Portable HPC task reaches its final reporting phase.
 
 **Interfaces:**
 - Consumes: all completed tasks.

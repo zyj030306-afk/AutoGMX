@@ -46,7 +46,7 @@ def test_v0616_source_archive_contract(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_v0616_source_release_does_not_claim_platform_or_gromacs_verification() -> None:
-    notes = (ROOT / "docs/releases/v0.6.17.md").read_text(encoding="utf-8")
+    notes = (ROOT / "docs/updates/v0.6.17.md").read_text(encoding="utf-8")
     assert "AutoGMX-Source-v0.6.17.zip" in notes
     assert "REAL_WINDOWS_GROMACS_VERIFICATION = NOT RUN" in notes
     assert "GROMACS/" in notes

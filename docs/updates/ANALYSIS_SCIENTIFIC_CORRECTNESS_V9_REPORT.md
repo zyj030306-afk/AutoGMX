@@ -10,7 +10,7 @@ SCIENTIFIC_RUNTIME_VALIDATION_GATE = NOT RUN
 AUTOGMX_V0620_SOURCE_REGRESSION_PASS
 ```
 
-Source evidence: V9-focused tests, V6–V8 and integrated/standalone resume and comparison regressions passed. The final full project run completed with **3653 passed, 33 skipped, 12 subtests passed, 77 warnings**; `python -m compileall -q analysis app workflow server tests packaging` exited 0. The skips are platform capability and unavailable GROMACS cases. The final source-package and Linux archive reopening, version and SHA-256 checks are recorded in `docs/releases/v0.6.20.md`.
+Source evidence: V9-focused tests, V6–V8 and integrated/standalone resume and comparison regressions passed. The final full project run completed with **3653 passed, 33 skipped, 12 subtests passed, 77 warnings**; `python -m compileall -q analysis app workflow server tests packaging` exited 0. The skips are platform capability and unavailable GROMACS cases. The final source-package and Linux archive reopening, version and SHA-256 checks are recorded in `docs/updates/v0.6.20.md`.
 
 Native `gmx`/`gmx_mpi` are absent. Ubuntu WSL has no `gmx`/`gmx_mpi` on PATH, and `/data/Software/gromacs-gpu-2020.3/bin/gmx_mpi` is absent. Command-fixture and synthetic geometry tests are **not** real GROMACS execution. No numerical equivalence or production scientific-readiness claim is made.
 

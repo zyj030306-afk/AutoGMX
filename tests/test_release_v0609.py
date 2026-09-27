@@ -24,7 +24,7 @@ def test_v0609_identity_is_exact():
 
 
 def test_v0609_source_contains_implementation_tests_and_evidence():
-    records = {"MODIFIED_FILES_V0609.md", "PYTHON_TEST_REPORT_V0609.md"}
+    records = {"docs/updates/MODIFIED_FILES_V0609.md", "docs/updates/PYTHON_TEST_REPORT_V0609.md"}
     required = records | {
         "workflow/md_restart.py", "workflow/control.py", "workflow/runner.py",
         "app/gui/restart_support.py", "app/gui/main_window.py",

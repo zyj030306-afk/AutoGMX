@@ -94,8 +94,8 @@
 ### Task 6: Verification and documentation
 
 **Files:**
-- Create: `docs/reports/p450-v51-redox-consistency-verification.md`
-- Modify: `docs/releases/v0.6.15.md`
+- Create: `docs/updates/p450-v51-redox-consistency-verification.md`
+- Modify: `docs/updates/v0.6.15.md`
 
 - [ ] Run P0 focused tests plus existing heme/MCPB/QMMM regressions.
 - [ ] Audit I1–I28 and §4.8/§4.10/§4.12A/§20 coverage with explicit pass/blocked entries.

@@ -123,7 +123,7 @@ The current machine has PySide6 and MDAnalysis available. No native `gmx`, `gmx_
 
 ### 13. One V7 PASS marker combines source and runtime gates — release/reporting defect
 
-- **File/function:** `ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md`, `docs/releases/v0.6.18.md`, `RELEASE_NOTES_v0.6.18.md`.
+- **File/function:** `ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md`, `docs/updates/v0.6.18.md`, `RELEASE_NOTES_v0.6.18.md`.
 - **Current implementation / actual behavior:** the source report ends in `AUTOGMX_V0618_ANALYSIS_REMAINING_CLOSURE_PASS` while separately stating real GROMACS is `NOT RUN`.
 - **Scientific expectation:** source regression and real-tool scientific validation are distinct evidence classes; mock/unit coverage cannot assert runtime compatibility.
 - **Remaining defect / risk:** a reader can interpret source regression PASS as actual GROMACS runtime validation.

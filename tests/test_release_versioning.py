@@ -32,7 +32,7 @@ def versioning():
 def release_root(tmp_path: Path) -> Path:
     (tmp_path / "packaging").mkdir()
     (tmp_path / "workflow").mkdir()
-    (tmp_path / "docs" / "releases").mkdir(parents=True)
+    (tmp_path / "docs" / "updates").mkdir(parents=True)
     (tmp_path / "version.py").write_text(
         '__version__ = "0.6.17"\nVERSION = __version__\n', encoding="utf-8"
     )
@@ -48,7 +48,7 @@ def release_root(tmp_path: Path) -> Path:
     (tmp_path / "workflow" / "runtime_capabilities.py").write_text(
         'compatibility_generation: str = "v0.6.17"\n', encoding="utf-8"
     )
-    (tmp_path / "docs" / "releases" / "v0.6.17.md").write_text("notes\n", encoding="utf-8")
+    (tmp_path / "docs" / "updates" / "v0.6.17.md").write_text("notes\n", encoding="utf-8")
     return tmp_path
 
 
@@ -108,18 +108,18 @@ def test_check_reports_field_specific_drift(versioning, release_root: Path):
 
 
 def test_check_reports_missing_current_release_notes(versioning, release_root: Path):
-    (release_root / "docs" / "releases" / "v0.6.17.md").unlink()
+    (release_root / "docs" / "updates" / "v0.6.17.md").unlink()
 
     check = versioning.check_version_consistency(release_root)
 
     assert check.issues == (
-        versioning.VersionIssue("docs/releases/v0.6.17.md", "release_notes", "present", "missing"),
+        versioning.VersionIssue("docs/updates/v0.6.17.md", "release_notes", "present", "missing"),
     )
     assert versioning.check_version_consistency(release_root, require_release_notes=False).ok
 
 
 def test_set_synchronizes_every_destination_transactionally(versioning, release_root: Path):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
 
     check = versioning.set_release_version(release_root, "0.6.18")
 
@@ -152,7 +152,7 @@ def test_set_validates_target_release_notes_before_any_write(versioning, release
 
 
 def test_set_rolls_back_already_replaced_files_when_replace_fails(versioning, release_root: Path, monkeypatch):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     before = managed_bytes(release_root)
     original_replace = os.replace
     calls = 0
@@ -176,7 +176,7 @@ def test_set_rolls_back_already_replaced_files_when_replace_fails(versioning, re
 def test_set_restores_files_and_propagates_keyboard_interrupt_after_replacement(
     versioning, release_root: Path, monkeypatch
 ):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     before = managed_bytes(release_root)
     original_replace = os.replace
     calls = 0
@@ -204,7 +204,7 @@ def test_set_restores_files_and_propagates_keyboard_interrupt_after_replacement(
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission-bit preservation is not applicable on Windows")
 def test_set_preserves_each_managed_file_mode_on_posix(versioning, release_root: Path):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     expected_modes = {
         "version.py": 0o640,
         "pyproject.toml": 0o600,
@@ -224,7 +224,7 @@ def test_set_preserves_each_managed_file_mode_on_posix(versioning, release_root:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission-bit preservation is not applicable on Windows")
 def test_set_rollback_preserves_each_managed_file_mode_on_posix(versioning, release_root: Path, monkeypatch):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     expected_modes = {
         "version.py": 0o640,
         "pyproject.toml": 0o600,
@@ -256,7 +256,7 @@ def test_set_rollback_preserves_each_managed_file_mode_on_posix(versioning, rele
 
 
 def test_set_rolls_back_when_final_consistency_reports_issues(versioning, release_root: Path, monkeypatch):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     before = managed_bytes(release_root)
 
     def inconsistent(_root, *, require_release_notes=True):
@@ -276,7 +276,7 @@ def test_set_rolls_back_when_final_consistency_reports_issues(versioning, releas
 
 
 def test_set_rolls_back_when_final_consistency_raises(versioning, release_root: Path, monkeypatch):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     before = managed_bytes(release_root)
 
     def verification_error(_root, *, require_release_notes=True):
@@ -293,7 +293,7 @@ def test_set_rolls_back_when_final_consistency_raises(versioning, release_root: 
 
 
 def test_set_reports_rollback_failure_and_retains_recovery_backup(versioning, release_root: Path, monkeypatch):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     before = managed_bytes(release_root)
     original_replace = os.replace
     calls = 0
@@ -327,16 +327,16 @@ def test_set_is_byte_for_byte_idempotent(versioning, release_root: Path):
 
 
 def test_prepare_sets_when_explicit_and_requires_clean_release_aware_check(versioning, release_root: Path):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
 
     assert versioning.prepare_release_version(release_root, "0.6.18") == "0.6.18"
-    (release_root / "docs" / "releases" / "v0.6.18.md").unlink()
+    (release_root / "docs" / "updates" / "v0.6.18.md").unlink()
     with pytest.raises(versioning.VersionSyncError, match="release_notes"):
         versioning.prepare_release_version(release_root)
 
 
 def test_set_rejects_duplicate_contract_before_writing(versioning, release_root: Path):
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     version_path = release_root / "version.py"
     version_path.write_text(version_path.read_text(encoding="utf-8") + '__version__ = "0.6.17"\n', encoding="utf-8")
     before = managed_bytes(release_root)
@@ -357,7 +357,7 @@ def test_cli_check_and_set_emit_bounded_json(versioning, release_root: Path):
     assert check.returncode == 0
     assert '"status": "PASS"' in check.stdout
 
-    (release_root / "docs" / "releases" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / "v0.6.18.md").write_text("notes\n", encoding="utf-8")
     set_result = subprocess.run(
         [sys.executable, str(MODULE_PATH), "set", "0.6.18", "--root", str(release_root)],
         check=False,
@@ -454,7 +454,7 @@ def test_source_archive_cli_explicit_release_version_synchronizes_isolated_root(
     import build_release_archives as archives
 
     target = "0.6.18"
-    (release_root / "docs" / "releases" / f"v{target}.md").write_text("notes\n", encoding="utf-8")
+    (release_root / "docs" / "updates" / f"v{target}.md").write_text("notes\n", encoding="utf-8")
     monkeypatch.setattr(archives, "ROOT", release_root)
     monkeypatch.setattr(archives, "DIST", tmp_path / "dist")
     monkeypatch.setattr(archives, "source_paths", lambda: [release_root / "version.py"])
@@ -472,7 +472,7 @@ def versioning_limit() -> int:
 
 def test_docs_release_workflow_contract_is_explicit() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    release_notes = (ROOT / "docs" / "releases" / "v0.6.17.md").read_text(encoding="utf-8")
+    release_notes = (ROOT / "docs" / "updates" / "v0.6.17.md").read_text(encoding="utf-8")
     current_commands = (
         "python packaging/versioning.py set 0.6.23",
         "python packaging/versioning.py check",

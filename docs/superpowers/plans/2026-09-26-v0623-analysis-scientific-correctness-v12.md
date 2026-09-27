@@ -140,7 +140,7 @@ Expected: PASS.
 - Create: `REAL_GROMACS_VALIDATION_CHECKLIST.md`
 - Create: `ANALYSIS_SCIENTIFIC_CORRECTNESS_V12_REPORT.md`
 - Create: `RELEASE_NOTES_v0.6.23.md`
-- Create later: `docs/releases/v0.6.23.md`
+- Create later: `docs/updates/v0.6.23.md`
 
 - [x] **Step 1: Write the manual checklist with command templates and expected comparison items.** Cover GROMACS 2020.3 and modern `trjconv`, `rms`, `rmsf`, `distance`, `mindist`, `hbond`, `sasa`, `gyrate`, `mdmat`, `covar`, `anaeig`, `energy`, modern `hbond`, `gyrate`, `dssp`, `anaeig -over`, and the listed periodic/P450/PCA/energy fixtures. Record commands and expected evidence only; do not record fabricated results.
 - [x] **Step 2: After final source tests, write the V12 report and release notes from actual evidence.** Answer all 29 required questions, disclose cache invalidation separately from numerical invalidity, and set runtime gate to `USER_VALIDATION_REQUIRED` / `NOT RUN`.
@@ -152,7 +152,7 @@ Expected: PASS.
 **Files:**
 - Modify: `version.py`, `pyproject.toml`, `packaging/installer.iss`, `packaging/installer.nsi`, `workflow/runtime_capabilities.py`, `README.md`
 - Modify: `packaging/build_release_archives.py`, `packaging/build_server_release.py`
-- Create: `docs/releases/v0.6.23.md`
+- Create: `docs/updates/v0.6.23.md`
 - Create: `dist/AutoGMX-Source-v0.6.23.zip`, checksum
 - Create: `dist/v0.6.23/AutoGMX-Linux-v0.6.23.tar.gz`, checksum
 

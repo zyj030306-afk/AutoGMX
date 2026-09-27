@@ -15,8 +15,8 @@ import build_release_archives as archives  # noqa: E402
 
 
 RELEASE_RECORDS = {
-    "MODIFIED_FILES_V0605.md",
-    "PYTHON_TEST_REPORT_V0605.md",
+    "docs/updates/MODIFIED_FILES_V0605.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0605.md",
 }
 REQUIRED_V0605_PATHS = {
     "analysis/big_thesis_reporting.py",

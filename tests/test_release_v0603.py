@@ -19,12 +19,12 @@ REQUIRED_V0603_PATHS = {
     "tests/test_release_v0603.py",
     "docs/superpowers/specs/2026-08-31-analysis-row-click-check-design.md",
     "docs/superpowers/plans/2026-08-31-analysis-row-click-check.md",
-    "MODIFIED_FILES_V0603.md",
-    "PYTHON_TEST_REPORT_V0603.md",
+    "docs/updates/MODIFIED_FILES_V0603.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0603.md",
 }
 V0603_TOP_LEVEL_EVIDENCE = {
-    "MODIFIED_FILES_V0603.md",
-    "PYTHON_TEST_REPORT_V0603.md",
+    "docs/updates/MODIFIED_FILES_V0603.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0603.md",
 }
 
 

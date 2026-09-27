@@ -15,7 +15,7 @@
 - `packaging/build_release_archives.py`：把本版修改记录与测试报告加入源码发布清单。
 - `tests/test_release_v0610.py`：保留 0.6.10 控制台历史发布契约，不再拥有当前版本断言。
 - `tests/test_release_v0611.py`：校验当前版本、安装器元数据和实时进度发布证据进入完整源码包。
-- `README.md`、`MODIFICATION_NOTES.md`、`docs/releases/v0.6.11.md`、`PYTHON_TEST_REPORT_V0611.md`：记录用户可见行为、部署边界和待完成验证。
+- `README.md`、`MODIFICATION_NOTES.md`、`docs/updates/v0.6.11.md`、`PYTHON_TEST_REPORT_V0611.md`：记录用户可见行为、部署边界和待完成验证。
 
 ## 安全边界
 

@@ -19,7 +19,7 @@
 - 首页续跑同样等待受跟踪子进程；父进程消失时安全停止入口仍可用。
 - 停止超时不再自动 terminate/kill 父进程；改为用户明确选择等待或强制已验证身份的当前项目进程树，WSL 与未知身份保护保持。
 - 保存配置前检查活动任务；启动被阻止时恢复可用按钮并说明原因；正常退出后重新启用“重新设置参数”。
-- 不修改已有轨迹或检查点；远程旧程序未热更新。详见 `docs/releases/v0.6.10-stop-preflight-20260908.md`。
+- 不修改已有轨迹或检查点；远程旧程序未热更新。详见 `docs/updates/v0.6.10-stop-preflight-20260908.md`。
 
 # 0.6.10 日志问题完整核对补丁（2026-09-07）
 
@@ -49,7 +49,7 @@
 - 运行进度标签按窗口宽度自动换行；Qt 原生滚动容器和动态高度避免长路径／性能摘要被分隔条压缩裁切。
 - 安全停止、重新设置参数及报告按钮位于状态滚动区之外，实时日志保持独立滚动。
 - 控制台、项目互斥锁、MD 重启归档、cuFFT 安全降级完整保留；不修改运行中的用户项目。
-- 压缩包解压后界面相关测试 29 passed；完整回归 1896 passed、1 环境自检失败（短路径单独重测通过）、13 skipped、2 warnings。详见 `docs/releases/v0.6.10.md`。
+- 压缩包解压后界面相关测试 29 passed；完整回归 1896 passed、1 环境自检失败（短路径单独重测通过）、13 skipped、2 warnings。详见 `docs/updates/v0.6.10.md`。
 
 # 0.6.09：结束本次 MD／重新设置参数
 
@@ -1040,7 +1040,7 @@
 
 - 安装位置：`--prefix` 决定 GROMACS 与私有运行环境的安装目录（图形界面第一步的运行环境目录）；`existing` 模式或 `--existing-gmx` 复用已有合格 GROMACS。
 - 安装后自动配置 PATH（新增 `installer/path_configurator.py`）：`install --configure-path`（图形界面向导默认勾选）在 Linux/WSL 幂等写入 `~/.bashrc`/`~/.profile`，在 Windows 用 PowerShell 更新用户级 PATH（不改系统 PATH、不提权）。无论是否勾选，都会在 `<prefix>/install/` 生成 `activate-autogmx.sh`/`.ps1` 供手动 source；安装记录写入 `path_configuration`。新增 6 个单元测试覆盖脚本生成与幂等写入。
-- 新增 [`MD_WORKFLOW_GUIDE.md`](MD_WORKFLOW_GUIDE.md)：从安装/选位置/配 PATH 到 `validate→prepare→EM/NVT/NPT→生产→analyze→report` 的详细操作手册，含最小双肽实例与蛋白–配体（导入 / 自动 ACPYPE）实例、输出目录说明、结果解读与排错。源码包与 Windows EXE payload 均包含该手册。
+- 新增 [`MD_WORKFLOW_GUIDE.md`](../../MD_WORKFLOW_GUIDE.md)：从安装/选位置/配 PATH 到 `validate→prepare→EM/NVT/NPT→生产→analyze→report` 的详细操作手册，含最小双肽实例与蛋白–配体（导入 / 自动 ACPYPE）实例、输出目录说明、结果解读与排错。源码包与 Windows EXE payload 均包含该手册。
 
 ## 0.5.5 实时诊断、纯水选项与配体参数自动查找
 

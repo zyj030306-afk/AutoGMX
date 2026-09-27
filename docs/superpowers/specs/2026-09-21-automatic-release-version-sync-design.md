@@ -17,7 +17,7 @@ Ordinary source edits do not change the version.
   MCPB, checkpoint/resume, and `project.yaml` behavior remains unchanged.
 - Historical release notes and historical release assertions remain records of
   the version they describe and are not rewritten to the new version.
-- A formal release requires `docs/releases/vX.Y.Z.md` for the requested
+- A formal release requires `docs/updates/vX.Y.Z.md` for the requested
   version. Missing release notes block packaging.
 
 ## Version ownership

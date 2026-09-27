@@ -22,7 +22,7 @@ def test_v0613_release_identity_and_server_assets() -> None:
     for relative in (
         "server/install_server.sh", "server/doctor.sh", "server/slurm/autogmx.slurm",
         "packaging/build_server_release.py", "packaging/build_platform_releases.py",
-        "Build-AutoGMX-Releases.bat", "MODIFIED_FILES_V0612.md", "docs/releases/v0.6.13.md",
+        "Build-AutoGMX-Releases.bat", "docs/updates/MODIFIED_FILES_V0612.md", "docs/updates/v0.6.13.md",
     ):
         assert (ROOT / relative).is_file()
     packaged = {path.relative_to(ROOT).as_posix() for path in archives.source_paths()}
@@ -35,7 +35,7 @@ def test_v0613_release_identity_and_server_assets() -> None:
 
 
 def test_v0613_release_notes_define_comparison_scope_and_atomic_pair_contract() -> None:
-    text = (ROOT / "docs/releases/v0.6.13.md").read_text(encoding="utf-8")
+    text = (ROOT / "docs/updates/v0.6.13.md").read_text(encoding="utf-8")
     for required in (
         "Comparative Analysis",
         "只读结果层",

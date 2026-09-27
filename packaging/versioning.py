@@ -197,10 +197,10 @@ def check_version_consistency(root: Path, *, require_release_notes: bool = True)
             issues.append(VersionIssue(_relative(binding.path), binding.field, expected, binding.expected(actual)))
 
     if require_release_notes:
-        note = root / "docs" / "releases" / f"v{version}.md"
+        note = root / "docs" / "updates" / f"v{version}.md"
         if not note.is_file():
             issues.append(
-                VersionIssue(_relative(str(Path("docs") / "releases" / note.name)), "release_notes", "present", "missing")
+                VersionIssue(_relative(str(Path("docs") / "updates" / note.name)), "release_notes", "present", "missing")
             )
     return VersionCheck(version, tuple(issues))
 
@@ -216,7 +216,7 @@ def format_issues(check: VersionCheck) -> str:
 
 
 def _release_note_path(root: Path, version: str) -> Path:
-    return root / "docs" / "releases" / f"v{version}.md"
+    return root / "docs" / "updates" / f"v{version}.md"
 
 
 def _write_sibling(path: Path, data: bytes, mode: int) -> Path:

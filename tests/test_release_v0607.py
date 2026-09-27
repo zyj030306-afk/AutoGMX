@@ -15,8 +15,8 @@ import build_release_archives as archives  # noqa: E402
 
 
 RELEASE_RECORDS = {
-    "MODIFIED_FILES_V0607.md",
-    "PYTHON_TEST_REPORT_V0607.md",
+    "docs/updates/MODIFIED_FILES_V0607.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0607.md",
 }
 REQUIRED_V0607_PATHS = {
     "tests/test_undefined_name_regressions_v0607.py",

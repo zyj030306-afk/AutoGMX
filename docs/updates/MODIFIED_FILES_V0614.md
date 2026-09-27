@@ -31,4 +31,4 @@
 - `packaging/installer.nsi`, `packaging/installer.iss`
 - `packaging/build_release_archives.py` (v0.6.14 evidence assets)
 - `tests/test_release_v0612.py`, `tests/test_server_release_v0612.py`, `tests/test_dual_platform_release_v0612.py`
-- `docs/releases/v0.6.14.md`, `MODIFIED_FILES_V0614.md`, `PYTHON_TEST_REPORT_V0614.md`
+- `docs/updates/v0.6.14.md`, `MODIFIED_FILES_V0614.md`, `PYTHON_TEST_REPORT_V0614.md`

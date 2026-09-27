@@ -66,6 +66,6 @@
 ### Task 6: Source gate and v0.6.20 packaging
 
 - [ ] Run focused V9/V6–V8, full `python -m pytest -q` with a workspace basetemp, and `python -m compileall -q analysis app workflow server tests packaging` in the complete Python environment.
-- [ ] Only after the source regression gate passes, create `RELEASE_NOTES_v0.6.20.md` and `docs/releases/v0.6.20.md`, synchronize active version metadata with `packaging/versioning.py set 0.6.20`, and rerun release identity tests.
+- [ ] Only after the source regression gate passes, create `RELEASE_NOTES_v0.6.20.md` and `docs/updates/v0.6.20.md`, synchronize active version metadata with `packaging/versioning.py set 0.6.20`, and rerun release identity tests.
 - [ ] Build Source ZIP and Linux TAR.GZ plus sidecars. Reopen both archives; verify version, manifest/entry hash, Linux modes, path filters, absence of cache/temp/venv/secrets/local checkout paths, and sidecar SHA-256.
 - [ ] Emit only `AUTOGMX_V0620_SOURCE_REGRESSION_PASS` when runtime is `NOT RUN`; emit the full runtime marker only when both gates pass.

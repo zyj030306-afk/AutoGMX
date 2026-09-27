@@ -24,4 +24,4 @@ SCIENTIFIC_RUNTIME_VALIDATION_GATE = NOT RUN
 AUTOGMX_V0619_SOURCE_REGRESSION_PASS
 ```
 
-Historical v0.6.18 release notes remain unchanged. See [docs/releases/v0.6.19.md](docs/releases/v0.6.19.md) for the final gate and artifact record.
+Historical v0.6.18 release notes remain unchanged. See [docs/updates/v0.6.19.md](v0.6.19.md) for the final gate and artifact record.

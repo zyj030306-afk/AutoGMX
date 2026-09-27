@@ -37,7 +37,7 @@
 
 **Files:**
 - Modify: `AUTOGMX_V0616_WORKING_STATUS.md`
-- Modify: `docs/reports/CURRENT_METHANOL_NH4CL_EXECUTION_AUDIT.md`
+- Modify: `docs/updates/CURRENT_METHANOL_NH4CL_EXECUTION_AUDIT.md`
 
 - [ ] Record focused test counts and the complete solvent identifiers.
 - [ ] Run `py_compile` on changed modules and the focused regression set.

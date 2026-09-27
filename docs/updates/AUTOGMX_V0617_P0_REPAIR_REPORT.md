@@ -39,7 +39,7 @@ change the test exit status.
 - Version/release: `version.py`, `app/__init__.py`, `workflow/__init__.py`,
   `pyproject.toml`, `workflow/runtime_capabilities.py`,
   `packaging/installer.iss`, `packaging/installer.nsi`,
-  `tests/test_release_v0617.py`, `docs/releases/v0.6.17.md`.
+  `tests/test_release_v0617.py`, `docs/updates/v0.6.17.md`.
 - Canonical solutions and scientific identity: `workflow/config.py`,
   `workflow/solution_schema.py`, `workflow/solution_catalog.py`,
   `workflow/solution_planner.py`, `workflow/solution_execution.py`,

@@ -6,7 +6,7 @@
 - Build and audit `SASA_Surface` from molecular solute plus selected ligands and reviewed bound/cofactor atoms, excluding bulk solvent. Require every complex-context output to be a surface subset; P450 mode requires HEME. Isolated-ligand SASA remains a separate observable.
 - Add metric PBC, contact and SASA trust validation; bind definitions to plans, realized provenance, integrated/standalone resume and quantitative comparison compatibility. Changed scientific definitions trigger reanalysis rather than silent cache reuse.
 
-`SOURCE_REGRESSION_GATE = PASS`: full pytest **3653 passed, 33 skipped, 12 subtests passed**; compile, version and archive integrity checks are detailed in [the V9 report](ANALYSIS_SCIENTIFIC_CORRECTNESS_V9_REPORT.md) and [release record](docs/releases/v0.6.20.md).
+`SOURCE_REGRESSION_GATE = PASS`: full pytest **3653 passed, 33 skipped, 12 subtests passed**; compile, version and archive integrity checks are detailed in [the V9 report](ANALYSIS_SCIENTIFIC_CORRECTNESS_V9_REPORT.md) and [release record](v0.6.20.md).
 
 `SCIENTIFIC_RUNTIME_VALIDATION_GATE = NOT RUN`: no real GROMACS 2020.3 or modern executable is available on this host/Ubuntu WSL. Synthetic/command-fixture PASS is not production numerical validation. Reanalysis and retention rules are in the V9 report.
 

@@ -16,7 +16,7 @@
 失败全部集中在本次未改动的子系统，不包含任何 V4 配体化学状态改动导致的回归。
 
 后续已逐类修复：干净全量降至 `1 failed, 3050 passed, 23 skipped`，剩余 1 项为
-既有跨测试污染 flaky。详见 docs/reports/2026-09-16-pre-existing-failures-fixed.md。
+既有跨测试污染 flaky。详见 docs/updates/2026-09-16-pre-existing-failures-fixed.md。
 
 ## 失败归类
 

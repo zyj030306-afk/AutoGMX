@@ -27,7 +27,7 @@
 - Modify `workflow/structure.py:validate_structure` and `blocking_structure_issues`: use the same pair classifier, add `coordination_links`, and leave true polymer–ligand covalent warnings/FATAL behavior intact.
 - Inspect `workflow/heme_validation.py`, `workflow/heme_mcpb.py`, `workflow/heme_runner.py`, `workflow/p450/`, GUI/report code, and pipeline call sites for assumptions; make only additive compatibility updates if required.
 - Create `tests/test_p450_heme_coordination_semantics_v0617.py`: synthetic HEM/HEC fixtures, exact Cys/His/true Cys–carbon relations, structure validation, routing, and geometry regression.
-- Update `docs/reports/p450-v51-redox-consistency-verification.md` or add a dedicated report only after tests pass; record root cause, changed functions, before/after semantics, compatibility, and explicit `NOT RUN` boundaries.
+- Update `docs/updates/p450-v51-redox-consistency-verification.md` or add a dedicated report only after tests pass; record root cause, changed functions, before/after semantics, compatibility, and explicit `NOT RUN` boundaries.
 
 ---
 
@@ -234,8 +234,8 @@ Expected: PASS; no scientific identity/checkpoint migration is needed because th
 ### Task 6: Compile, full regression, and scientific report
 
 **Files:**
-- Modify: `docs/reports/p450-v51-redox-consistency-verification.md`
-- Optional: `docs/releases/v0.6.17.md` only if its current verification wording becomes stale.
+- Modify: `docs/updates/p450-v51-redox-consistency-verification.md`
+- Optional: `docs/updates/v0.6.17.md` only if its current verification wording becomes stale.
 
 - [ ] **Step 1: Compile workflow code**
 
@@ -286,5 +286,5 @@ Run the source and Linux archive builders, reopen/verify their manifests and che
 - [x] Task 3: Split heme `coordination_links` from `covalent_crosslinks`, enriched relation records, and preserved axial geometry.
 - [x] Task 4: Updated structure validation with coordination exclusion, true-covalent retention, and undirected CONECT deduplication.
 - [x] Task 5: Verified GUI/report persistence, ordinary-ligand exclusion, route tests, checkpoint tests, and crash-recovery tests.
-- [x] Task 6: `compileall` passed; expanded phase suite passed 116 tests; full-suite result and the isolated unrelated VMD/Tcl rerun are recorded in `docs/reports/p450-heme-coordination-classification-v0617.md`.
+- [x] Task 6: `compileall` passed; expanded phase suite passed 116 tests; full-suite result and the isolated unrelated VMD/Tcl rerun are recorded in `docs/updates/p450-heme-coordination-classification-v0617.md`.
 - [x] Final packaging: source ZIP and optimized alias reopened with manifest/hash verification; Linux TAR.GZ reopened with path filtering and checksum verification.

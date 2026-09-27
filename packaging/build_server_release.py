@@ -53,22 +53,22 @@ DIRECTORIES = (
 ROOT_FILES = (
     "autogmx_wsl.py", "Dockerfile", "docker-compose.yml", "environment-python.yml",
     "environment.yml", "install.py", "INSTALLATION.md", "launcher.py",
-    "md_workflow.py", "MODIFICATION_NOTES.md", "MODIFIED_FILES_V0612.md",
+    "md_workflow.py", "docs/updates/MODIFICATION_NOTES.md", "docs/updates/MODIFIED_FILES_V0612.md",
     "pyproject.toml", "README.md", "requirements.txt", "uninstall.py",
     "version.py", "visual_installer.py", "WSL_COMPATIBILITY.md",
-    "ANALYSIS_V9_PRE_REPAIR_AUDIT.md",
-    "ANALYSIS_SCIENTIFIC_CORRECTNESS_V9_REPORT.md",
-    "RELEASE_NOTES_v0.6.20.md",
-    "ANALYSIS_V10_PRE_REPAIR_AUDIT.md",
-    "ANALYSIS_SCIENTIFIC_CORRECTNESS_V10_REPORT.md",
-    "RELEASE_NOTES_v0.6.21.md",
-    "ANALYSIS_V11_PRE_REPAIR_AUDIT.md",
-    "ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md",
-    "RELEASE_NOTES_v0.6.22.md",
-    "ANALYSIS_V12_PRE_REPAIR_AUDIT.md",
-    "ANALYSIS_SCIENTIFIC_CORRECTNESS_V12_REPORT.md",
+    "docs/updates/ANALYSIS_V9_PRE_REPAIR_AUDIT.md",
+    "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V9_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.20.md",
+    "docs/updates/ANALYSIS_V10_PRE_REPAIR_AUDIT.md",
+    "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V10_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.21.md",
+    "docs/updates/ANALYSIS_V11_PRE_REPAIR_AUDIT.md",
+    "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.22.md",
+    "docs/updates/ANALYSIS_V12_PRE_REPAIR_AUDIT.md",
+    "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V12_REPORT.md",
     "REAL_GROMACS_VALIDATION_CHECKLIST.md",
-    "RELEASE_NOTES_v0.6.23.md",
+    "docs/updates/RELEASE_NOTES_v0.6.23.md",
 )
 IGNORED_PARTS = {
     "runtime", "dist", "__pycache__", ".pytest_cache", ".git",
@@ -130,7 +130,7 @@ def _included_files(root: Path) -> list[Path]:
 def _release_notes(root: Path, version: str) -> str:
     """Use the versioned release document as the archive-visible source."""
 
-    path = Path(root) / "docs" / "releases" / f"v{version}.md"
+    path = Path(root) / "docs" / "updates" / f"v{version}.md"
     try:
         return path.read_text(encoding="utf-8")
     except OSError as exc:

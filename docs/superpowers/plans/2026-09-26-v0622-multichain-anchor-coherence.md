@@ -27,7 +27,7 @@
 | `analysis/periodic_assembly.py` | Own the single `MULTICHAIN_ANCHOR_POLICY_VERSION` constant; `_minimum_image()` stays unchanged. |
 | `analysis/plan.py`, `analysis/standard.py`, `analysis/comparison.py` | Preserve affected planned/realized/comparison identity propagation; change only if the new version is not already consumed. |
 | `tests/test_analysis_v11_sasa_ligand_policy.py` | Real-file negative and positive spatial evidence regressions, triclinic/tie/failure cases and cache-version assertions. |
-| `ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md`, `RELEASE_NOTES_v0.6.22.md`, `docs/releases/v0.6.22.md` | Truthful current source/runtime/archives evidence after final gate. |
+| `ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md`, `RELEASE_NOTES_v0.6.22.md`, `docs/updates/v0.6.22.md` | Truthful current source/runtime/archives evidence after final gate. |
 | `.superpowers/sdd/2026-09-26-v0622-multichain-anchor-coherence/` | Plan-specific ledger, task briefs/reports and review packages; not shipped. |
 
 ---
@@ -86,7 +86,7 @@ if (tie or runner_up - np.linalg.norm(nearest) <= tolerance
 **Files:**
 - Modify: `ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md`
 - Modify: `RELEASE_NOTES_v0.6.22.md`
-- Modify: `docs/releases/v0.6.22.md`
+- Modify: `docs/updates/v0.6.22.md`
 - Verify/rebuild: `dist/AutoGMX-Source-v0.6.22.zip`, its `.sha256`, `dist/v0.6.22/AutoGMX-Linux-v0.6.22.tar.gz`, its `.sha256`
 
 **Interfaces:**

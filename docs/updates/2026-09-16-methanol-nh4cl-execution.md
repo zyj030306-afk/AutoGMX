@@ -7,7 +7,7 @@ Solution Plan → Execution Plan → 真实 GROMACS builder → 最终 GRO+TOP �
 
 ### 审计（P0）
 
-`docs/reports/CURRENT_METHANOL_NH4CL_EXECUTION_AUDIT.md` 回答规范 9 个问题。结论：
+`docs/updates/CURRENT_METHANOL_NH4CL_EXECUTION_AUDIT.md` 回答规范 9 个问题。结论：
 schema 与 planner 已支持多组分，但 `build_system` 走 legacy 单 `solution_definition`，
 多组分 schema 下直接抛错，是 execution 断点。
 

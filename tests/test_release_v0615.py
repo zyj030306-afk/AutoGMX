@@ -51,12 +51,12 @@ def _fake_windows_artifacts(directory: Path, release_version: str) -> Path:
 def test_v0615_metadata_is_retained_as_historical_release_evidence() -> None:
     # v0.6.15 remains historical; the active source identity is authoritative.
     assert version.__version__ == app.__version__ == workflow.__version__
-    notes = (ROOT / "docs/releases/v0.6.15.md").read_text(encoding="utf-8")
+    notes = (ROOT / "docs/updates/v0.6.15.md").read_text(encoding="utf-8")
     assert "# AutoGMX v0.6.15" in notes
 
 
 def test_v0615_release_notes_state_safe_stop_and_real_windows_boundary() -> None:
-    notes = (ROOT / "docs/releases/v0.6.15.md").read_text(encoding="utf-8")
+    notes = (ROOT / "docs/updates/v0.6.15.md").read_text(encoding="utf-8")
     for phrase in (
         "STOP_REQUESTED",
         "SIGNAL_SENT",

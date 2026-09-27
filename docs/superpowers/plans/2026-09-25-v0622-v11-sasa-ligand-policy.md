@@ -263,7 +263,7 @@ Expected: normal crossing passes under the explicit assumption, exact tie is amb
 - Modify: `tests/test_analysis_v10_periodic_assembly.py`, `tests/test_analysis_v10_selection_identity.py`, `tests/test_figure_reporting_v0533.py` only where V11 semantics require updated assertions
 - Create: `ANALYSIS_SCIENTIFIC_CORRECTNESS_V11_REPORT.md`
 - Create: `RELEASE_NOTES_v0.6.22.md`
-- Create: `docs/releases/v0.6.22.md`
+- Create: `docs/updates/v0.6.22.md`
 - Modify: `packaging/build_release_archives.py`
 - Modify: `packaging/build_server_release.py`
 - Modify: `tests/test_release_identity.py`, `tests/test_release_versioning.py`
@@ -315,7 +315,7 @@ Expected: compileall completes without source syntax errors; version check repor
 
 - [ ] **Step 4: Synchronize v0.6.22 only after source tests pass**
 
-Create `RELEASE_NOTES_v0.6.22.md` and `docs/releases/v0.6.22.md`, then run:
+Create `RELEASE_NOTES_v0.6.22.md` and `docs/updates/v0.6.22.md`, then run:
 
 ```powershell
 python packaging/versioning.py set 0.6.22

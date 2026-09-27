@@ -397,7 +397,7 @@ Expected: platform-appropriate PASS/SKIP with no unrelated process termination.
 - Modify: `app/__init__.py`
 - Modify: `workflow/__init__.py`
 - Modify: `packaging/installer.nsi` or version-bearing installer metadata
-- Create/Modify: `docs/releases/v0.6.15*`
+- Create/Modify: `docs/updates/v0.6.15*`
 - Test: `tests/test_release_v0615.py`
 
 **Interfaces:**
@@ -441,8 +441,8 @@ Expected: PASS; v0.6.14 compatibility tests must remain green where their assert
 ### Task 8: Full verification and implementation handoff
 
 **Files:**
-- Modify: `docs/releases/v0.6.15*` with actual test evidence only
-- Create: `docs/reports/v0.6.15-safe-stop-verification.md`
+- Modify: `docs/updates/v0.6.15*` with actual test evidence only
+- Create: `docs/updates/v0.6.15-safe-stop-verification.md`
 
 - [ ] **Step 1: Run focused safe-stop suite**
 
@@ -474,4 +474,4 @@ Review each match: terminate/kill may appear only in explicit force code; safe p
 
 - [ ] **Step 6: Write the implementation summary**
 
-Write `docs/reports/v0.6.15-safe-stop-verification.md` with root cause, call chain before/after, modified files, signal strategy, checkpoint evidence, GUI states, test results, release hashes, and the exact limitation statement if real Windows/GROMACS verification did not pass.
+Write `docs/updates/v0.6.15-safe-stop-verification.md` with root cause, call chain before/after, modified files, signal strategy, checkpoint evidence, GUI states, test results, release hashes, and the exact limitation statement if real Windows/GROMACS verification did not pass.

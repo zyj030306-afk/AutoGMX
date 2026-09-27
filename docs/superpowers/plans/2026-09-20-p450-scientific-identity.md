@@ -27,7 +27,7 @@
 - Create `tests/test_p450_scientific_identity_v0617.py`: focused identity, file-fingerprint, unresolved-state, and stage-inheritance tests.
 - Create `tests/test_p450_checkpoint_invalidation_v0617.py`: downstream marker invalidation and audit tests.
 - Modify `tests/test_p450_v51_heme_integration.py`: assert the heme evidence carries the same canonical P450 projection.
-- Modify `docs/reports/p450-v51-redox-consistency-verification.md` or create it if absent: record phase-1 PASS/NOT RUN boundaries.
+- Modify `docs/updates/p450-v51-redox-consistency-verification.md` or create it if absent: record phase-1 PASS/NOT RUN boundaries.
 
 ## Interfaces
 
@@ -264,7 +264,7 @@ Expected: PASS; unresolved chemistry still blocks classical MD and validated tem
 ### Task 5: Documentation, complete verification, and handoff
 
 **Files:**
-- Create or modify: `docs/reports/p450-v51-redox-consistency-verification.md`.
+- Create or modify: `docs/updates/p450-v51-redox-consistency-verification.md`.
 - No production code changes beyond Tasks 1–4.
 
 - [ ] **Step 1: Write the phase-1 verification report.**

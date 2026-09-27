@@ -21,8 +21,8 @@ import build_release_archives as archives  # noqa: E402
 
 
 RELEASE_RECORDS = {
-    "MODIFIED_FILES_V0600.md",
-    "PYTHON_TEST_REPORT_V0600.md",
+    "docs/updates/MODIFIED_FILES_V0600.md",
+    "docs/updates/PYTHON_TEST_REPORT_V0600.md",
 }
 REQUIRED_RELEASE_PATHS = {
     "analysis/residue_interactions.py",

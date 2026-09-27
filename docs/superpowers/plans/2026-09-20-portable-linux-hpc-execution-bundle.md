@@ -105,9 +105,9 @@
 **Files:**
 - Create: `config/server_profile.yaml` default template (execution-only fields)
 - Modify: `server/README.md`
-- Modify: `docs/releases/v0.6.17.md`
+- Modify: `docs/updates/v0.6.17.md`
 - Modify: `packaging/build_release_archives.py` only if release tests need the new source/docs files
-- Create: `docs/reports/portable-linux-hpc-execution-bundle-v0617.md`
+- Create: `docs/updates/portable-linux-hpc-execution-bundle-v0617.md`
 - Test: `tests/test_portable_bundle_release_v0617.py`
 
 **Interfaces:**

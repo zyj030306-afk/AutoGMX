@@ -181,5 +181,5 @@ def test_windows_payload_includes_comparison_code_and_release_notes(tmp_path, mo
     payload = builder.prepare_payload(builder.project_version())
     for relative in ("version.py", "analysis/comparison.py", "analysis/comparison_plotting.py",
                      "analysis/comparison_reporting.py", "app/gui/analysis_comparison_panel.py",
-                     "app/gui/comparison_worker.py", "docs/releases/v0.6.13.md"):
+                     "app/gui/comparison_worker.py", "docs/updates/v0.6.13.md"):
         assert (payload / relative).read_bytes() == (root / relative).read_bytes()

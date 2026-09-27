@@ -134,7 +134,7 @@
 **Files:**
 - Create: `ANALYSIS_SCIENTIFIC_CORRECTNESS_V7_REPORT.md`
 - Create: `RELEASE_NOTES_v0.6.18.md`
-- Create/modify: `docs/releases/v0.6.18.md`
+- Create/modify: `docs/updates/v0.6.18.md`
 - Modify: `version.py`, `pyproject.toml`, current release metadata, `packaging/build_release_archives.py`, `packaging/build_server_release.py`, and relevant release tests
 - Test: `tests/test_release_v0618.py`
 

@@ -1360,7 +1360,7 @@ Record offscreen color persistence and proof that color-only rerender did not st
 - Modify: tests/test_server_release_v0612.py
 - Modify: tests/test_dual_platform_release_v0612.py
 - Create: tests/test_release_v0614.py
-- Create: docs/releases/v0.6.14.md
+- Create: docs/updates/v0.6.14.md
 - Create: MODIFIED_FILES_V0614.md
 - Create: PYTHON_TEST_REPORT_V0614.md
 
@@ -1402,7 +1402,7 @@ Set exactly 0.6.14 in:
     packaging/installer.nsi
     packaging/installer.iss
 
-docs/releases/v0.6.14.md must state the P0 scope and known limitations without claiming PBC repair, ligand dissociation, binding affinity, thermodynamic convergence, or new statistical significance.
+docs/updates/v0.6.14.md must state the P0 scope and known limitations without claiming PBC repair, ligand dissociation, binding affinity, thermodynamic convergence, or new statistical significance.
 
 MODIFIED_FILES_V0614.md lists every created and modified source/test/document file grouped by task.
 

@@ -30,13 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build" / "windows-exe"
 PAYLOAD = BUILD / "payload"
 DIST = ROOT / "dist"
-PACKAGE_DIRS = ("analysis", "app", "compatibility", "config", "configs", "docs/releases", "environment", "examples", "installer", "templates", "vendor", "virtualization", "workflow")
+PACKAGE_DIRS = ("analysis", "app", "compatibility", "config", "configs", "docs/updates", "environment", "examples", "installer", "templates", "vendor", "virtualization", "workflow")
 PACKAGE_FILES = (
     "docker-compose.yml", "Dockerfile", "autogmx_wsl.py", "environment-python.yml", "environment-python-win.yml",
     "environment.yml",
     "install.py", "install.ps1", "install.sh", "INSTALLATION.md", "launcher.py", "uninstall.py",
-    "md_workflow.py", "MODIFICATION_NOTES.md", "pyproject.toml", "README.md", "USER_GUIDE.md",
-    "MD_WORKFLOW_GUIDE.md", "GROMACS_OFFICIAL_AUDIT.md",
+    "md_workflow.py", "docs/updates/MODIFICATION_NOTES.md", "pyproject.toml", "README.md", "USER_GUIDE.md",
+    "MD_WORKFLOW_GUIDE.md", "docs/updates/GROMACS_OFFICIAL_AUDIT.md",
     "requirements.txt", "requirements-build.txt", "version.py",
     "run-autogmx.ps1", "run-autogmx.sh", "visual_installer.py", "visual-install.ps1",
     "visual-install.sh", "Start-AutoGMX-Installer.bat",
