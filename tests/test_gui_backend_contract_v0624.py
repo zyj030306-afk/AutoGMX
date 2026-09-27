@@ -16,6 +16,7 @@ from analysis.batch_analysis import (
     BatchRunItem,
 )
 from analysis.comparison import ComparisonRequest
+from analysis.plan import planned_metric_definitions
 from analysis.scientific_identity import GEOMETRY_UNFITTED_METRICS
 from analysis.scientific_identity import (
     ANALYSIS_IMPLEMENTATION_GENERATION,
@@ -140,15 +141,18 @@ def test_batch_snapshot_freezes_window_cap_cpu_animation_and_complex_mode(
         page.max_analysis_frames.setValue(0)
         page.analysis_cpu_threads.setValue(1)
         page.generate_complex_only.setChecked(True)
+        page.multimer_mode.setChecked(True)
         job = page._build_batch_plan()[0]
         page.start_ns.setValue(0)
         page.use_end.setChecked(False)
         page.max_analysis_frames.setValue(5000)
         page.generate_complex_only.setChecked(False)
+        page.multimer_mode.setChecked(False)
         assert (job.start_ns, job.end_ns) == (2.5, 9.5)
         assert (job.animation_max_frames, job.animation_fps) == (240, 24)
         assert (job.max_analysis_frames, job.analysis_cpu_threads) == (0, 1)
         assert job.generate_complex_only is True
+        assert job.multimer_mode is True
         assert job.dataset.dataset_id == "one"
         assert job.standard_selection == ("rmsd",)
     finally:
@@ -178,23 +182,37 @@ def test_comparison_request_uses_frozen_dataset_ids_and_canonical_metric(
         page.deleteLater()
 
 
-def test_geometry_and_sasa_copy_retains_unfitted_framewise_identity() -> None:
+def test_geometry_and_sasa_plan_identity_reaches_report_copy(tmp_path: Path) -> None:
     assert {"distance", "contacts", "hbond"} <= GEOMETRY_UNFITTED_METRICS
-    assert SASA_IMAGE_POLICY_ID == "PER_FRAME_NEAREST_IMAGE_ASSEMBLY"
-    assert SASA_MAPPING_DESCRIPTION == (
-        "per-frame nearest-image assembly relative to receptor anchor"
+    planned = planned_metric_definitions(
+        ["distance", "sasa"], index=tmp_path / "analysis.ndx",
+        ligand_groups=[], capabilities={"features": {}},
+        contact_cutoff_nm=0.35, contact_atom_basis="heavy-atom",
     )
-    metadata = build_figure_metadata(
-        {"source": "sasa/receptor_sasa.xvg", "provenance": {
-            "parameters": {"trajectory_role": "geometry",
-                           "image_policy_id": SASA_IMAGE_POLICY_ID,
-                           "mapping_description": SASA_MAPPING_DESCRIPTION}}},
+    assert planned["metric_trajectory_role"]["distance"] == "geometry"
+    assert planned["metric_trajectory_role"]["sasa"] == "SASAAnalysisTrajectory"
+    spatial = planned["sasa_spatial_definition"]
+    assert spatial["trajectory_role"] == "SASAAnalysisTrajectory"
+    assert spatial["fitting_applied"] is False
+    assert spatial["image_policy_id"] == SASA_IMAGE_POLICY_ID == "PER_FRAME_NEAREST_IMAGE_ASSEMBLY"
+    assert spatial["mapping_description"] == SASA_MAPPING_DESCRIPTION
+    assert "no fit" in planned["trajectory_lineage"]["sasa"]
+    geometry_metadata = build_figure_metadata(
+        {"source": "distance/receptor_ligand_l01_com.xvg", "provenance": {
+            "parameters": {"trajectory_role": planned["metric_trajectory_role"]["distance"]}}},
         {"trajectory_fit_selection": "Backbone"},
     )
-    assert metadata["reference"]["trajectory_preprocessing"] == (
+    assert geometry_metadata["reference"]["trajectory_preprocessing"] == (
         "周期性边界校正后的 GeometryAnalysisTrajectory；此几何测量未执行指标专属拟合"
     )
-    assert "trajectory_preprocess_fit" not in metadata["selections"]
+    assert "trajectory_preprocess_fit" not in geometry_metadata["selections"]
+    sasa_metadata = build_figure_metadata(
+        {"source": "complex_sasa.xvg", "provenance": {
+            "parameters": {"sasa_spatial_definition": spatial}}},
+        {},
+    )
+    assert sasa_metadata["reference"]["sasa_image_policy_id"] == spatial["image_policy_id"]
+    assert sasa_metadata["reference"]["sasa_periodic_image_policy"] == spatial["mapping_description"]
 
 
 def test_scientific_metric_labels_match_the_observables() -> None:
