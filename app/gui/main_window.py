@@ -8292,15 +8292,16 @@ class AnalysisPage(QWidget):
         )
 
         output_row = QHBoxLayout()
-        output_row.addWidget(QLabel("输出目录"))
+        self.output_label = QLabel()
+        output_row.addWidget(self.output_label)
         self.output = QLineEdit()
-        self.output.setPlaceholderText("留空则在第一个输入文件同级创建 analysis_standalone/")
         output_browse = QPushButton("浏览…")
         output_browse.clicked.connect(self._choose_output)
         output_row.addWidget(self.output, 1)
         output_row.addWidget(output_browse)
         outer.addLayout(output_row)
         self.output.textChanged.connect(self._update_dataset_output_preview)
+        self._refresh_output_mode_contract()
 
         run_row = QGridLayout()
         self.run_button = QPushButton("开始分析")
@@ -8710,6 +8711,7 @@ class AnalysisPage(QWidget):
         self._completed_batch_root = None
         self._completed_comparison_results = ()
         self._update_batch_report_buttons()
+        self._refresh_output_mode_contract()
 
     def _clear_dataset_state(self) -> None:
         self._cancel_comparison("输入已清空", invalidate=True)
@@ -8748,6 +8750,7 @@ class AnalysisPage(QWidget):
         self.comparison_panel.set_datasets(())
         self.comparison_panel.set_checked_dataset_ids(())
         self._update_batch_report_buttons()
+        self._refresh_output_mode_contract()
         self._clear_active_residue_catalog(
             NO_INPUT_RESIDUE_STATUS
         )
@@ -9307,6 +9310,18 @@ class AnalysisPage(QWidget):
         value = str(text).strip()
         self.dataset_panel.set_output_root(
             Path(value).expanduser() if value else None
+        )
+
+    def _refresh_output_mode_contract(self) -> None:
+        """Keep output-directory copy aligned with the active execution path."""
+        batch = self._dataset_discovery is not None
+        self.output_label.setText(
+            "批量分析总输出目录（必选）" if batch else "输出目录（可选）"
+        )
+        self.output.setPlaceholderText(
+            "请选择批量分析的总输出目录"
+            if batch
+            else "留空则在第一个输入文件同级创建 analysis_standalone/"
         )
 
     def _default_gmx(self) -> str:
@@ -11049,7 +11064,7 @@ class AnalysisPage(QWidget):
             raise ValueError("请至少勾选一套完整可分析组合。")
         output_text = self.output.text().strip()
         if not output_text:
-            raise ValueError("请选择一个明确的总输出目录。")
+            raise ValueError("请选择批量分析的总输出目录。")
         lexical_root = Path(output_text).expanduser().absolute()
         if self._path_has_reparse_component(lexical_root):
             raise ValueError("总输出目录不能是符号链接、junction 或 reparse point。")
