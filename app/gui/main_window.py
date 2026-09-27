@@ -6880,7 +6880,8 @@ class StandaloneAnalysisWorker(QObject):
                  generate_complex_only: bool, *, residue_request=None,
                  big_thesis_request=None, big_thesis_only=False,
                  multimer_mode: bool = False,
-                 aggregate_fingerprint: str | None = None) -> None:
+                 aggregate_fingerprint: str | None = None,
+                 rmsd_reference_mode: str = "first_analyzed_frame") -> None:
         super().__init__()
         self.inputs = inputs
         self.output_dir = output_dir
@@ -6894,6 +6895,9 @@ class StandaloneAnalysisWorker(QObject):
         self.max_analysis_frames = int(max_analysis_frames)
         self.analysis_cpu_threads = int(analysis_cpu_threads)
         self.generate_complex_only = bool(generate_complex_only)
+        if rmsd_reference_mode not in ("first_analyzed_frame", "tpr"):
+            raise ValueError("RMSD 参考构象必须是分析区间第一帧或 TPR。")
+        self.rmsd_reference_mode = rmsd_reference_mode
         if type(multimer_mode) is not bool:
             raise ValueError("多聚体分析选项必须是布尔值。")
         self.multimer_mode = multimer_mode
@@ -7052,6 +7056,7 @@ class StandaloneAnalysisWorker(QObject):
                     analysis_cpu_threads=self.analysis_cpu_threads,
                     generate_complex_only=self.generate_complex_only,
                     multimer_mode=self.multimer_mode,
+                    rmsd_reference_mode=self.rmsd_reference_mode,
                 )
                 safe_standard = _json_safe_analysis_value(summary)
                 if not isinstance(safe_standard, dict):
@@ -7732,6 +7737,7 @@ class AnalysisBatchJob:
     animation_max_frames: int
     animation_fps: int
     max_analysis_frames: int
+    rmsd_reference_mode: str
     analysis_cpu_threads: int
     generate_complex_only: bool
     multimer_mode: bool = False
@@ -8232,6 +8238,15 @@ class AnalysisPage(QWidget):
         self.report_language = QComboBox()
         self.report_language.addItem("中文分析 + 中英双语图注", "zh")
         controls.addWidget(self.report_language, 1, 1, 1, 3)
+        controls.addWidget(QLabel("RMSD 参考构象"), 2, 0)
+        self.rmsd_reference_mode = QComboBox()
+        self.rmsd_reference_mode.addItem("分析区间第一帧（推荐）", "first_analyzed_frame")
+        self.rmsd_reference_mode.addItem("TPR 参考结构", "tpr")
+        self.rmsd_reference_mode.setToolTip(
+            "分析区间第一帧是时间窗和采样后实际进入分析的第一帧，"
+            "不是原始轨迹的第 0 帧；TPR 使用 TPR 中的参考坐标。"
+        )
+        controls.addWidget(self.rmsd_reference_mode, 2, 1, 1, 3)
         controls.setColumnStretch(3, 1)
         outer.addLayout(controls)
 
@@ -11056,12 +11071,19 @@ class AnalysisPage(QWidget):
             return None
         return resolved
 
+    def _selected_rmsd_reference_mode(self) -> str:
+        mode = self.rmsd_reference_mode.currentData()
+        if mode not in ("first_analyzed_frame", "tpr"):
+            raise ValueError("请选择有效的 RMSD 参考构象。")
+        return str(mode)
+
     def _build_batch_plan(self) -> tuple[AnalysisBatchJob, ...]:
         """Validate every checked dataset and freeze all requests up front."""
         self._save_current_dataset_draft()
         checked_ids = self.dataset_panel.checked_dataset_ids()
         if not checked_ids:
             raise ValueError("请至少勾选一套完整可分析组合。")
+        rmsd_reference_mode = self._selected_rmsd_reference_mode()
         output_text = self.output.text().strip()
         if not output_text:
             raise ValueError("请选择批量分析的总输出目录。")
@@ -11223,6 +11245,7 @@ class AnalysisPage(QWidget):
                     animation_max_frames=int(self.animation_max_frames.value()),
                     animation_fps=int(self.animation_fps.value()),
                     max_analysis_frames=int(self.max_analysis_frames.value()),
+                    rmsd_reference_mode=rmsd_reference_mode,
                     analysis_cpu_threads=int(self.analysis_cpu_threads.value()),
                     generate_complex_only=bool(self.generate_complex_only.isChecked()),
                     multimer_mode=draft.multimer_mode,
@@ -11354,6 +11377,7 @@ class AnalysisPage(QWidget):
             job.animation_max_frames, job.animation_fps,
             job.max_analysis_frames, job.analysis_cpu_threads,
             job.generate_complex_only,
+            rmsd_reference_mode=job.rmsd_reference_mode,
             residue_request=job.residue_request,
             big_thesis_request=job.big_thesis_request,
             big_thesis_only=job.big_thesis_only,
@@ -12151,6 +12175,7 @@ class AnalysisPage(QWidget):
             QMessageBox.warning(self, "未选择分析", "请至少勾选一个分析项目。")
             return
         try:
+            rmsd_reference_mode = self._selected_rmsd_reference_mode()
             output_dir = self._resolved_analysis_output_dir()
             big_thesis_request = self._big_thesis_request(
                 checked_flags, output_dir
@@ -12256,6 +12281,7 @@ class AnalysisPage(QWidget):
             self.max_analysis_frames.value(),
             self.analysis_cpu_threads.value(),
             self.generate_complex_only.isChecked(),
+            rmsd_reference_mode=rmsd_reference_mode,
             residue_request=residue_request,
             big_thesis_request=big_thesis_request,
             big_thesis_only=big_thesis_only,

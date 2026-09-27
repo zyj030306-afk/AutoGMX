@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox
 
 from selected_residue_v0601_helpers import make_analysis_page
-from test_selected_residue_analysis_gui_v0601 import _two_dataset_discovery
+from test_selected_residue_analysis_gui_v0601 import (
+    _FakeThread, _FakeWorker, _two_dataset_discovery,
+)
 
 
 def _install_batch_discovery(page, monkeypatch, tmp_path: Path) -> None:
@@ -99,3 +104,182 @@ def test_batch_explicit_output_reaches_batch_start(
         ).resolve()
     finally:
         page.deleteLater()
+
+
+@pytest.mark.parametrize("mode", ("first_analyzed_frame", "tpr"))
+def test_standalone_reference_mode_is_frozen_for_batch_worker(
+    tmp_path: Path, monkeypatch, mode: str,
+) -> None:
+    from app.gui import main_window
+
+    page = make_analysis_page(monkeypatch)
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page.output.setText(str(tmp_path / "batch_output"))
+        page.rmsd_reference_mode.setCurrentIndex(
+            page.rmsd_reference_mode.findData(mode)
+        )
+        plan = page._build_batch_plan()
+        assert len(plan) == 1
+        assert plan[0].rmsd_reference_mode == mode
+        other = "tpr" if mode == "first_analyzed_frame" else "first_analyzed_frame"
+        page.rmsd_reference_mode.setCurrentIndex(
+            page.rmsd_reference_mode.findData(other)
+        )
+        _FakeThread.instances = []
+        _FakeWorker.instances = []
+        monkeypatch.setattr(main_window, "QThread", _FakeThread)
+        monkeypatch.setattr(main_window, "StandaloneAnalysisWorker", _FakeWorker)
+        page._start_batch(plan)
+        assert _FakeWorker.instances[0].kwargs["rmsd_reference_mode"] == mode
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("mode", ("first_analyzed_frame", "tpr"))
+def test_standalone_reference_mode_reaches_single_worker(
+    tmp_path: Path, monkeypatch, mode: str,
+) -> None:
+    from app.gui import main_window
+
+    page = make_analysis_page(monkeypatch)
+    try:
+        assert [
+            (page.rmsd_reference_mode.itemText(i), page.rmsd_reference_mode.itemData(i))
+            for i in range(page.rmsd_reference_mode.count())
+        ] == [
+            ("分析区间第一帧（推荐）", "first_analyzed_frame"),
+            ("TPR 参考结构", "tpr"),
+        ]
+        page._analysis_env_ready = True
+        page._inputs = SimpleNamespace(
+            runnable=lambda: (True, []),
+            topology=tmp_path / "md.tpr",
+            trajectory=tmp_path / "md.xtc",
+        )
+        page._paths = [tmp_path]
+        page.output.setText(str(tmp_path / "analysis_standalone"))
+        page._checks["rmsd"].setChecked(True)
+        page.rmsd_reference_mode.setCurrentIndex(
+            page.rmsd_reference_mode.findData(mode)
+        )
+        _FakeThread.instances = []
+        _FakeWorker.instances = []
+        monkeypatch.setattr(main_window, "QThread", _FakeThread)
+        monkeypatch.setattr(main_window, "StandaloneAnalysisWorker", _FakeWorker)
+        page._run()
+        assert _FakeWorker.instances[0].kwargs["rmsd_reference_mode"] == mode
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_standalone_reference_mode_rejects_invalid_selection_before_batch_plan(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page.output.setText(str(tmp_path / "batch_output"))
+        page.rmsd_reference_mode.addItem("invalid", "invalid")
+        page.rmsd_reference_mode.setCurrentIndex(
+            page.rmsd_reference_mode.findData("invalid")
+        )
+        with pytest.raises(ValueError, match="RMSD"):
+            page._build_batch_plan()
+    finally:
+        page.deleteLater()
+
+
+def test_standalone_reference_mode_rejects_invalid_single_selection(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    warnings = []
+    try:
+        page._analysis_env_ready = True
+        page._inputs = SimpleNamespace(runnable=lambda: (True, []))
+        page._checks["rmsd"].setChecked(True)
+        page.rmsd_reference_mode.addItem("invalid", "invalid")
+        page.rmsd_reference_mode.setCurrentIndex(
+            page.rmsd_reference_mode.findData("invalid")
+        )
+        monkeypatch.setattr(
+            QMessageBox, "warning", lambda *_args: warnings.append(_args[2]),
+        )
+        page._run()
+        assert warnings == ["请选择有效的 RMSD 参考构象。"]
+        assert page._thread is None
+    finally:
+        page.deleteLater()
+
+
+def test_standalone_worker_passes_tpr_explicitly_to_backend(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from app.gui.main_window import StandaloneAnalysisWorker
+    import analysis.standalone as standalone
+
+    captured = []
+    monkeypatch.setattr(
+        standalone, "estimate_analysis_command_count", lambda *_a, **_k: 1,
+    )
+    monkeypatch.setattr(
+        standalone, "estimate_analysis_operation_plan", lambda *_a, **_k: [],
+    )
+    monkeypatch.setattr(
+        standalone, "run_standalone_analysis",
+        lambda *_a, **kwargs: captured.append(kwargs) or {"warnings": []},
+    )
+    worker = StandaloneAnalysisWorker(
+        SimpleNamespace(), tmp_path, ["rmsd"], 0.0, None, "gmx", "zh",
+        180, 20, 5000, 1, False, rmsd_reference_mode="tpr",
+    )
+    failures = []
+    worker.failed.connect(failures.append)
+    worker.run()
+    assert failures == []
+    assert captured[0]["rmsd_reference_mode"] == "tpr"
+
+
+def test_standalone_worker_rejects_invalid_reference_mode(tmp_path: Path) -> None:
+    from app.gui.main_window import StandaloneAnalysisWorker
+
+    with pytest.raises(ValueError, match="RMSD"):
+        StandaloneAnalysisWorker(
+            SimpleNamespace(), tmp_path, ["rmsd"], 0.0, None, "gmx", "zh",
+            180, 20, 5000, 1, False, rmsd_reference_mode="invalid",
+        )
+
+
+def test_tpr_backend_failure_is_reported_without_fallback(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from app.gui.main_window import StandaloneAnalysisWorker
+    import analysis.standalone as standalone
+
+    calls = []
+    monkeypatch.setattr(
+        standalone, "estimate_analysis_command_count", lambda *_a, **_k: 1,
+    )
+    monkeypatch.setattr(
+        standalone, "estimate_analysis_operation_plan", lambda *_a, **_k: [],
+    )
+
+    def fail_missing_tpr(*_args, **kwargs):
+        calls.append(kwargs["rmsd_reference_mode"])
+        raise standalone.StandaloneAnalysisError("TPR 参考坐标不可用")
+
+    monkeypatch.setattr(standalone, "run_standalone_analysis", fail_missing_tpr)
+    worker = StandaloneAnalysisWorker(
+        SimpleNamespace(), tmp_path, ["rmsd"], 0.0, None, "gmx", "zh",
+        180, 20, 5000, 1, False, rmsd_reference_mode="tpr",
+    )
+    failures = []
+    worker.failed.connect(failures.append)
+    worker.run()
+    assert calls == ["tpr"]
+    assert failures == ["TPR 参考坐标不可用"]
