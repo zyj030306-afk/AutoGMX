@@ -278,6 +278,26 @@ def test_start_comparison_retains_request_behind_old_thread_without_retry_loop(l
     assert not lifecycle.callbacks
 
 
+def test_auto_disabled_after_queued_launch_clears_pending_comparison(lifecycle):
+    page = lifecycle.page
+    page._cancel_comparison("prepare", invalidate=True)
+    lifecycle.threads[0].finished.emit()
+    request = ComparisonRequest("ref", ("cmp",), ("rmsf",), lifecycle.root / "queued")
+    page._pending_comparison_request = request
+    page._comparison_schedule_token += 1
+    schedule_token = page._comparison_schedule_token
+    page._scheduled_comparison = (request, {"ref": object(), "cmp": object()}, page._batch_generation, schedule_token)
+    page.comparison_panel.auto_compare_checkbox.setChecked(False)
+
+    page._launch_scheduled_comparison(*page._scheduled_comparison)
+
+    assert page._scheduled_comparison is None
+    assert page._pending_comparison_request is None
+    assert page._comparison_status == "unavailable"
+    assert page._comparison_non_start_reason_code == "auto_disabled"
+    assert page.stage_label.text() == "比较未启动：比较已配置，但未启用‘自动比较’；本次分析完成后未自动运行比较。"
+
+
 def test_worker_forwards_success(monkeypatch, tmp_path):
     seen = {}
 

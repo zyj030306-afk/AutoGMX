@@ -7781,6 +7781,8 @@ class AnalysisPage(QWidget):
         self._completed_batch_report: Path | None = None
         self._completed_batch_root: Path | None = None
         self._pending_comparison_request: ComparisonRequest | None = None
+        self._comparison_configuration_error: str | None = None
+        self._comparison_non_start_reason_code: str | None = None
         self._comparison_thread: QThread | None = None
         self._comparison_worker: ComparisonWorker | None = None
         self._comparison_color_worker: ComparisonColorRerenderWorker | None = None
@@ -11294,7 +11296,12 @@ class AnalysisPage(QWidget):
         request.validate()
         return request
 
-    def _start_batch(self, plan: tuple[AnalysisBatchJob, ...], comparison_request=None) -> None:
+    def _start_batch(
+        self,
+        plan: tuple[AnalysisBatchJob, ...],
+        comparison_request=None,
+        comparison_configuration_error: str | None = None,
+    ) -> None:
         if not plan:
             raise ValueError("批量计划不能为空。")
         self._batch_jobs = tuple(plan)
@@ -11304,9 +11311,12 @@ class AnalysisPage(QWidget):
         self._completed_comparison_results = ()
         self._comparison_status = "idle"
         self._pending_comparison_request = (
-            comparison_request if comparison_request is not None
+            None if comparison_configuration_error is not None
+            else comparison_request if comparison_request is not None
             else self._build_comparison_request(plan)
         )
+        self._comparison_configuration_error = comparison_configuration_error
+        self._comparison_non_start_reason_code = None
         self._batch_generation += 1
         self._batch_active = True
         self._active_batch_terminal = False
@@ -11653,10 +11663,21 @@ class AnalysisPage(QWidget):
                 "reference_failed",
                 f"Reference 未成功（状态：{reference.status}）；本次分析完成后未自动运行比较。",
             )
+        comparator_records = tuple(
+            record for dataset_id in request.comparator_dataset_ids
+            if (record := datasets.get(dataset_id)) is not None
+        )
+        if any(
+            record.status == BatchItemStatus.FAILED.value
+            for record in comparator_records
+        ):
+            return (
+                "ANALYSIS_FAILED",
+                "Comparator 分析失败；本次分析完成后未自动运行比较。",
+            )
         if not any(
-            (record := datasets.get(dataset_id)) is not None
-            and record.status == BatchItemStatus.SUCCEEDED.value
-            for dataset_id in request.comparator_dataset_ids
+            record.status == BatchItemStatus.SUCCEEDED.value
+            for record in comparator_records
         ):
             return (
                 "comparator_unready",
@@ -11765,8 +11786,20 @@ class AnalysisPage(QWidget):
             self._pending_comparison_request = None
             self._comparison_status = "unavailable"
             assert non_start_reason is not None
-            _reason_code, reason_text = non_start_reason
+            reason_code, reason_text = non_start_reason
+            self._comparison_non_start_reason_code = reason_code
             self.stage_label.setText(f"比较未启动：{reason_text}")
+            self._update_batch_report_buttons()
+        else:
+            self._comparison_status = "unavailable"
+            if self._comparison_configuration_error:
+                self._comparison_non_start_reason_code = "COMPARISON_CONFIGURATION_FAILED"
+                self.stage_label.setText(
+                    f"比较未启动：{self._comparison_configuration_error}。"
+                )
+            else:
+                self._comparison_non_start_reason_code = "COMPARISON_NOT_CONFIGURED"
+                self.stage_label.setText("比较未启动：未配置比较请求。")
             self._update_batch_report_buttons()
 
     def _launch_scheduled_comparison(self, request, datasets, batch_generation, schedule_token) -> None:
@@ -11778,8 +11811,18 @@ class AnalysisPage(QWidget):
             or self._batch_state is not None
             or self._comparison_thread is not None
             or self._pending_comparison_request is not request
-            or not self.comparison_panel.auto_compare_checkbox.isChecked()
         ):
+            return
+        if not self.comparison_panel.auto_compare_checkbox.isChecked():
+            self._scheduled_comparison = None
+            self._comparison_retry_queued = False
+            self._pending_comparison_request = None
+            self._comparison_status = "unavailable"
+            self._comparison_non_start_reason_code = "auto_disabled"
+            self.stage_label.setText(
+                "比较未启动：比较已配置，但未启用‘自动比较’；本次分析完成后未自动运行比较。"
+            )
+            self._update_batch_report_buttons()
             return
         self._scheduled_comparison = None
         self._comparison_retry_queued = False
@@ -12178,12 +12221,19 @@ class AnalysisPage(QWidget):
             except ValueError as exc:
                 QMessageBox.warning(self, "分析无法启动", str(exc))
                 return
+            comparison_configuration_error = None
             try:
                 comparison_request = self._build_comparison_request(plan)
             except (ValueError, OSError) as exc:
                 QMessageBox.warning(self, "比较无法启动", str(exc))
                 comparison_request = None
-            self._start_batch(plan, comparison_request)
+                comparison_configuration_error = str(exc)
+            if comparison_configuration_error is None:
+                self._start_batch(plan, comparison_request)
+            else:
+                self._start_batch(
+                    plan, comparison_request, comparison_configuration_error,
+                )
             return
         if self._inputs is None:
             self._refresh_detection()

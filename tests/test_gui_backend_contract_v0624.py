@@ -125,6 +125,28 @@ def _comparison_results(tmp_path: Path, reference_status="succeeded", comparator
     }
 
 
+def _prepare_finalizable_batch(page, tmp_path: Path, request, statuses) -> None:
+    jobs = tuple(
+        SimpleNamespace(
+            dataset=SimpleNamespace(dataset_id=dataset_id, label=dataset_id),
+            output_dir=tmp_path / dataset_id,
+            details={},
+        )
+        for dataset_id in ("ref", "cmp")
+    )
+    state = AnalysisBatchState.create(tuple(
+        BatchRunItem(job.dataset.dataset_id, job.dataset.label, job.output_dir)
+        for job in jobs
+    ))
+    for status in statuses:
+        assert state.begin_next() is not None
+        state.finish_current(status)
+    page._batch_state = state
+    page._batch_jobs = jobs
+    page._batch_jobs_by_id = {job.dataset.dataset_id: job for job in jobs}
+    page._pending_comparison_request = request
+
+
 def test_auto_comparison_non_start_reasons_prioritize_auto_switch(
     tmp_path: Path, monkeypatch,
 ) -> None:
@@ -148,6 +170,12 @@ def test_auto_comparison_non_start_reasons_prioritize_auto_switch(
         )[0] == "reference_failed"
         assert page._comparison_non_start_reason(
             request, _comparison_results(tmp_path, comparator_status="failed"), False,
+        )[0] == "ANALYSIS_FAILED"
+        assert page._comparison_non_start_reason(
+            request, _comparison_results(tmp_path, comparator_status="pending"), False,
+        )[0] == "comparator_unready"
+        assert page._comparison_non_start_reason(
+            request, {"ref": _comparison_results(tmp_path)["ref"]}, False,
         )[0] == "comparator_unready"
         page._comparison_thread = object()
         page._comparison_status = "running"
@@ -164,26 +192,11 @@ def test_auto_comparison_off_reports_clear_reason_without_starting(
     page = make_analysis_page(monkeypatch)
     started = []
     request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
-    jobs = tuple(
-        SimpleNamespace(
-            dataset=SimpleNamespace(dataset_id=dataset_id, label=dataset_id),
-            output_dir=tmp_path / dataset_id,
-            details={},
-        )
-        for dataset_id in ("ref", "cmp")
-    )
-    state = AnalysisBatchState.create(tuple(
-        BatchRunItem(job.dataset.dataset_id, job.dataset.label, job.output_dir)
-        for job in jobs
-    ))
     try:
-        for _ in jobs:
-            assert state.begin_next() is not None
-            state.finish_current(BatchItemStatus.SUCCEEDED)
-        page._batch_state = state
-        page._batch_jobs = jobs
-        page._batch_jobs_by_id = {job.dataset.dataset_id: job for job in jobs}
-        page._pending_comparison_request = request
+        _prepare_finalizable_batch(
+            page, tmp_path, request,
+            (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED),
+        )
         page.comparison_panel.auto_compare_checkbox.setChecked(False)
         monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
         monkeypatch.setattr(page, "_start_comparison", lambda *_args: started.append(True))
@@ -198,6 +211,112 @@ def test_auto_comparison_off_reports_clear_reason_without_starting(
     finally:
         page._analysis_log_timer.stop()
         page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+@pytest.mark.parametrize(
+    ("comparator_status", "expected_code"),
+    [
+        (BatchItemStatus.FAILED, "ANALYSIS_FAILED"),
+        (BatchItemStatus.CANCELLED, "comparator_unready"),
+    ],
+)
+def test_finalized_comparison_distinguishes_failed_comparator_analysis(
+    tmp_path: Path, monkeypatch, comparator_status, expected_code: str,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
+    try:
+        _prepare_finalizable_batch(
+            page, tmp_path, request,
+            (BatchItemStatus.SUCCEEDED, comparator_status),
+        )
+        page.comparison_panel.auto_compare_checkbox.setChecked(True)
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+
+        page._finalize_batch()
+
+        assert page._comparison_status == "unavailable"
+        assert page._comparison_non_start_reason_code == expected_code
+        assert "Comparator" in page.stage_label.text()
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_comparison_configuration_failure_reaches_batch_completion_status(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _prepare_finalizable_batch(
+            page, tmp_path, None,
+            (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED),
+        )
+        page._comparison_configuration_error = "比较配置无效"
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+
+        page._finalize_batch()
+
+        assert page._comparison_status == "unavailable"
+        assert page._comparison_non_start_reason_code == "COMPARISON_CONFIGURATION_FAILED"
+        assert page.stage_label.text() == "比较未启动：比较配置无效。"
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_batch_completion_distinguishes_comparison_not_configured(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _prepare_finalizable_batch(
+            page, tmp_path, None,
+            (BatchItemStatus.SUCCEEDED, BatchItemStatus.SUCCEEDED),
+        )
+        monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
+
+        page._finalize_batch()
+
+        assert page._comparison_status == "unavailable"
+        assert page._comparison_non_start_reason_code == "COMPARISON_NOT_CONFIGURED"
+        assert page.stage_label.text() == "比较未启动：未配置比较请求。"
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+
+
+def test_batch_run_preserves_comparison_request_construction_error(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    warnings, started = [], []
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page._analysis_env_ready = True
+        page.output.setText(str(tmp_path / "batch_output"))
+        monkeypatch.setattr(
+            page, "_build_comparison_request",
+            lambda _plan: (_ for _ in ()).throw(ValueError("比较配置无效")),
+        )
+        monkeypatch.setattr(
+            QMessageBox, "warning", lambda *_args: warnings.append(_args[2]),
+        )
+        monkeypatch.setattr(
+            page, "_start_batch",
+            lambda plan, request, error=None: started.append((plan, request, error)),
+        )
+
+        page._run()
+
+        assert warnings == ["比较配置无效"]
+        assert len(started) == 1
+        assert started[0][1:] == (None, "比较配置无效")
+    finally:
         page.deleteLater()
 
 
