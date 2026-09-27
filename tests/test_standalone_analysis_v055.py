@@ -107,9 +107,11 @@ def test_analysis_sampling_caps_frames_uniformly(monkeypatch, tmp_path):
     )
     assert result["frame_stride"] == 21
     assert result["estimated_analyzed_frames"] == 4762
-    assert sa.choose_analysis_sampling(
+    all_frames = sa.choose_analysis_sampling(
         tmp_path / "md.tpr", tmp_path / "md.xtc", 0,
-    )["frame_stride"] == 1
+    )
+    assert all_frames["frame_stride"] == 1
+    assert all_frames["estimated_analyzed_frames"] == 100_001
 
 
 def test_ammonium_is_not_misclassified_as_ligand(tmp_path):

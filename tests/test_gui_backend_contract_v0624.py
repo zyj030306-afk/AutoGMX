@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from analysis.batch_analysis import (
     AnalysisBatchState,
@@ -72,6 +72,51 @@ def test_rmsf_tooltip_describes_receptor_and_ligand_outputs(
 def test_label_edits_leave_machine_metric_routing_unchanged() -> None:
     assert SELECTED_RESIDUE_ANALYSIS_FLAGS["selected_residue_com"] == "com_displacement"
     assert {"distance", "contacts", "hbond"} <= GEOMETRY_UNFITTED_METRICS
+
+
+def test_analysis_execution_profile_tracks_manual_frame_cap_without_recursion(
+    monkeypatch,
+) -> None:
+    """Preset and frame-cap controls remain synchronized in both directions."""
+    QApplication.instance() or QApplication([])
+    page = make_analysis_page(monkeypatch)
+    changes: list[tuple[str, int]] = []
+    try:
+        page.analysis_execution_profile.currentIndexChanged.connect(
+            lambda index: changes.append(("profile", index))
+        )
+        page.max_analysis_frames.valueChanged.connect(
+            lambda value: changes.append(("cap", value))
+        )
+
+        balanced = page.analysis_execution_profile.findData(5000)
+        long_trajectory = page.analysis_execution_profile.findData(2500)
+        all_frames = page.analysis_execution_profile.findData(0)
+        custom = page.analysis_execution_profile.findData(None)
+        assert (balanced, long_trajectory, all_frames, custom) == (0, 1, 2, 3)
+
+        page.analysis_execution_profile.setCurrentIndex(long_trajectory)
+        assert page.max_analysis_frames.value() == 2500
+        page.analysis_execution_profile.setCurrentIndex(all_frames)
+        assert page.max_analysis_frames.value() == 0
+
+        page.max_analysis_frames.setValue(800)
+        assert page.analysis_execution_profile.currentIndex() == custom
+        assert page.analysis_execution_profile.currentData() is None
+
+        page.max_analysis_frames.setValue(5000)
+        assert page.analysis_execution_profile.currentIndex() == balanced
+        assert page.max_analysis_frames.value() == 5000
+        assert changes == [
+            ("cap", 2500),
+            ("profile", long_trajectory),
+            ("cap", 0),
+            ("profile", all_frames),
+            ("cap", 800),
+            ("cap", 5000),
+        ]
+    finally:
+        page.deleteLater()
 
 
 def test_geometry_report_copy_does_not_claim_metric_fit() -> None:

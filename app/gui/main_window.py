@@ -8276,6 +8276,7 @@ class AnalysisPage(QWidget):
         self.analysis_execution_profile.addItem(
             "完整结果 · 全帧最高精度", 0,
         )
+        self.analysis_execution_profile.addItem("自定义", None)
         self.analysis_execution_profile.setToolTip(
             "三种策略都保留勾选的全部指标和完整时间范围；区别只在均匀采样帧数。"
             "PCA、聚类和自由能面仍基于同一完整时间窗，不做错误的增量拼接。"
@@ -8318,6 +8319,9 @@ class AnalysisPage(QWidget):
         outer.addLayout(performance_controls)
         self.analysis_execution_profile.currentIndexChanged.connect(
             self._analysis_execution_profile_changed
+        )
+        self.max_analysis_frames.valueChanged.connect(
+            self._analysis_execution_frame_cap_changed
         )
 
         output_row = QHBoxLayout()
@@ -9327,6 +9331,16 @@ class AnalysisPage(QWidget):
         value = self.analysis_execution_profile.currentData()
         if value is not None:
             self.max_analysis_frames.setValue(int(value))
+
+    def _analysis_execution_frame_cap_changed(self, value: int) -> None:
+        index = self.analysis_execution_profile.findData(int(value))
+        if index < 0:
+            index = self.analysis_execution_profile.findData(None)
+        blocked = self.analysis_execution_profile.blockSignals(True)
+        try:
+            self.analysis_execution_profile.setCurrentIndex(index)
+        finally:
+            self.analysis_execution_profile.blockSignals(blocked)
 
     def _choose_output(self) -> None:
         directory = QFileDialog.getExistingDirectory(
