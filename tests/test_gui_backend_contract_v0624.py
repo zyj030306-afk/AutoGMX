@@ -17,6 +17,12 @@ from analysis.batch_analysis import (
 )
 from analysis.comparison import ComparisonRequest
 from analysis.scientific_identity import GEOMETRY_UNFITTED_METRICS
+from analysis.scientific_identity import (
+    ANALYSIS_IMPLEMENTATION_GENERATION,
+    SASA_IMAGE_POLICY_ID,
+    SASA_MAPPING_DESCRIPTION,
+)
+from analysis.standalone import ALL_ANALYSES, PRESETS
 from analysis.scientific_report import (
     FIGURE_TITLES,
     FIGURE_TITLES_EN,
@@ -27,6 +33,7 @@ from app.gui.main_window import ANALYSIS_LABELS, SELECTED_RESIDUE_ANALYSIS_FLAGS
 from selected_residue_v0601_helpers import make_analysis_page
 from test_selected_residue_analysis_gui_v0601 import (
     _FakeThread, _FakeWorker, _analysis_dataset, _two_dataset_discovery,
+    _configure_page_residue_request,
 )
 
 
@@ -38,6 +45,156 @@ def _install_batch_discovery(page, monkeypatch, tmp_path: Path) -> None:
         0, Qt.CheckState.Checked,
     )
     page._checks["rmsd"].setChecked(True)
+
+
+ORDINARY_FLAGS = (
+    "rmsd", "rmsf", "gyration", "sasa", "hbond", "distance", "contacts",
+    "secondary_structure", "pca", "clustering", "dccm",
+    "residue_contact_matrix", "free_energy_landscape", "free_energy_basins",
+    "trajectory_animation",
+)
+
+
+@pytest.mark.parametrize("flag", ORDINARY_FLAGS)
+def test_each_ordinary_checkbox_preserves_its_canonical_flag(monkeypatch, flag: str) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        for check in page._checks.values():
+            check.setChecked(False)
+        assert page._selected_flags() == []
+        page._checks[flag].setChecked(True)
+        assert page._selected_flags() == [flag]
+        page._checks[flag].setChecked(False)
+        assert flag not in page._selected_flags()
+    finally:
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("preset", (*PRESETS, None))
+def test_preset_and_clear_follow_backend_flag_lists(monkeypatch, preset: str | None) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        assert set(ORDINARY_FLAGS) == set(ALL_ANALYSES)
+        page._apply_preset(preset)
+        assert set(page._selected_flags()) == set(PRESETS[preset] if preset else ())
+        assert not set(page._selected_flags()) - set(ORDINARY_FLAGS)
+    finally:
+        page.deleteLater()
+
+
+def test_selected_residue_and_big_thesis_use_dedicated_request_builders(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _configure_page_residue_request(page, tmp_path)
+        for check in page._checks.values():
+            check.setChecked(False)
+        for flag in SELECTED_RESIDUE_ANALYSIS_FLAGS:
+            page._checks[flag].setChecked(True)
+        page._checks["big_thesis_plots"].setChecked(True)
+        page.big_thesis_checks["standard_rmsd"].setChecked(True)
+        flags = page._selected_flags()
+        residue = page._selected_residue_workflow_request(flags, tmp_path / "out")
+        thesis = page._big_thesis_request(flags, tmp_path / "out")
+        assert residue.metrics == tuple(SELECTED_RESIDUE_ANALYSIS_FLAGS.values())
+        assert thesis.plot_standard_rmsd is True
+        assert thesis.plot_standard_rmsf is False
+        assert not set(flags).intersection(ALL_ANALYSES)
+    finally:
+        page.deleteLater()
+
+
+def test_analysis_defaults_match_backend_and_scientific_identity(monkeypatch) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        assert page.start_ns.value() == 0.0
+        assert not page.use_end.isChecked()
+        assert page.report_language.currentData() == "zh"
+        assert page.animation_max_frames.value() == 180
+        assert page.animation_fps.value() == 20
+        assert page.max_analysis_frames.value() == 5000
+        assert page.analysis_cpu_threads.value() >= 1
+        assert not page.multimer_mode.isChecked()
+        assert not page.generate_complex_only.isChecked()
+        assert page.rmsd_reference_mode.currentData() == "first_analyzed_frame"
+        assert ANALYSIS_IMPLEMENTATION_GENERATION == "v0.6.23-analysis-scientific-correctness-v12"
+    finally:
+        page.deleteLater()
+
+
+def test_batch_snapshot_freezes_window_cap_cpu_animation_and_complex_mode(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page._apply_preset(None)
+        page._checks["rmsd"].setChecked(True)
+        page.output.setText(str(tmp_path / "batch_output"))
+        page.start_ns.setValue(2.5)
+        page.use_end.setChecked(True)
+        page.end_ns.setValue(9.5)
+        page.animation_max_frames.setValue(240)
+        page.animation_fps.setValue(24)
+        page.max_analysis_frames.setValue(0)
+        page.analysis_cpu_threads.setValue(1)
+        page.generate_complex_only.setChecked(True)
+        job = page._build_batch_plan()[0]
+        page.start_ns.setValue(0)
+        page.use_end.setChecked(False)
+        page.max_analysis_frames.setValue(5000)
+        page.generate_complex_only.setChecked(False)
+        assert (job.start_ns, job.end_ns) == (2.5, 9.5)
+        assert (job.animation_max_frames, job.animation_fps) == (240, 24)
+        assert (job.max_analysis_frames, job.analysis_cpu_threads) == (0, 1)
+        assert job.generate_complex_only is True
+        assert job.dataset.dataset_id == "one"
+        assert job.standard_selection == ("rmsd",)
+    finally:
+        page.deleteLater()
+
+
+def test_comparison_request_uses_frozen_dataset_ids_and_canonical_metric(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        _install_batch_discovery(page, monkeypatch, tmp_path)
+        page.output.setText(str(tmp_path / "batch_output"))
+        page.dataset_panel.item_for_dataset("two").setCheckState(
+            0, Qt.CheckState.Checked,
+        )
+        page.comparison_panel.set_checked_dataset_ids(("one", "two"))
+        plan = page._build_batch_plan()
+        request = page._build_comparison_request(plan)
+        assert tuple(job.dataset.dataset_id for job in plan) == ("one", "two")
+        assert request.reference_dataset_id == "one"
+        assert request.comparator_dataset_ids == ("two",)
+        assert request.metrics == tuple(page.comparison_panel.selected_metrics())
+        assert {"distance_com", "contacts_minimum_distance", "contacts_contact_count"} <= set(request.metrics)
+        assert request.output_root == (tmp_path / "batch_output" / "comparison").resolve()
+    finally:
+        page.deleteLater()
+
+
+def test_geometry_and_sasa_copy_retains_unfitted_framewise_identity() -> None:
+    assert {"distance", "contacts", "hbond"} <= GEOMETRY_UNFITTED_METRICS
+    assert SASA_IMAGE_POLICY_ID == "PER_FRAME_NEAREST_IMAGE_ASSEMBLY"
+    assert SASA_MAPPING_DESCRIPTION == (
+        "per-frame nearest-image assembly relative to receptor anchor"
+    )
+    metadata = build_figure_metadata(
+        {"source": "sasa/receptor_sasa.xvg", "provenance": {
+            "parameters": {"trajectory_role": "geometry",
+                           "image_policy_id": SASA_IMAGE_POLICY_ID,
+                           "mapping_description": SASA_MAPPING_DESCRIPTION}}},
+        {"trajectory_fit_selection": "Backbone"},
+    )
+    assert metadata["reference"]["trajectory_preprocessing"] == (
+        "周期性边界校正后的 GeometryAnalysisTrajectory；此几何测量未执行指标专属拟合"
+    )
+    assert "trajectory_preprocess_fit" not in metadata["selections"]
 
 
 def test_scientific_metric_labels_match_the_observables() -> None:
