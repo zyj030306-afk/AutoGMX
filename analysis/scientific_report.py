@@ -107,9 +107,9 @@ FIGURE_TITLES = {
     "rmsf": "残基柔性 RMSF",
     "gyration": "蛋白回转半径 Rg",
     "sasa": "溶剂可及表面积 SASA",
-    "hbond": "蛋白–配体氢键",
-    "distance": "蛋白–配体距离",
-    "contacts": "蛋白–配体接触",
+    "hbond": "受体–配体氢键",
+    "distance": "受体–配体质心距离（COM）",
+    "contacts": "受体–配体最小距离 / 接触数",
     "secondary_structure": "二级结构组成",
     "pca": "PCA 构象空间",
     "pca_eigenvalues": "PCA 特征值（方差）谱",
@@ -135,9 +135,9 @@ FIGURE_TITLES_EN = {
     "rmsf": "Per-residue structural flexibility (RMSF)",
     "gyration": "Radius of gyration of the selected object",
     "sasa": "Solvent-accessible surface area",
-    "hbond": "Protein-ligand hydrogen bonds",
-    "distance": "Protein-ligand distance",
-    "contacts": "Protein-ligand contacts",
+    "hbond": "Receptor-ligand hydrogen bonds",
+    "distance": "Receptor-ligand center-of-mass distance (COM)",
+    "contacts": "Receptor-ligand minimum distance / contact count",
     "secondary_structure": "Secondary-structure composition",
     "pca": "PCA conformational space",
     "pca_eigenvalues": "PCA eigenvalue (variance) spectrum",
@@ -716,8 +716,21 @@ def build_figure_metadata(
             "GROMACS `-s` 参考结构；具体帧/坐标由所记录 TPR 定义"
             if topology else "旧版元数据未记录具体参考结构",
         )
+    parameters = _mapping(provenance.get("parameters"))
+    trajectory_role = str(
+        parameters.get("trajectory_role")
+        or _mapping(provenance.get("trajectory_policy")).get(
+            "metric_trajectory_role"
+        )
+        or ""
+    )
     preprocess_fit = context.get("trajectory_fit_selection")
-    if preprocess_fit:
+    if trajectory_role == "geometry":
+        reference.setdefault(
+            "trajectory_preprocessing",
+            "周期性边界校正后的 GeometryAnalysisTrajectory；此几何测量未执行指标专属拟合",
+        )
+    elif preprocess_fit:
         reference.setdefault(
             "trajectory_preprocessing",
             f"周期性边界校正后按 {preprocess_fit} 做 rot+trans 拟合",
@@ -728,7 +741,6 @@ def build_figure_metadata(
     units = _mapping(supplied.get("units"))
     if provenance.get("unit"):
         units.setdefault("y", str(provenance["unit"]))
-    parameters = _mapping(provenance.get("parameters"))
     identity = _mapping(object_a.get("selection_identity"))
     if identity:
         selections["semantic_type"] = str(identity.get("semantic_type") or "unresolved")
@@ -1375,7 +1387,10 @@ def _contextual_title(
             subtype, subtype_en = "氢键数量", "hydrogen-bond count"
         return f"{a_name}–{b_name}{subtype}", f"{a_name}-{b_name} {subtype_en}"
     if kind == "distance":
-        return f"{a_name}–{b_name}质心距离", f"{a_name}-{b_name} center-of-mass distance"
+        return (
+            f"{a_name}–{b_name}质心距离（COM）",
+            f"{a_name}-{b_name} center-of-mass distance (COM)",
+        )
     if kind == "contacts":
         if "contact_count" in stem:
             subtype, subtype_en = "接触数", "contact count"

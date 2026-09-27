@@ -6592,15 +6592,15 @@ class ProjectPage(QWidget):
 
 ANALYSIS_LABELS: dict[str, str] = {
     "rmsd": "RMSD（主链/Cα/配体）",
-    "rmsf": "RMSF 残基涨落",
+    "rmsf": "RMSF 涨落分析",
     "selected_residue_rmsd": "所选氨基酸 RMSD",
     "selected_residue_rmsf": "所选氨基酸 RMSF",
     "selected_residue_com": "所选氨基酸质心位移",
     "selected_residue_dihedrals": "所选氨基酸 φ、ψ、χ1–χ4 二面角",
     "gyration": "回转半径 Rg",
     "sasa": "溶剂可及表面积 SASA",
-    "hbond": "氢键（含蛋白–配体）",
-    "distance": "配体–受体距离",
+    "hbond": "受体–配体氢键",
+    "distance": "受体–配体质心距离（COM）",
     "contacts": "最小距离 / 接触数",
     "secondary_structure": "二级结构（DSSP）",
     "pca": "PCA 主成分",
@@ -8179,6 +8179,10 @@ class AnalysisPage(QWidget):
             self._checks[flag] = check
         self.analysis_checks_group = ResponsiveAnalysisCheckGroup(
             list(self._checks.values())
+        )
+        self._checks["rmsf"].setToolTip(
+            "输出受体逐残基 RMSF；存在配体时，还会输出受体对齐后的配体"
+            "逐原子位置 RMSF。"
         )
         outer.addWidget(self.analysis_checks_group)
         self._apply_preset("all")

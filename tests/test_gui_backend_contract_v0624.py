@@ -16,6 +16,14 @@ from analysis.batch_analysis import (
     BatchRunItem,
 )
 from analysis.comparison import ComparisonRequest
+from analysis.scientific_identity import GEOMETRY_UNFITTED_METRICS
+from analysis.scientific_report import (
+    FIGURE_TITLES,
+    FIGURE_TITLES_EN,
+    _contextual_title,
+    build_figure_metadata,
+)
+from app.gui.main_window import ANALYSIS_LABELS, SELECTED_RESIDUE_ANALYSIS_FLAGS
 from selected_residue_v0601_helpers import make_analysis_page
 from test_selected_residue_analysis_gui_v0601 import (
     _FakeThread, _FakeWorker, _analysis_dataset, _two_dataset_discovery,
@@ -30,6 +38,53 @@ def _install_batch_discovery(page, monkeypatch, tmp_path: Path) -> None:
         0, Qt.CheckState.Checked,
     )
     page._checks["rmsd"].setChecked(True)
+
+
+def test_scientific_metric_labels_match_the_observables() -> None:
+    assert ANALYSIS_LABELS["distance"] == "受体–配体质心距离（COM）"
+    assert ANALYSIS_LABELS["contacts"] == "最小距离 / 接触数"
+    assert ANALYSIS_LABELS["hbond"] == "受体–配体氢键"
+    assert ANALYSIS_LABELS["rmsf"] == "RMSF 涨落分析"
+    assert FIGURE_TITLES["distance"] == "受体–配体质心距离（COM）"
+    assert FIGURE_TITLES["contacts"] == "受体–配体最小距离 / 接触数"
+    assert FIGURE_TITLES["hbond"] == "受体–配体氢键"
+    assert FIGURE_TITLES_EN["distance"] == "Receptor-ligand center-of-mass distance (COM)"
+    assert _contextual_title("distance", None, {}) == (
+        "所选对象–所选对象质心距离（COM）",
+        "所选对象-所选对象 center-of-mass distance (COM)",
+    )
+
+
+def test_rmsf_tooltip_describes_receptor_and_ligand_outputs(
+    monkeypatch,
+) -> None:
+    page = make_analysis_page(monkeypatch)
+    try:
+        tooltip = page._checks["rmsf"].toolTip()
+        assert "受体" in tooltip
+        assert "配体" in tooltip
+        assert "逐原子" in tooltip
+        assert "受体对齐" in tooltip
+    finally:
+        page.deleteLater()
+
+
+def test_label_edits_leave_machine_metric_routing_unchanged() -> None:
+    assert SELECTED_RESIDUE_ANALYSIS_FLAGS["selected_residue_com"] == "com_displacement"
+    assert {"distance", "contacts", "hbond"} <= GEOMETRY_UNFITTED_METRICS
+
+
+def test_geometry_report_copy_does_not_claim_metric_fit() -> None:
+    metadata = build_figure_metadata(
+        {
+            "source": "distance/receptor_ligand_l01_com.xvg",
+            "provenance": {"parameters": {"trajectory_role": "geometry"}},
+        },
+        {"trajectory_fit_selection": "Backbone"},
+    )
+    assert metadata["reference"]["trajectory_preprocessing"] == (
+        "周期性边界校正后的 GeometryAnalysisTrajectory；此几何测量未执行指标专属拟合"
+    )
 
 
 def test_output_copy_tracks_single_and_batch_modes(tmp_path: Path, monkeypatch) -> None:
