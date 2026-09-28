@@ -8,6 +8,8 @@ The raw XVG is never modified; numerical CSV export is handled by
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+import copy
 import json
 import math
 import os
@@ -53,8 +55,59 @@ def split_nonmonotonic_x(
     )
 
 
+class ParsedXVGRegistry:
+    """Cache parsed immutable file state and return independent consumer copies."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[object, ...], dict[str, Any]] = {}
+        self.requests = 0
+        self.actual_parses = 0
+        self.cache_hits = 0
+
+    def read(self, path: Path) -> dict[str, Any]:
+        from workflow.file_identity import _stamp
+
+        path = Path(path)
+        self.requests += 1
+        before = _stamp(path)
+        cached = self._entries.get(before)
+        if cached is not None:
+            self.cache_hits += 1
+            return copy.deepcopy(cached)
+        parsed = read_xvg_text(
+            path.read_text(encoding="utf-8", errors="replace"), source=path,
+        )
+        self.actual_parses += 1
+        if _stamp(path) != before:
+            raise OSError(f"XVG changed while parsing: {path}")
+        self._entries[before] = copy.deepcopy(parsed)
+        return parsed
+
+
+_XVG_REGISTRY: ContextVar[ParsedXVGRegistry | None] = ContextVar(
+    "autogmx_parsed_xvg_registry", default=None,
+)
+
+
+@contextmanager
+def parsed_xvg_scope() -> Iterator[ParsedXVGRegistry]:
+    registry = ParsedXVGRegistry()
+    token = _XVG_REGISTRY.set(registry)
+    try:
+        yield registry
+    finally:
+        _XVG_REGISTRY.reset(token)
+
+
+def current_xvg_registry() -> ParsedXVGRegistry | None:
+    return _XVG_REGISTRY.get()
+
+
 def read_xvg(path: Path) -> dict[str, Any]:
     """Read numeric XVG data and common metadata."""
+    registry = current_xvg_registry()
+    if registry is not None:
+        return registry.read(path)
     return read_xvg_text(path.read_text(encoding="utf-8", errors="replace"), source=path)
 
 
@@ -683,24 +736,39 @@ def free_energy_landscape(
         raise ValueError("NON_MONOTONIC_TIME_AXIS: FEL calculation is blocked")
     pair = columns[:2] if len(columns) == 2 else columns[1:3]
     x, y = (np.asarray(column) for column in pair)
-    hist, xedges, yedges = np.histogram2d(x, y, bins=60, density=True)
-    positive = hist[hist > 0]
-    if not positive.size:
-        raise ValueError("PC histogram contains no populated bins")
-    probability = np.full(hist.shape, np.nan, dtype=float)
-    populated = hist > 0
-    probability[populated] = hist[populated] / hist[populated].max()
-    if temperature_K is None:
+    if x.size >= 2 and y.size >= 2:
+        from .fel_surface import surface_from_coordinates
+
+        surface = surface_from_coordinates(
+            x, y, source=Path(pc_xvg),
+            x_column=0 if len(columns) == 2 else 1,
+            y_column=1 if len(columns) == 2 else 2,
+            bins=60, temperature_K=temperature_K,
+        )
+        free_energy, xedges, yedges = (
+            surface.free_energy, surface.xedges, surface.yedges,
+        )
+    else:
+        # Preserve the historical one-frame plotting behavior.  Basin analysis
+        # itself requires at least two frames and cannot share this surface.
+        hist, xedges, yedges = np.histogram2d(x, y, bins=60, density=True)
+        positive = hist[hist > 0]
+        if not positive.size:
+            raise ValueError("PC histogram contains no populated bins")
+        probability = np.full(hist.shape, np.nan, dtype=float)
+        populated = hist > 0
+        probability[populated] = hist[populated] / hist[populated].max()
         free_energy = np.full(hist.shape, np.nan, dtype=float)
-        free_energy[populated] = -np.log(probability[populated])
+        if temperature_K is None:
+            free_energy[populated] = -np.log(probability[populated])
+        else:
+            free_energy[populated] = -0.008314462618 * float(temperature_K) * np.log(
+                probability[populated]
+            )
+    if temperature_K is None:
         title = "Relative sampled probability landscape"
         colorbar_label = r"$-\ln(P/P_{max})$ (dimensionless)"
     else:
-        gas_constant_kj = 0.008314462618
-        free_energy = np.full(hist.shape, np.nan, dtype=float)
-        free_energy[populated] = -gas_constant_kj * float(temperature_K) * np.log(
-            probability[populated]
-        )
         title = "Relative conformational free-energy landscape"
         colorbar_label = r"$\Delta G = -RT\ln P$ (kJ mol$^{-1}$)"
     fig, ax = plt.subplots(figsize=(7.2047, 4.65), constrained_layout=True)

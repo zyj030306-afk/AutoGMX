@@ -2,24 +2,30 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前软件版本为 **0.6.24**（GUI Contract Closure V13）。本版补齐 Analysis/Comparison 页面到 worker/backend 的参数契约，并集中记录源码测试与人工验证边界；详见[更新说明索引](docs/updates/README.md)。真实 GROMACS runtime validation 尚未运行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> 当前软件版本为 **0.6.25**（Analysis Scientific Intermediate Reuse V14.2 + SASA Validation V14.3）。本版修复重型分析抽帧未可靠物化的问题，复用已验证中间结果，并合并 SASA 科学验证的公共几何检查；详见[更新说明索引](docs/updates/README.md)。真实 GROMACS runtime validation 尚未运行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
 
 ## Release version synchronization
 
 正式发行前先准备匹配的发布记录，再按以下顺序执行：
 
 ```text
-python packaging/versioning.py set 0.6.24
+python packaging/versioning.py set 0.6.25
 python packaging/versioning.py check
 python packaging/build_release_archives.py --source-only
-python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.24 --release-version 0.6.24
+python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.25 --release-version 0.6.25
 ```
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。
 
-Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.24` 传入，包装器会原样交给 Python 发行入口。本次生成并核验源码 ZIP 与 Linux TAR.GZ；Windows EXE/成对归档未构建。归档文件数、清单和校验和只采用本版构建后的实测值。
+Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.25` 传入，包装器会原样交给 Python 发行入口。本次生成并核验源码 ZIP 与 Linux TAR.GZ；Windows EXE/成对归档未构建。归档文件数、清单和校验和只采用本版构建后的实测值。
 
-## 0.6.24 GUI Contract Closure V13（当前版本）
+## 0.6.25 Analysis Scientific Intermediate Reuse V14.2 + SASA Validation V14.3（当前版本）
+
+- 修复 `max_analysis_frames` 的重型轨迹物化：完整 PBC 重建与拟合后，按 canonical stride 对 PCA、聚类、DCCM 的输入抽帧；FEL 由 PCA 投影派生。`mdmat` 和其他指标不被偷偷切换到该轨迹。真实 GROMACS/HPC 验证仍需用户执行；详见 [0.6.25 发布记录](docs/updates/v0.6.25.md)、[V14 报告](docs/updates/ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md)和[详细更新说明](docs/updates/RELEASE_NOTES_v0.6.25.md)。
+- SASA 复杂体系输出共享同一科学身份下的公共几何验证，但各输出仍独立检查成员、命令与结果；修复 VdW 可疑状态被覆盖，并为长时间验证增加进度与取消轮询。源码证据、工作量计数和真实运行清单见 [V14.3 SASA 报告](docs/updates/SASA_VALIDATION_REUSE_V14_REPORT.md)。
+- 本版对精确哈希、检查点指纹、轨迹证据、SASA 空间验证、RMSD 拟合、component-whole、NDX/XVG 和 FEL 表面做运行内安全复用；不会因此更改科学定义或降低默认帧数。源码及归档门禁实测值见[更新索引](docs/updates/README.md)。
+
+## 0.6.24 GUI Contract Closure V13（历史版本）
 
 - 补齐单输入/批量输出目录提示、Standalone RMSD 参考模式冻结与传递、比较自动关闭状态及手动触发；修正 Distance/Contacts/H-bond/RMSF 文案和执行预设双向同步。机器指标 ID 和科学算法保持不变；详见 [0.6.24 发布记录](docs/updates/v0.6.24.md)、[V13 报告](docs/updates/GUI_CONTRACT_V13_REPORT.md)及[详细更新说明](docs/updates/RELEASE_NOTES_v0.6.24.md)。
 - 实际测试与归档门禁结果见[更新索引](docs/updates/README.md)；桌面逐项检查和真实 GROMACS 运行仍分别按清单人工验证，不从源码测试推断为通过。
@@ -78,7 +84,7 @@ Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时�
 
 ## 0.6.12 历史章节：无体相盐
 
-0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前软件版本为 v0.6.24；平台发行状态以 [更新索引](docs/updates/README.md) 中本版实测记录为准。
+0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前软件版本为 v0.6.25；平台发行状态以 [更新索引](docs/updates/README.md) 中本版实测记录为准。
 
 ## 0.6.11 实时 MD 进度刷新
 
@@ -563,7 +569,7 @@ Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时�
 - 能力探测覆盖 15 个分析子命令。selection API 使用 `-normpbc`，经典工具使用 `-nopbc`；RMSF 和 `mdmat` 使用已拟合轨迹导出的 PBC 中性参考结构。
 - 若仍出现 `There are inconsistent shifts over periodic boundaries`，坐标分析熔断器停止重复启动后续失败命令，EDR 热力学读取不受影响。
 - `gmx dssp` 失败后，仅在能力表确认 `do_dssp` 存在时才回退；GROMACS 2025.1 不再调用不存在的旧命令。
-- PCA、聚类、DCCM 与残基距离矩阵共享最多约 1000 帧的均匀轨迹；“全帧最高精度”保持逐帧。完整缓存同时校验输入、参数、GROMACS、AutoGMX 和全部输出内容指纹。
+- `max_analysis_frames` 只限制重型拟合轨迹上的 PCA、聚类和 DCCM，以及由同一 PCA 投影派生的 FEL；默认上限为 5000，设为 `0` 时重型分析使用全部帧。`mdmat` 仍用完整 Geometry 轨迹，RMSD/RMSF、SASA、氢键、距离和接触各用其科学定义指定的轨迹。先对所选时间窗完整执行 PBC 重建与拟合，再对重型轨迹均匀抽帧；不会在 `nojump` 前 `-skip`。报告的“实际帧数”仅采用物化轨迹读帧证据，未知时明确写“未测得”。完整缓存同时校验输入、参数、GROMACS、AutoGMX 和全部输出内容指纹。
 
 同时保留 0.5.32 的分析性能改进：
 

@@ -241,6 +241,7 @@ def test_run_standalone_analysis_end_to_end(tmp_path, monkeypatch):
         # Orchestration-only fixture: first-frame RMSD needs a real trajectory,
         # so keep RMSD on the simulated ``gmx rms`` TPR route here.
         rmsd_reference_mode="tpr",
+        max_analysis_frames=0,
     )
     assert (tmp_path / "out" / "analysis_summary.json").is_file()
     assert summary["produced"], "no analyses were produced"
@@ -307,6 +308,7 @@ def test_animation_xdr_failure_keeps_numeric_report_pipeline_running(tmp_path, m
         ["rmsd", "trajectory_animation"],
         runner=_FakeRunner(),
         rmsd_reference_mode="tpr",
+        max_analysis_frames=0,
     )
 
     diagnostic = tmp_path / "out" / "animation" / "trajectory_animation.json"
@@ -355,6 +357,7 @@ def test_contacts_can_run_without_enabling_com_distance(tmp_path, monkeypatch):
         tmp_path / "out",
         ["contacts"],
         runner=runner,
+        max_analysis_frames=0,
     )
     subcommands = [call[1] for call in runner.calls if len(call) > 1]
     assert "mindist" in subcommands

@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
-from .checkpoint import _same_output_content, output_fingerprints
+from .checkpoint import _same_output_content
+from .file_identity import BoundedFileFingerprintRegistry, invalidate_current_exact
 from .control import (
     read_stop_request,
     stop_requested,
@@ -139,6 +140,10 @@ class CommandRunner:
             self.command_checkpoints.mkdir(parents=True, exist_ok=True)
         self.logger = logging.getLogger("autogmx.commands")
         self._command_log_lock = threading.Lock()
+        self.bounded_fingerprint_registry = BoundedFileFingerprintRegistry()
+        self.command_checkpoint_hits = 0
+        self.command_invocations = 0
+        self.external_command_launches = 0
 
     def _runtime_root(self, cwd: Path | None = None) -> Path | None:
         if self.runtime_store is not None:
@@ -526,22 +531,20 @@ class CommandRunner:
             self._cancel_message("STOP_REQUESTED", reason)
         )
 
-    @staticmethod
-    def _input_identity(paths: Sequence[Path]) -> list[dict[str, object]]:
+    def _input_identity(self, paths: Sequence[Path]) -> list[dict[str, object]]:
         # Reuse the bounded full/sample hash strategy used by workflow
         # checkpoints.  Size+mtime alone can incorrectly reuse a result after
         # a same-size file replacement with a preserved timestamp.
-        return output_fingerprints(
+        return self.bounded_fingerprint_registry.fingerprints(
             [Path(raw).expanduser().resolve() for raw in paths]
         )
 
-    @staticmethod
-    def _executable_identity(argv0: str) -> dict[str, object]:
+    def _executable_identity(self, argv0: str) -> dict[str, object]:
         candidate = Path(argv0).expanduser()
         if not candidate.is_file():
             located = shutil.which(argv0)
             candidate = Path(located) if located else candidate
-        records = output_fingerprints([candidate])
+        records = self.bounded_fingerprint_registry.fingerprints([candidate])
         return records[0] if records else {"path": str(candidate), "missing": True}
 
     def _command_checkpoint(
@@ -598,7 +601,7 @@ class CommandRunner:
                 path for path in self.command_checkpoints.glob("*.json")
                 if path != checkpoint_path
             )
-        current_outputs = output_fingerprints(expected_paths)
+        current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
         if any(
             item.get("missing") or int(item.get("size", 0)) <= 0
             for item in current_outputs
@@ -1027,6 +1030,8 @@ class CommandRunner:
             raise ValidationError("Missing command input file(s): " + ", ".join(missing))
 
         argv = tuple(str(item) for item in command)
+        with self._runtime_lock:
+            self.command_invocations += 1
         display = self._display(argv)
         stamp = datetime.now(timezone.utc).isoformat()
         environment_overrides = self._audited_environment_overrides(env)
@@ -1046,7 +1051,7 @@ class CommandRunner:
                     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError, json.JSONDecodeError):
                     checkpoint = {}
-                current_outputs = output_fingerprints(expected_paths)
+                current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
                 if (
                     checkpoint.get("identity") == checkpoint_identity
                     and checkpoint.get("output_fingerprints") == current_outputs
@@ -1055,6 +1060,7 @@ class CommandRunner:
                         for item in current_outputs
                     )
                 ):
+                    self.command_checkpoint_hits += 1
                     result = CommandResult(
                         argv, 0, "[AutoGMX] 已从命令断点复用已验证输出。", "", cwd,
                     )
@@ -1084,6 +1090,8 @@ class CommandRunner:
         if self.dry_run:
             result = CommandResult(argv, 0, "[dry-run]", "", cwd)
         else:
+            with self._runtime_lock:
+                self.external_command_launches += 1
             process_env = os.environ.copy()
             if env:
                 process_env.update({str(k): str(v) for k, v in env.items()})
@@ -1117,6 +1125,11 @@ class CommandRunner:
                 checkpoint_paths=checkpoint_paths,
                 **({'on_output': callback} if callback else {}),
             )
+
+        # The command may have replaced an expected path even if it later
+        # reports failure.  No earlier digest for that path may survive.
+        self.bounded_fingerprint_registry.invalidate(expected_paths)
+        invalidate_current_exact(expected_paths)
 
         record = {
             "timestamp_utc": stamp,
@@ -1186,6 +1199,6 @@ class CommandRunner:
                 "schema_version": 1,
                 "completed_utc": datetime.now(timezone.utc).isoformat(),
                 "identity": checkpoint_identity,
-                "output_fingerprints": output_fingerprints(expected_paths),
+                "output_fingerprints": self.bounded_fingerprint_registry.fingerprints(expected_paths),
             })
         return result

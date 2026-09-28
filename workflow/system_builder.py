@@ -8,6 +8,10 @@ import json
 import os
 import re
 import shutil
+import hashlib
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 from typing import Any, Mapping, Sequence
@@ -755,7 +759,88 @@ def write_analysis_index(
     return {name: (number if indices else None) for number, (name, indices) in enumerate(groups.items())}
 
 
+@dataclass(frozen=True)
+class AnalysisIndexSnapshot:
+    """Immutable one-based NDX memberships in first-seen group order."""
+
+    path: Path
+    sha256: str
+    group_order: tuple[str, ...]
+    memberships: tuple[tuple[int, ...], ...]
+    group_sizes: tuple[int, ...]
+    membership_digests: tuple[str, ...]
+
+    def groups_copy(self) -> dict[str, list[int]]:
+        return {name: list(indices) for name, indices in zip(
+            self.group_order, self.memberships, strict=True,
+        )}
+
+
+class AnalysisIndexRegistry:
+    def __init__(self) -> None:
+        self._entries: dict[tuple[object, ...], AnalysisIndexSnapshot] = {}
+        self.requests = 0
+        self.actual_parses = 0
+        self.cache_hits = 0
+
+    def snapshot(self, path: Path) -> AnalysisIndexSnapshot:
+        from .file_identity import exact_sha256
+
+        path = Path(path).resolve()
+        info = path.stat()
+        digest = exact_sha256(path)
+        key = (
+            str(path), info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, digest,
+        )
+        self.requests += 1
+        cached = self._entries.get(key)
+        if cached is not None:
+            self.cache_hits += 1
+            return cached
+        groups = _parse_index_atom_groups(path)
+        self.actual_parses += 1
+        names = tuple(groups)
+        memberships = tuple(tuple(groups[name]) for name in names)
+        snapshot = AnalysisIndexSnapshot(
+            path, digest, names, memberships,
+            tuple(len(values) for values in memberships),
+            tuple(hashlib.sha256(" ".join(map(str, values)).encode()).hexdigest()
+                  for values in memberships),
+        )
+        if exact_sha256(path) != digest:
+            raise OSError(f"NDX changed while parsing: {path}")
+        self._entries[key] = snapshot
+        return snapshot
+
+
+_INDEX_REGISTRY: ContextVar[AnalysisIndexRegistry | None] = ContextVar(
+    "autogmx_analysis_index_registry", default=None,
+)
+
+
+@contextmanager
+def analysis_index_scope():
+    registry = AnalysisIndexRegistry()
+    token = _INDEX_REGISTRY.set(registry)
+    try:
+        yield registry
+    finally:
+        _INDEX_REGISTRY.reset(token)
+
+
+def current_index_registry() -> AnalysisIndexRegistry | None:
+    return _INDEX_REGISTRY.get()
+
+
 def read_index_atom_groups(path: Path) -> dict[str, list[int]]:
+    registry = current_index_registry()
+    if registry is not None:
+        return registry.snapshot(path).groups_copy()
+    return _parse_index_atom_groups(path)
+
+
+def _parse_index_atom_groups(path: Path) -> dict[str, list[int]]:
     """Read one-based atom membership from an NDX without modifying it.
 
     Repeated group headers are merged in first-seen order.  This is useful for

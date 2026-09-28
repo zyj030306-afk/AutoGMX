@@ -751,6 +751,7 @@ def validate_sasa_component_topology(
     *,
     anchor_components: Sequence[Mapping[str, Any]],
     components: Sequence[Mapping[str, Any]],
+    universe: Any | None = None,
 ) -> dict[str, Any]:
     """Check that each SASA component is a single translatable topology unit.
 
@@ -762,10 +763,12 @@ def validate_sasa_component_topology(
     while failing closed for independent solutes accidentally merged together.
     """
 
+    owns_universe = universe is None
     try:
-        import MDAnalysis as mda
+        if owns_universe:
+            import MDAnalysis as mda
 
-        universe = mda.Universe(str(Path(topology)))
+            universe = mda.Universe(str(Path(topology)))
     except Exception as exc:
         return {
             "status": "INVALID", "code": "SASA_COMPONENT_NOT_TRANSLATION_COHERENT",
@@ -845,10 +848,11 @@ def validate_sasa_component_topology(
             "component_id": None, "topology_evidence": evidence,
         }
     finally:
-        try:
-            universe.trajectory.close()
-        except Exception:
-            pass
+        if owns_universe:
+            try:
+                universe.trajectory.close()
+            except Exception:
+                pass
 
 
 class AssemblyComponentTopologyValidator:
@@ -1590,7 +1594,9 @@ def validate_frame_image_diagnostics(definition: Mapping[str, Any]) -> dict[str,
         return {"status": "INVALID", "code": "PERIODIC_IMAGE_DIAGNOSTICS_INVALID"}
 
 
-def _validate_sasa_frame_evidence_impl(definition: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_sasa_frame_evidence_impl(
+    definition: Mapping[str, Any], *, runtime_context: Any = None,
+) -> dict[str, Any]:
     """Validate SASA spatial evidence without imposing a temporal contract.
 
     SASA is a per-frame spatial observable.  A single frame has enough spatial
@@ -1701,7 +1707,12 @@ def _validate_sasa_frame_evidence_impl(definition: Mapping[str, Any]) -> dict[st
         # The primary chain defines the reference; every other chain and each
         # selected cofactor/ligand receives a per-frame lattice mapping.
         frame_component_names = set(component_names[1:])
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+            runtime_context.report("校验帧映射", 0, frame_count, force=True)
         for expected_frame, frame in enumerate(frames):
+            if runtime_context is not None and expected_frame % runtime_context.cancel_poll_frames == 0:
+                runtime_context.check_cancelled()
             if not isinstance(frame, Mapping) or int(frame.get("frame", -1)) != expected_frame:
                 return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_INVALID"}
             box = np.asarray(frame.get("box_vectors_angstrom"), dtype=np.float64)
@@ -1743,6 +1754,8 @@ def _validate_sasa_frame_evidence_impl(definition: Mapping[str, Any]) -> dict[st
                     or not np.allclose(imaged, expected_imaged, rtol=1e-10, atol=1e-8)
                 ):
                     return {"status": "INVALID", "code": "SASA_SPATIAL_IMAGE_MAPPING_INVALID"}
+            if runtime_context is not None:
+                runtime_context.report("校验帧映射", expected_frame + 1, frame_count)
         temporal_validation = definition.get("temporal_validation")
         if (
             definition.get("temporal_status") != "NOT_APPLICABLE"
@@ -1757,10 +1770,14 @@ def _validate_sasa_frame_evidence_impl(definition: Mapping[str, Any]) -> dict[st
         return {"status": "INVALID", "code": "SASA_SPATIAL_FRAME_EVIDENCE_INVALID"}
 
 
-def validate_sasa_frame_evidence(definition: Mapping[str, Any]) -> dict[str, Any]:
+def validate_sasa_frame_evidence(
+    definition: Mapping[str, Any], *, runtime_context: Any = None,
+) -> dict[str, Any]:
     """Return spatial validation under the shared status/code/trust contract."""
 
-    result = _validate_sasa_frame_evidence_impl(definition)
+    result = _validate_sasa_frame_evidence_impl(
+        definition, runtime_context=runtime_context,
+    )
     status = result.get("status")
     code = result.get("code")
     if (

@@ -32,6 +32,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from workflow.components import AMINO_ACIDS, BUFFERS, IONS, NUCLEIC_ACIDS, WATERS
 from workflow.checkpoint import file_fingerprints, fingerprint, output_fingerprints
+from workflow.file_identity import with_strong_file_identity_scope
 from workflow.errors import WorkflowCancelled
 from workflow.runner import CommandRunner
 from workflow.system_builder import (
@@ -57,6 +58,8 @@ from .plotting import (
     write_figure_insight,
 )
 from .scientific_report import generate_scientific_report
+from .frame_sources import build_frame_sources
+from .reuse_context import write_reuse_summary
 from .artifact_manifest import (
     ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS, publish_manifest_revision,
     atomic_write_bytes, atomic_write_json, _replace_with_retry,
@@ -81,10 +84,12 @@ from .trajectory import (
     MONOMER_PBC_PIPELINE,
     MULTIMER_PBC_PIPELINE,
     prepare_heavy_analysis_trajectory,
+    validate_heavy_sampling_cap,
     multichain_geometry_anchor_evidence,
     preprocess_trajectory,
     prepare_v10_spatial_analysis_trajectories,
     read_actual_sampling_evidence,
+    actual_sampling_from_role_evidence,
 )
 from version import __version__
 
@@ -216,9 +221,24 @@ def choose_analysis_sampling(
         raise StandaloneAnalysisError(
             f"分析起始时间 {start:g} ps 必须早于结束时间 {end:g} ps。"
         )
+    from workflow.file_identity import exact_sha256
+
+    trajectory_path = Path(trajectory).expanduser().resolve()
+    topology_path = Path(topology).expanduser().resolve()
+    trajectory_identity = (
+        {"path": str(trajectory_path), "sha256": exact_sha256(trajectory_path)}
+        if trajectory_path.is_file()
+        else {"path": str(trajectory_path), "missing": True}
+    )
+    topology_identity = (
+        {"path": str(topology_path), "sha256": exact_sha256(topology_path)}
+        if topology_path.is_file()
+        else {"path": str(topology_path), "missing": True}
+    )
     cache_key = fingerprint({
-        "schema_version": 2,
-        "trajectory": output_fingerprints([trajectory])[0],
+        "schema_version": 3,
+        "trajectory": trajectory_identity,
+        "topology": topology_identity,
         "requested_max_frames": target,
         "start_ps": start,
         "end_ps": end,
@@ -230,6 +250,14 @@ def choose_analysis_sampling(
                 cached.get("sampling"), dict
             ):
                 result = dict(cached["sampling"])
+                result.setdefault(
+                    "source_interval_frame_count",
+                    result.get("selected_interval_frames"),
+                )
+                result.setdefault(
+                    "estimated_output_frames",
+                    result.get("estimated_analyzed_frames"),
+                )
                 result["cache_hit"] = True
                 return result
         except (OSError, ValueError, TypeError):
@@ -241,8 +269,10 @@ def choose_analysis_sampling(
         # v0.5.31 compatibility alias.
         "original_frames": None,
         "selected_interval_frames": None,
+        "source_interval_frame_count": None,
         "frame_stride": 1,
         "estimated_analyzed_frames": None,
+        "estimated_output_frames": None,
         "start_ps": start,
         "end_ps": end,
         "trajectory_start_ps": None,
@@ -345,8 +375,10 @@ def choose_analysis_sampling(
             "original_total_frames": total,
             "original_frames": total,
             "selected_interval_frames": selected,
+            "source_interval_frame_count": selected,
             "frame_stride": stride,
             "estimated_analyzed_frames": math.ceil(selected / stride) if selected else 0,
+            "estimated_output_frames": math.ceil(selected / stride) if selected else 0,
         })
     except StandaloneAnalysisError:
         raise
@@ -1649,6 +1681,29 @@ class AnalysisProgressRunner:
         if callable(check):
             check()
 
+    def report_scientific_validation(self, stage: str, current: int, total: int) -> None:
+        """Report SASA validation as a substage without changing command counts."""
+        denominator = max(self.estimated_total, self.completed)
+        current = max(0, int(current))
+        total = max(1, int(total))
+        if "SHA-256" in stage:
+            unit = 1024 ** 3 if total >= 1024 ** 3 else 1024 ** 2 if total >= 1024 ** 2 else 1
+            progress_text = (
+                f"{current / unit:.1f}/{total / unit:.1f} {'GiB' if unit == 1024 ** 3 else 'MiB'}"
+                if unit > 1 else f"{current}/{total} 字节"
+            )
+        else:
+            progress_text = f"{current}/{total} 帧"
+        message = (
+            f"SASA {self.completed}/{denominator} · {stage} "
+            f"{progress_text}"
+        )
+        self.progress(
+            message,
+            self.completed_work if self._weighted else self.completed,
+            self.total_work if self._weighted else denominator,
+        )
+
 
 def export_xvg_to_csv(xvg: Path, csv_path: Path) -> Path | None:
     """Convert a GROMACS XVG table into a CSV with a header row."""
@@ -1864,6 +1919,7 @@ def _default_standalone_runner(output_dir: Path) -> CommandRunner:
     return CommandRunner(Path(output_dir) / "logs", resume=True)
 
 
+@with_strong_file_identity_scope
 def run_standalone_analysis(
     inputs: AnalysisInputs,
     output_dir: Path,
@@ -2072,7 +2128,7 @@ def run_standalone_analysis(
     sampling = choose_analysis_sampling(
         inputs.topology,  # type: ignore[arg-type]
         inputs.trajectory if inputs.trajectory is not None else coordinates,
-        max_analysis_frames,
+        0 if heavy_analysis_sampling_mode == "full" else max_analysis_frames,
         start_ps=start_ps,
         end_ps=end_ps,
         cache_path=output_dir / ".analysis_cache" / "sampling.json",
@@ -2182,8 +2238,10 @@ def run_standalone_analysis(
     )
 
     try:
-        actual = read_actual_sampling_evidence(
-            Path(processed["fitted"]), expected_stride=1,
+        actual = actual_sampling_from_role_evidence(
+            Path(processed["fitted"]),
+            (processed.get("trajectory_roles") or {}).get("aligned"),
+            expected_stride=1,
         )
         sampling["actual_sampling"] = actual.as_dict()
         if actual.status != "OK":
@@ -2208,15 +2266,17 @@ def run_standalone_analysis(
         output_dir / "processed" / "heavy",
         groups,
         runner,
-        estimated_frames=sampling.get("estimated_analyzed_frames"),
+        estimated_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
         max_frames=heavy_limit,
         sampling_mode=heavy_analysis_sampling_mode,
+        source_interval_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
+        planned_stride=int(sampling.get("frame_stride", 1)),
     )
     sampling["heavy_analyses"] = {
         key: (str(value) if isinstance(value, Path) else value)
         for key, value in heavy_sampling.items()
     }
-    if heavy_sampling.get("trajectory") is not processed.get("fitted"):
+    if Path(str(heavy_sampling["trajectory"])) != Path(str(processed["fitted"])):
         try:
             heavy_actual = read_actual_sampling_evidence(
                 Path(str(heavy_sampling["trajectory"])),
@@ -2232,6 +2292,13 @@ def run_standalone_analysis(
             sampling["heavy_analyses"]["actual_sampling"] = {
                 "status": "UNAVAILABLE", "reason": str(exc),
             }
+    else:
+        sampling["heavy_analyses"]["actual_sampling"] = dict(
+            sampling.get("actual_sampling") or {}
+        )
+    validate_heavy_sampling_cap(
+        heavy_sampling, sampling["heavy_analyses"]["actual_sampling"],
+    )
     plan["sampling"] = dict(sampling)
     plan["actual_sampling"] = dict(sampling.get("actual_sampling") or {})
     plan["heavy_analysis_sampling"] = dict(sampling.get("heavy_analyses") or {})
@@ -2256,7 +2323,7 @@ def run_standalone_analysis(
     )
     if heavy_sampling.get("shared"):
         note(
-            "重型分析共享加速轨迹：PCA、聚类、DCCM 与残基距离矩阵共同使用 "
+            "重型分析共享采样轨迹：PCA、聚类和 DCCM 预计使用 "
             f"{int(heavy_sampling['estimated_output_frames']):,} 个均匀帧；"
             "完整时间窗保持不变，末端与最后采样帧最多相差一个采样步长。"
         )
@@ -2729,6 +2796,13 @@ def run_standalone_analysis(
         except Exception as exc:
             plot_warnings.append(f"residue distance matrix: {exc}")
 
+    standard["frame_sources"] = build_frame_sources(
+        standard.get("analysis_outcomes", []),
+        processed.get("trajectory_roles") or {},
+        sampling.get("heavy_analyses") or {},
+        projection_source=output_dir / "analysis" / "pca" / "pc1_pc2.xvg",
+    )
+
     # Freeze the numerical trust snapshot before rendering any narrative.
     atoms, _box = parse_gro(coordinates)
     object_registry = {
@@ -2891,6 +2965,13 @@ def run_standalone_analysis(
         rollback_publication_bundle()
         raise
 
+    try:
+        reuse_summary_path, reuse_counters = write_reuse_summary(
+            output_dir, runner, standard,
+        )
+    except Exception:
+        rollback_publication_bundle()
+        raise
     summary = {
         "inputs": inputs.as_dict(),
         "selected_analyses": chosen,
@@ -2927,6 +3008,9 @@ def run_standalone_analysis(
         "csv_files": csv_files,
         "matrices": standard.get("matrices", {}),
         "analysis_outcomes": standard.get("analysis_outcomes", []),
+        "frame_sources": standard.get("frame_sources", []),
+        "analysis_reuse_summary": str(reuse_summary_path),
+        "analysis_reuse_counters": reuse_counters,
         "sasa_observable_statuses": standard.get("sasa_observable_statuses", {}),
         "provenance": standard_provenance,
         "free_energy_basins": basins,

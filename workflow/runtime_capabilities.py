@@ -13,7 +13,7 @@ class RuntimeEnvironmentKey:
     linux_user: str | None = None
     conda_root: str | None = None
     environment_name: str | None = None
-    compatibility_generation: str = "v0.6.24"
+    compatibility_generation: str = "v0.6.25"
 
 @dataclass
 class RuntimeCapabilityRegistry:

@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .file_identity import _fingerprint_one, exact_sha256
+
 
 _TOPOLOGY_STAGES = {"topology", "input_topology"}
 _SYSTEM_STAGES = {
@@ -58,11 +60,8 @@ def file_fingerprints(paths: Iterable[Path]) -> list[dict[str, Any]]:
         if not path.is_file():
             result.append({"path": str(path), "missing": True})
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        result.append({"path": str(path), "size": path.stat().st_size, "sha256": digest.hexdigest()})
+        digest = exact_sha256(path)
+        result.append({"path": str(path), "size": path.stat().st_size, "sha256": digest})
     return result
 
 
@@ -79,33 +78,10 @@ def output_fingerprints(
     """
     result: list[dict[str, Any]] = []
     for item in paths:
-        path = Path(item).resolve()
-        if not path.is_file():
-            result.append({"path": str(path), "missing": True})
-            continue
-        stat = path.stat()
-        digest = hashlib.sha256()
-        if stat.st_size <= full_hash_limit:
-            with path.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            strategy = "full"
-        else:
-            offsets = (0, max(0, stat.st_size // 2 - sample_size // 2),
-                       max(0, stat.st_size - sample_size))
-            with path.open("rb") as handle:
-                for offset in offsets:
-                    handle.seek(offset)
-                    digest.update(offset.to_bytes(8, "little", signed=False))
-                    digest.update(handle.read(sample_size))
-            strategy = "sampled"
-        result.append({
-            "path": str(path),
-            "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
-            "sha256": digest.hexdigest(),
-            "strategy": strategy,
-        })
+        record, _bytes_read = _fingerprint_one(
+            Path(item), full_hash_limit=full_hash_limit, sample_size=sample_size,
+        )
+        result.append(record)
     return result
 
 

@@ -18,7 +18,13 @@ from analysis.capabilities import hbond_geometry_command_flags
 from analysis.metric_pbc import ContactDefinition, resolve_metric_pbc_policy
 from analysis.selection_identity import build_selection_identity
 from analysis.result_model import AnalysisStatus
-from analysis.scientific_validation import validate_scientific_evidence
+from analysis.scientific_validation import (
+    SASAPrevalidatedGeometry,
+    make_sasa_prevalidated_geometry,
+    reuse_prevalidated_sasa_geometry,
+    validate_scientific_evidence,
+)
+from analysis.sasa_validation_runtime import SASAValidationRuntimeContext
 from analysis.sasa_surface import audit_sasa_surface, validate_sasa_output_subset
 from analysis.trajectory_roles import AnalysisTrajectoryRouter
 from analysis.scientific_identity import (
@@ -42,6 +48,7 @@ from analysis.thermodynamics import (
     parse_gmx_energy_statistics,
 )
 from workflow.runner import CommandRunner
+from workflow.file_identity import with_strong_file_identity_scope
 from workflow.components import COFACTORS
 from workflow.system_builder import read_index_atom_groups as read_sasa_index_atom_groups
 
@@ -84,6 +91,23 @@ def legacy_ligand_group_names(
         and component.fullmatch(str(name)) is None
         and derived.fullmatch(str(name)) is None
     ]
+
+
+def _command_trajectory_sha256(
+    trajectory_path: Path, role_record: Mapping[str, Any] | None,
+) -> str | None:
+    """Bind provenance to the command's actual ``-f`` artifact.
+
+    The aligned role may describe the full fitted trajectory while a heavy
+    command reads ``heavy_uniform.xtc``.  Reusing the role digest in that case
+    would misidentify the executed frame set.
+    """
+    recorded_path = role_record.get("path") if isinstance(role_record, Mapping) else None
+    recorded_sha = role_record.get("sha256") if isinstance(role_record, Mapping) else None
+    if (recorded_path and recorded_sha
+            and Path(str(recorded_path)).resolve() == Path(trajectory_path).resolve()):
+        return str(recorded_sha)
+    return hash_file_sha256(trajectory_path) if Path(trajectory_path).is_file() else None
 
 
 def _run_optional(
@@ -139,6 +163,50 @@ def _hbond_not_applicable(error: str | None) -> bool:
         flags=re.IGNORECASE,
     )
     return bool(no_donor and no_acceptor)
+
+
+def _merge_sasa_validation_records(*records: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep the least trustworthy SASA evidence instead of the last writer."""
+
+    severity = {
+        "VALID": 1, "SUCCESS": 1, "PASS": 1,
+        "SUSPECT": 2, "WARNING": 2, "LEGACY_UNVERIFIED": 2,
+        "INVALID": 3, "FAILED": 3, "BLOCKED": 3,
+    }
+    selected: dict[str, Any] | None = None
+    worst = 0
+    for record in records:
+        status = str(record.get("status") or "").upper() if isinstance(record, Mapping) else ""
+        rank = severity.get(status, 3)
+        candidate = dict(record) if isinstance(record, Mapping) and status in severity else {
+            "status": "INVALID",
+            "code": "SASA_VALIDATION_STATUS_MISSING",
+            "message": "SASA scientific validation status is absent or unrecognized",
+        }
+        if rank > worst:
+            selected, worst = candidate, rank
+        elif (
+            rank == worst and selected is not None
+            and not str(selected.get("code") or "").strip()
+            and str(candidate.get("code") or "").strip()
+        ):
+            selected["code"] = candidate["code"]
+    if selected is None:
+        selected, worst = {
+            "status": "INVALID",
+            "code": "SASA_VALIDATION_STATUS_MISSING",
+            "message": "SASA scientific validation evidence is absent",
+        }, 3
+    selected["status"] = {1: "SUCCESS", 2: "SUSPECT", 3: "INVALID"}[worst]
+    if not str(selected.get("code") or "").strip():
+        selected["code"] = {
+            1: "VALIDATION_PASS", 2: "SASA_VALIDATION_SUSPECT",
+            3: "SASA_VALIDATION_STATUS_MISSING",
+        }[worst]
+    if not str(selected.get("message") or "").strip():
+        selected["message"] = "SASA scientific validation status was aggregated"
+    selected["allows_scientific_interpretation"] = worst == 1
+    return selected
 
 
 def _aggregate_sasa_trust(items: Sequence[Mapping[str, Any]]) -> str:
@@ -1115,6 +1183,7 @@ def split_batch_xvg(
     return written
 
 
+@with_strong_file_identity_scope
 def run_standard_analyses(
     gmx: str,
     tpr: Path,
@@ -1128,6 +1197,10 @@ def run_standard_analyses(
 ) -> dict[str, Any]:
     """Run enabled GROMACS analyses; optional-tool failures are recorded, never fabricated."""
     root.mkdir(parents=True, exist_ok=True)
+    validation_runtime = SASAValidationRuntimeContext(
+        cancel_check=getattr(runner, "raise_if_cancelled", None),
+        progress_callback=getattr(runner, "report_scientific_validation", None),
+    )
     geometry_raw = options.get("geometry_analysis_trajectory")
     sasa_raw = options.get("sasa_analysis_trajectory")
     receptor_relative_raw = options.get("receptor_relative_ligand_trajectory")
@@ -1579,6 +1652,7 @@ def run_standard_analyses(
         details: Mapping[Path, Mapping[str, Any]] | None = None,
         common_provenance: Mapping[str, Any] | None = None,
         reason: str | None = None,
+        prevalidated_sasa_geometry: SASAPrevalidatedGeometry | None = None,
     ) -> dict[str, Any]:
         if status not in {
             "produced", "not-applicable", "failed", "upstream-missing", "invalid",
@@ -1629,10 +1703,8 @@ def run_standard_analyses(
                         role_record = (
                             role_evidence.get(role) if isinstance(role_evidence, Mapping) else None
                         )
-                        parameters["trajectory_sha256"] = (
-                            role_record.get("sha256")
-                            if isinstance(role_record, Mapping) else
-                            hash_file_sha256(trajectory_path) if trajectory_path.is_file() else None
+                        parameters["trajectory_sha256"] = _command_trajectory_sha256(
+                            trajectory_path, role_record,
                         )
                     if role == "geometry":
                         # A geometry observable consumes the canonical
@@ -1704,6 +1776,9 @@ def run_standard_analyses(
                         )
                     trajectory_policy = dict(trace.get("trajectory_policy") or {})
                     trajectory_policy["metric_trajectory_role"] = role
+                    if parameters.get("trajectory_path"):
+                        trajectory_policy["metric_trajectory_path"] = parameters["trajectory_path"]
+                        trajectory_policy["metric_trajectory_sha256"] = parameters.get("trajectory_sha256")
                     trajectory_policy["metric_measurement_pbc_policy"] = metric_policy.get(
                         "measurement_pbc_policy"
                     )
@@ -1731,6 +1806,17 @@ def run_standard_analyses(
                 trace["parameters"] = parameters
             return trace
 
+        def sasa_geometry_result(value: Mapping[str, Any]):
+            if analysis == "sasa":
+                reused = reuse_prevalidated_sasa_geometry(
+                    value, prevalidated_sasa_geometry,
+                )
+                if reused is not None:
+                    return reused
+            return validate_scientific_evidence(
+                "sasa_geometry", value, runtime_context=validation_runtime,
+            )
+
         outcome: dict[str, Any] = {
             "id": f"{analysis}:{target}",
             "analysis": analysis,
@@ -1752,21 +1838,28 @@ def run_standard_analyses(
             validation_record = common_provenance.get("scientific_validation")
             if isinstance(validation_record, Mapping):
                 outcome["scientific_validation"] = dict(validation_record)
+            sasa_validation_records: list[Mapping[str, Any]] = []
+            if analysis == "sasa" and isinstance(validation_record, Mapping):
+                sasa_validation_records.append(validation_record)
             role_validation = validate_scientific_evidence(
                 "trajectory_role_provenance", resolved_common_provenance,
             )
             if role_validation.status is not AnalysisStatus.SUCCESS:
-                outcome["scientific_validation"] = role_validation.to_dict()
+                if analysis == "sasa":
+                    sasa_validation_records.append(role_validation.to_dict())
+                else:
+                    outcome["scientific_validation"] = role_validation.to_dict()
             common_parameters = common_provenance.get("parameters") or {}
             if (
                 isinstance(common_parameters, Mapping)
                 and common_parameters.get("isolated") is not True
                 and isinstance(common_parameters.get("sasa_spatial_definition"), Mapping)
             ):
-                spatial_check = validate_scientific_evidence(
-                    "sasa_geometry", resolved_common_provenance,
-                )
-                outcome["scientific_validation"] = spatial_check.to_dict()
+                spatial_check = sasa_geometry_result(resolved_common_provenance)
+                if analysis == "sasa":
+                    sasa_validation_records.append(spatial_check.to_dict())
+                else:
+                    outcome["scientific_validation"] = spatial_check.to_dict()
             elif analysis == "sasa" and status == "produced":
                 # Isolated-ligand SASA is validated by the component-whole
                 # contract before the command runs; expose an explicit
@@ -1777,6 +1870,16 @@ def run_standard_analyses(
                     "code": "SASA_ISOLATED_OBSERVABLE_VALID",
                     "message": "Isolated SASA component-whole evidence is valid",
                 })
+                sasa_validation_records.append(outcome["scientific_validation"])
+            if analysis == "sasa":
+                if status != "produced":
+                    sasa_validation_records.append({
+                        "status": "INVALID", "code": "SASA_OUTPUT_NOT_PRODUCED",
+                        "message": reason or "SASA output was not produced",
+                    })
+                outcome["scientific_validation"] = _merge_sasa_validation_records(
+                    *sasa_validation_records
+                )
             if isinstance(
                 (common_provenance.get("parameters") or {}).get("ligand_image_definition"),
                 Mapping,
@@ -1811,7 +1914,12 @@ def run_standard_analyses(
                 "trajectory_role_provenance", item,
             )
             if role_validation.status is not AnalysisStatus.SUCCESS:
-                item["scientific_validation"] = role_validation.to_dict()
+                if analysis == "sasa":
+                    item["scientific_validation"] = _merge_sasa_validation_records(
+                        item.get("scientific_validation"), role_validation.to_dict(),
+                    )
+                else:
+                    item["scientific_validation"] = role_validation.to_dict()
             if isinstance(
                 (item.get("parameters") or {}).get("ligand_image_definition"),
                 Mapping,
@@ -1824,15 +1932,23 @@ def run_standard_analyses(
             if isinstance(item_parameters, Mapping) and isinstance(
                 item_parameters.get("sasa_spatial_definition"), Mapping,
             ) and item_parameters.get("isolated") is not True:
-                item["scientific_validation"] = validate_scientific_evidence(
-                    "sasa_geometry", item,
-                ).to_dict()
+                spatial_check = sasa_geometry_result(item).to_dict()
+                item["scientific_validation"] = _merge_sasa_validation_records(
+                    item.get("scientific_validation"), spatial_check,
+                ) if analysis == "sasa" else spatial_check
             elif analysis == "sasa" and status == "produced":
                 item.setdefault("scientific_validation", {
                     "status": "SUCCESS",
                     "code": "SASA_ISOLATED_OBSERVABLE_VALID",
                     "message": "Isolated SASA component-whole evidence is valid",
                 })
+            if analysis == "sasa" and status != "produced":
+                item["scientific_validation"] = _merge_sasa_validation_records(
+                    item.get("scientific_validation"), {
+                        "status": "INVALID", "code": "SASA_OUTPUT_NOT_PRODUCED",
+                        "message": reason or "SASA output was not produced",
+                    },
+                )
             item.update({
                 "outcome_id": outcome["id"],
                 "status": status,
@@ -1998,6 +2114,31 @@ def run_standard_analyses(
                 )
                 for position, group in ligand_component_groups
             )
+        first_frame_evidence: dict[Path, dict[str, Any]] = {}
+        rmsd_reuse_counters: dict[str, int] = {}
+        if reference_mode == "first_analyzed_frame":
+            from .first_frame_rmsd import write_first_frame_rmsd_batch
+
+            compatible_requests: dict[Path, list[tuple[Path, str, str]]] = {}
+            for label, fit, measure in specs:
+                ligand_pose = str(measure).startswith("Ligand") and fit == "Backbone"
+                if ligand_pose:
+                    candidate = trajectory_router.receptor_relative_ligand
+                    if (
+                        candidate is None
+                        or dict(options.get("ligand_image_definition") or {}).get("status") != "VALID"
+                    ):
+                        continue
+                else:
+                    candidate = Path(fitted_xtc)
+                compatible_requests.setdefault(Path(candidate), []).append(
+                    (root / "rmsd" / f"{label}.xvg", fit, measure)
+                )
+            for trajectory_path, requests in compatible_requests.items():
+                first_frame_evidence.update(write_first_frame_rmsd_batch(
+                    Path(tpr), trajectory_path, Path(index), requests,
+                    runner=runner, telemetry=rmsd_reuse_counters,
+                ))
         for label, fit, measure in specs:
             out = root / "rmsd" / f"{label}.xvg"
             fit_count, measure_count = _index_group_sizes(index, fit, measure)
@@ -2051,9 +2192,7 @@ def run_standard_analyses(
                 continue
             trajectory_role = "ReceptorRelativeLigandTrajectory" if ligand_pose else None
             if reference_mode == "first_analyzed_frame":
-                from .first_frame_rmsd import write_first_frame_rmsd
-                evidence = write_first_frame_rmsd(
-                    tpr, metric_trajectory, index, out, fit, measure, runner=runner)
+                evidence = first_frame_evidence[out]
                 produced.append(out)
                 record_outcome(
                     "rmsd", label, "produced", output_paths=[out],
@@ -3190,6 +3329,25 @@ def run_standard_analyses(
         except (OSError, ValueError):
             sasa_index_groups = {}
 
+        from .scientific_validation import validate_component_whole_batch
+
+        component_whole_counters: dict[str, int] = {}
+        isolated_groups = list(sasa_ligands)
+        isolated_evidence = [{"parameters": {
+            "selection": ligand_group,
+            "index_path": str(index), "topology_path": str(tpr),
+            "trajectory_path": str(isolated_xtc or ""),
+            "atom_indices": list(sasa_index_groups.get(ligand_group) or ()),
+            "trajectory_role": "geometry",
+        }} for ligand_group in isolated_groups]
+        component_whole_results = dict(zip(
+            isolated_groups,
+            validate_component_whole_batch(
+                isolated_evidence, telemetry=component_whole_counters,
+            ),
+            strict=True,
+        ))
+
         def run_sasa_output(
             *, label: str, target: str, output_group: str, surface: str,
             context: str, object_role: str, isolated: bool = False,
@@ -3222,16 +3380,7 @@ def run_standard_analyses(
             )
             component_whole = None
             if isolated:
-                component_whole_result = validate_scientific_evidence("component_whole", {
-                    "parameters": {
-                        "selection": output_group,
-                        "index_path": str(index),
-                        "topology_path": str(tpr),
-                        "trajectory_path": str(observable_xtc or ""),
-                        "atom_indices": list(membership.get("output_atom_indices") or ()),
-                        "trajectory_role": "geometry",
-                    },
-                })
+                component_whole_result = component_whole_results[output_group]
                 component_whole = component_whole_result.to_dict()
                 if component_whole_result.status is not AnalysisStatus.SUCCESS:
                     membership = {
@@ -3379,9 +3528,14 @@ def run_standard_analyses(
                     "whole_definition_version": (component_whole or {}).get("details", {}).get("definition_version"),
                 }),
             })
+            prevalidated_sasa_geometry = None
             if not isolated:
                 geometry_validation = validate_scientific_evidence(
                     "sasa_geometry", provenance,
+                    runtime_context=validation_runtime,
+                )
+                prevalidated_sasa_geometry = make_sasa_prevalidated_geometry(
+                    provenance, geometry_validation,
                 )
                 if geometry_validation.status is not AnalysisStatus.SUCCESS:
                     membership = {
@@ -3398,6 +3552,7 @@ def run_standard_analyses(
                 record_outcome(
                     "sasa", target, "invalid", common_provenance=provenance,
                     reason=reason,
+                    prevalidated_sasa_geometry=prevalidated_sasa_geometry,
                 )
                 return
             ok, error = run_optional(
@@ -3434,6 +3589,7 @@ def run_standard_analyses(
                 record_outcome(
                     "sasa", target, "produced", output_paths=[out],
                     common_provenance=provenance,
+                    prevalidated_sasa_geometry=prevalidated_sasa_geometry,
                 )
             else:
                 concise = _concise_error(error)
@@ -3444,6 +3600,7 @@ def run_standard_analyses(
                 record_outcome(
                     "sasa", target, "failed", common_provenance=provenance,
                     reason=concise,
+                    prevalidated_sasa_geometry=prevalidated_sasa_geometry,
                 )
 
         run_sasa_output(
@@ -4481,4 +4638,6 @@ def run_standard_analyses(
         "provenance": provenance,
         "sasa_observable_statuses": sasa_statuses,
         "pca_diagnostics": pca_diagnostics,
+        "rmsd_reuse_counters": rmsd_reuse_counters if options.get("rmsd", True) else {},
+        "component_whole_counters": component_whole_counters if options.get("sasa", True) else {},
     }

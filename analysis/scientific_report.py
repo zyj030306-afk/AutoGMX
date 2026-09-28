@@ -2500,14 +2500,14 @@ def generate_scientific_report(
         start_ps = sampling.get("start_ps")
         end_ps = sampling.get("end_ps")
         sampling_lines = [
-            "- 分析抽帧计划：时间区间截取与统一抽帧只在首次轨迹预处理中执行。",
+            "- 分析抽帧计划：所选区间先完整重建 PBC 并拟合，之后才对重型分析轨迹抽帧。",
             f"- 轨迹总帧数：{original if original is not None else '无法预读'}。",
             f"- 所选时间范围内帧数："
             f"{selected_interval if selected_interval is not None else '无法预读'}。",
             f"- 实际请求时间范围："
             f"{start_ps if start_ps is not None else '轨迹首帧'}–"
             f"{end_ps if end_ps is not None else '轨迹末帧'} ps。",
-            f"- 统一抽帧步长：每 {stride} 帧取 1 帧；预计分析 "
+            f"- 重型分析计划步长：每 {stride} 帧取 1 帧；预计重型分析 "
             f"{analyzed if analyzed is not None else '未知'} 帧。",
             f"- PBC 重建后实际读取帧数：{actual_count if actual_count is not None else '未能读取'}；"
             f"实际时间轴：{actual_first if actual_first is not None else '未知'}–"
@@ -2517,7 +2517,7 @@ def generate_scientific_report(
         if heavy:
             heavy_actual = heavy.get("actual_sampling") if isinstance(heavy.get("actual_sampling"), Mapping) else {}
             sampling_lines.append(
-                f"- 重型分析实际帧数：{heavy_actual.get('frame_count', heavy.get('estimated_output_frames', '未知'))}；"
+                f"- 重型分析实际帧数：{heavy_actual.get('frame_count', '未测得')}；"
                 f"策略：{heavy.get('sampling_policy', heavy.get('sampling_mode', '未记录'))}。"
             )
         if stride > 1:
@@ -2561,6 +2561,35 @@ def generate_scientific_report(
                 f"- 完整命令输出与原始错误保留在 [commands.log]({log_relative})；"
                 "上方仅显示对象名和简明错误摘要。"
             )
+
+    frame_sources = [dict(row) for row in standard.get("frame_sources", [])
+                     if isinstance(row, Mapping)]
+    frame_sources_path = None
+    if frame_sources:
+        frame_sources_path = table_dir / "analysis_frame_sources.json"
+        atomic_write_json(frame_sources_path, {
+            "schema_version": 1, "frame_sources": frame_sources,
+        })
+        lines.extend([
+            "", "### 指标实际轨迹来源", "",
+            "以下帧数仅来自已读取的物化轨迹证据；未测得时不以计划值替代。"
+            "PCA、聚类、DCCM 与 FEL 派生结果使用重型轨迹；mdmat 保持 Geometry 轨迹。", "",
+            "| 指标 | 对象 | 轨迹角色 | 实际帧数 | 采样策略 | 轨迹文件 |",
+            "|---|---|---|---:|---|---|",
+        ])
+        for row in frame_sources:
+            def cell(value: Any) -> str:
+                return str(value if value is not None else "未测得").replace("|", "/").replace("\n", " ")
+
+            lines.append(
+                "| " + " | ".join(cell(value) for value in (
+                    "mdmat" if row.get("analysis") == "residue_contact_matrix" else row.get("analysis"),
+                    row.get("target"), row.get("trajectory_role"),
+                    row.get("actual_frame_count"), row.get("sampling_policy"),
+                    row.get("trajectory_path"),
+                )) + " |"
+            )
+        lines.append("")
 
     lines.extend(["", "## 4. 图文结果", ""])
     for analysis in analyses:
@@ -2828,6 +2857,7 @@ def generate_scientific_report(
         "simulation_summary": str(table_dir / "simulation_summary.csv"),
         "figure_statistics": str(stats_path),
         "capabilities": str(capability_path),
+        "frame_sources": str(frame_sources_path) if frame_sources_path is not None else None,
         "figure_analyses": analyses,
         "big_thesis_plots": big_thesis_report,
         "warnings": [item for item in [legacy_warning, pdf_warning] if item],

@@ -43,6 +43,12 @@ def test_linux_release_has_platform_name_checksum_and_no_zip(tmp_path: Path) -> 
             prefix + "docs/updates/GUI_RUNTIME_VALIDATION_CHECKLIST.md",
             prefix + "docs/updates/RELEASE_NOTES_v0.6.24.md",
             prefix + "docs/updates/v0.6.24.md",
+            prefix + "docs/updates/ANALYSIS_REUSE_V14_PRE_REPAIR_AUDIT.md",
+            prefix + "docs/updates/ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md",
+            prefix + "docs/updates/PERFORMANCE_REUSE_V14_REPORT.md",
+            prefix + "docs/updates/REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md",
+            prefix + "docs/updates/RELEASE_NOTES_v0.6.25.md",
+            prefix + "docs/updates/v0.6.25.md",
         } <= set(names)
         root_notes = archive.extractfile(prefix + "RELEASE_NOTES.md")
         archived_notes = archive.extractfile(prefix + f"docs/updates/v{VERSION}.md")

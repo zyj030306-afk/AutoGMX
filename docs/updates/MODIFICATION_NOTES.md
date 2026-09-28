@@ -1,3 +1,10 @@
+# 0.6.25 重型分析采样与科学中间结果复用（2026-09-28）
+
+- 当前行为以 v0.6.25 源码与本节为准；下文各旧版本条目仅是当时修改记录，不应当作当前采样契约。
+- 所选时间窗先完整执行 `whole`、必要时 `nojump`、`center` 和拟合；仅在完整 PBC 重建之后，才对 PCA、聚类、DCCM 的重型 aligned 轨迹执行计划步长的 `-skip`。FEL 由同一 PCA 投影派生；`mdmat` 保持完整 Geometry 轨迹。`max_analysis_frames=0` 保持全帧。
+- 修复 v0.6.24 将预计输出帧数当成重型输入帧数、导致上限可能未实际物化的问题。已知重型物化帧数超限会以 `SAMPLING_CAP_NOT_REALIZED` 失败，不会把估计值写成实际值。
+- 精确科学文件身份仍为全内容 SHA-256；运行内重复读取、SASA 空间验证、兼容 RMSD 拟合、component-whole 几何遍历、NDX/XVG 解析和同定义 FEL 表面可安全复用。独立运行的指标轨迹来源与物理计数见 `analysis_frame_sources.json`、`analysis_reuse_summary.json` 及报告。真实 GROMACS/HPC 性能仍需用户实测。
+
 # 0.6.11 实时 MD 进度刷新修复（2026-09-08）
 
 - 对增长中的 `md.log` 使用同一文件句柄执行有界尾部读取，读取量最多 8 MiB；短暂共享冲突按 0、20、50 ms 的有限序列重试。

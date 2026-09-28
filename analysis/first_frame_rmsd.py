@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Mapping
 import numpy as np
@@ -101,11 +102,9 @@ def internal_same_frame_zero_tolerance_evidence(
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from workflow.file_identity import exact_sha256
+
+    return exact_sha256(Path(path))
 
 
 def gromacs_equivalence_evidence_from_calibration(
@@ -333,3 +332,147 @@ def write_first_frame_rmsd(tpr, trajectory, index, output, fit_group, measure_gr
                     gromacs_equivalence_verified=False)
     finally:
         universe.trajectory.close()
+
+
+def write_first_frame_rmsd_batch(
+    tpr: Path,
+    trajectory: Path,
+    index: Path,
+    requests: list[tuple[Path, str, str]],
+    *,
+    runner=None,
+    telemetry: dict[str, int] | None = None,
+) -> dict[Path, dict[str, Any]]:
+    """Write compatible first-frame RMSD series in one trajectory traversal.
+
+    Only requests passed for the same effective trajectory and TPR share this
+    reader.  A transform is reused only when its fit membership is identical;
+    C-alpha self-fit and Backbone fit therefore stay separate.
+    """
+    import MDAnalysis as mda
+
+    if Path(tpr).suffix.lower() != ".tpr":
+        raise ValidationError("First-frame mass RMSD requires a TPR mass source")
+    if not requests:
+        return {}
+    groups = read_index_atom_groups(Path(index))
+    universe = mda.Universe(str(tpr), str(trajectory))
+    temporary_paths: list[Path] = []
+    try:
+        masses = np.asarray(universe.atoms.masses, dtype=float)
+        trajectory_reader = universe.trajectory
+        if len(trajectory_reader) == 0:
+            raise ValidationError("RMSD_REFERENCE_GENERATION_FAILED: empty effective trajectory")
+        first = trajectory_reader[0]
+        reference = first.positions.copy()
+        first_time = float(first.time)
+        if masses.shape != (len(reference),) or not np.isfinite(masses).all() or (masses < 0).any():
+            raise ValidationError("RMSD input contains invalid coordinates or masses")
+        prepared: list[tuple[Path, str, str, np.ndarray, np.ndarray]] = []
+        for output, fit_group, measure_group in requests:
+            try:
+                fit = np.asarray([item - 1 for item in groups[fit_group]], dtype=np.int64)
+                measure = np.asarray([item - 1 for item in groups[measure_group]], dtype=np.int64)
+            except KeyError as exc:
+                raise ValidationError("RMSD fit/measure group is missing") from exc
+            for selection in (fit, measure):
+                if (
+                    selection.size == 0 or (selection < 0).any()
+                    or (selection >= len(reference)).any()
+                    or len(set(selection.tolist())) != selection.size
+                    or masses[selection].sum() <= 0
+                ):
+                    raise ValidationError("RMSD selection is out of range, repeated, or has no positive mass")
+            prepared.append((Path(output), fit_group, measure_group, fit, measure))
+        baselines: dict[Path, float] = {}
+        handles: dict[Path, Any] = {}
+        with ExitStack() as stack:
+            for output, _fit_group, _measure_group, _fit, _measure in prepared:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                handle = stack.enter_context(tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=output.parent, delete=False,
+                ))
+                temporary = Path(handle.name)
+                temporary_paths.append(temporary)
+                handles[output] = handle
+                handle.write('@ xaxis label "Time (ps)"\n@ yaxis label "RMSD (nm)"\n')
+            for frame in trajectory_reader:
+                if runner is not None:
+                    runner.raise_if_cancelled()
+                mobile = np.asarray(frame.positions, dtype=float)
+                if (
+                    mobile.shape != reference.shape
+                    or not np.isfinite(mobile).all()
+                    or not np.isfinite(float(frame.time))
+                ):
+                    raise ValidationError("Invalid effective trajectory coordinates or time")
+                transforms: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+                for output, _fit_group, _measure_group, fit, measure in prepared:
+                    fit_key = tuple(int(item) for item in fit)
+                    transform = transforms.get(fit_key)
+                    if transform is None:
+                        weights = masses[fit] / masses[fit].sum()
+                        mobile_center = np.sum(mobile[fit] * weights[:, None], axis=0)
+                        reference_center = np.sum(reference[fit] * weights[:, None], axis=0)
+                        a, b = mobile[fit] - mobile_center, reference[fit] - reference_center
+                        if (
+                            np.linalg.matrix_rank(a * np.sqrt(weights[:, None])) < 2
+                            or np.linalg.matrix_rank(b * np.sqrt(weights[:, None])) < 2
+                        ):
+                            raise ValidationError("RMSD fitting group has insufficient geometric rank")
+                        left, _, right = np.linalg.svd((a * weights[:, None]).T @ b)
+                        correction = np.eye(3)
+                        correction[2, 2] = 1 if np.linalg.det(left @ right) >= 0 else -1
+                        rotation = left @ correction @ right
+                        transform = (mobile_center, reference_center, rotation)
+                        transforms[fit_key] = transform
+                    mobile_center, reference_center, rotation = transform
+                    displacement = (
+                        (mobile[measure] - mobile_center) @ rotation
+                        + reference_center - reference[measure]
+                    )
+                    value = float(np.sqrt(np.average(
+                        np.sum(displacement ** 2, axis=1), weights=masses[measure],
+                    ))) / 10.0
+                    baselines.setdefault(output, value)
+                    handles[output].write(f"{float(frame.time):.12g} {value:.12g}\n")
+                if telemetry is not None:
+                    telemetry["rmsd_shared_fit_transform_count"] = (
+                        telemetry.get("rmsd_shared_fit_transform_count", 0)
+                        + len(prepared) - len(transforms)
+                    )
+        result: dict[Path, dict[str, Any]] = {}
+        coordinate_scale = float(np.max(np.abs(np.asarray(reference, dtype=float))))
+        for (output, fit_group, measure_group, fit, measure), temporary in zip(
+            prepared, temporary_paths, strict=True,
+        ):
+            os.replace(temporary, output)
+            tolerance = internal_same_frame_zero_tolerance_evidence(
+                coordinate_scale_angstrom=coordinate_scale,
+                fit_atom_count=len(fit), measurement_atom_count=len(measure),
+                trajectory_format=Path(trajectory).suffix.lstrip("."),
+                coordinate_precision=str(np.asarray(reference).dtype),
+                tool_version=np.__version__,
+            )
+            result[output] = dict(
+                reference_mode="first_analyzed_frame", reference_scope="dataset_local",
+                actual_first_frame_time_ps=first_time, weighting="mass",
+                mass_source=str(tpr), calculation_engine="numpy-weighted-kabsch/MDAnalysis",
+                fit_group=fit_group, measurement_group=measure_group,
+                fit_atom_count=len(fit), measurement_atom_count=len(measure),
+                atom_count=len(universe.atoms), first_frame_index=0,
+                effective_trajectory=str(Path(trajectory)),
+                first_frame_rmsd_nm=baselines[output],
+                internal_same_frame_zero_tolerance_nm=tolerance.threshold_nm,
+                gromacs_equivalence_tolerance_nm=None,
+                rmsd_zero_tolerance_evidence=tolerance.to_dict(),
+                gromacs_equivalence_verified=False,
+            )
+        if telemetry is not None:
+            telemetry["rmsd_requested_series"] = telemetry.get("rmsd_requested_series", 0) + len(prepared)
+            telemetry["rmsd_trajectory_passes"] = telemetry.get("rmsd_trajectory_passes", 0) + 1
+        return result
+    finally:
+        universe.trajectory.close()
+        for temporary in temporary_paths:
+            temporary.unlink(missing_ok=True)

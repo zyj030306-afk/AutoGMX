@@ -74,6 +74,18 @@ ROOT_FILES = (
     "docs/updates/GUI_RUNTIME_VALIDATION_CHECKLIST.md",
     "docs/updates/RELEASE_NOTES_v0.6.24.md",
     "docs/updates/v0.6.24.md",
+    "docs/updates/ANALYSIS_REUSE_V14_PRE_REPAIR_AUDIT.md",
+    "docs/updates/ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md",
+    "docs/updates/PERFORMANCE_REUSE_V14_REPORT.md",
+    "docs/updates/REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md",
+    "docs/updates/SASA_VALIDATION_V14_PRE_REPAIR_AUDIT.md",
+    "docs/updates/SASA_VALIDATION_REUSE_V14_REPORT.md",
+    "docs/updates/SASA_VALIDATION_PERFORMANCE_REPORT.md",
+    "docs/updates/REAL_SASA_RUNTIME_VALIDATION_CHECKLIST.md",
+    "docs/updates/2026-09-28-sasa-validation-v14-3-design.md",
+    "docs/updates/2026-09-28-sasa-validation-v14-3-implementation-plan.md",
+    "docs/updates/RELEASE_NOTES_v0.6.25.md",
+    "docs/updates/v0.6.25.md",
 )
 IGNORED_PARTS = {
     "runtime", "dist", "__pycache__", ".pytest_cache", ".git",

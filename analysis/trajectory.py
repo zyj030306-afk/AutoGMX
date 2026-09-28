@@ -13,12 +13,14 @@ from typing import Any, Mapping, Sequence
 
 from workflow.runner import CommandRunner
 from workflow.errors import ValidationError
+from workflow.file_identity import exact_sha256
 from .scientific_identity import SASA_IMAGE_POLICY_ID
 
 
 def capture_effective_first_frame(
     trajectory: Path, output_dir: Path, *, requested_start_ps=None,
     requested_end_ps=None, frame_stride=1, pbc_policy="", fit_policy="",
+    aligned_evidence: Mapping[str, Any] | None = None,
 ) -> Path:
     """Persist frame[0] evidence from the final, already selected trajectory.
 
@@ -38,15 +40,24 @@ def capture_effective_first_frame(
     )
     manifest = output_dir / "effective_trajectory_reference.json"
     before = trajectory.stat()
-    digest = hashlib.sha256()
-    with trajectory.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
+    verified_evidence = (
+        aligned_evidence
+        if isinstance(aligned_evidence, Mapping)
+        and str(aligned_evidence.get("role")) == "aligned"
+        and Path(str(aligned_evidence.get("path"))).resolve() == trajectory
+        and aligned_evidence.get("sha256")
+        and aligned_evidence.get("frame_count") is not None
+        and len(aligned_evidence.get("actual_timestamps_ps") or ()) == int(aligned_evidence["frame_count"])
+        else None
+    )
+    trajectory_sha256 = exact_sha256(trajectory)
+    if verified_evidence is not None and trajectory_sha256 != verified_evidence["sha256"]:
+        verified_evidence = None
     trajectory_identity = effective_trajectory_identity(
         trajectory, requested_start_ps=requested_start_ps,
         requested_end_ps=requested_end_ps, frame_stride=frame_stride,
         pbc_policy=pbc_policy, fit_policy=fit_policy,
-        trajectory_sha256=digest.hexdigest(),
+        trajectory_sha256=trajectory_sha256,
     )
     # Cache hard gate: a reference is reused only when the identity recomputed
     # from the current inputs matches the recorded one *and* the stored artifact
@@ -76,7 +87,14 @@ def capture_effective_first_frame(
         first_time = float(first.time)
         positions = np.asarray(first.positions, dtype=np.float32).copy()
         box = None if first.dimensions is None else np.asarray(first.dimensions).copy()
-        last_time = float(reader[count - 1].time)
+        if verified_evidence is not None and int(verified_evidence["frame_count"]) == count:
+            recorded_times = verified_evidence["actual_timestamps_ps"]
+            if float(recorded_times[0]) == first_time:
+                last_time = float(recorded_times[-1])
+            else:
+                last_time = float(reader[count - 1].time)
+        else:
+            last_time = float(reader[count - 1].time)
     finally:
         reader.close()
     if not np.isfinite(positions).all() or not math.isfinite(first_time) or not math.isfinite(last_time):
@@ -85,7 +103,7 @@ def capture_effective_first_frame(
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValidationError("RMSD_REFERENCE_IDENTITY_MISMATCH: trajectory changed during reference capture")
     identity = dict(
-        trajectory_sha256=digest.hexdigest(), requested_start_ps=requested_start_ps,
+        trajectory_sha256=trajectory_sha256, requested_start_ps=requested_start_ps,
         requested_end_ps=requested_end_ps, frame_stride=frame_stride,
         pbc_policy=pbc_policy, fit_policy=fit_policy,
         serialization="numpy-float32-angstrom-v1")
@@ -286,6 +304,35 @@ def read_actual_sampling_evidence(
     )
 
 
+def actual_sampling_from_role_evidence(
+    trajectory: Path,
+    role_evidence: Mapping[str, Any] | None,
+    *,
+    expected_dt_ps: float | None = None,
+    expected_stride: int | None = None,
+) -> ActualSamplingEvidence:
+    """Reuse a verified full aligned time axis, or read the artifact normally."""
+    record = role_evidence if isinstance(role_evidence, Mapping) else {}
+    values = record.get("actual_timestamps_ps")
+    if (
+        isinstance(values, (list, tuple))
+        and record.get("frame_count") is not None
+        and len(values) == int(record["frame_count"])
+        and str(record.get("role")) == "aligned"
+        and record.get("sha256")
+        and Path(str(record.get("path"))).resolve() == Path(trajectory).resolve()
+        and exact_sha256(Path(trajectory)) == str(record["sha256"])
+    ):
+        return sampling_evidence_from_timestamps(
+            values, expected_dt_ps=expected_dt_ps,
+            expected_stride=expected_stride,
+        )
+    return read_actual_sampling_evidence(
+        trajectory, expected_dt_ps=expected_dt_ps,
+        expected_stride=expected_stride,
+    )
+
+
 def _trajectory_role_evidence(
     path: Path,
     *,
@@ -296,14 +343,10 @@ def _trajectory_role_evidence(
 ) -> dict[str, Any]:
     """Bind one materialized role to its source and observed frame metadata."""
 
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
     evidence: dict[str, Any] = {
         "role": role,
         "path": str(path),
-        "sha256": digest.hexdigest(),
+        "sha256": exact_sha256(Path(path)),
         "source_sha256": source_sha256,
         "parent_role": parent_role,
         "parent_sha256": parent_sha256,
@@ -365,29 +408,23 @@ def multichain_geometry_anchor_evidence(
         role_path = Path(str(role.get("path") or "")).resolve()
         if role_path != geometry or not geometry.is_file() or not clustered.is_file():
             return None
-        digest = hashlib.sha256()
-        with geometry.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        if digest.hexdigest() != str(role.get("sha256") or ""):
+        geometry_sha256 = exact_sha256(geometry)
+        if geometry_sha256 != str(role.get("sha256") or ""):
             return None
-        clustered_digest = hashlib.sha256()
-        with clustered.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                clustered_digest.update(block)
+        clustered_sha256 = exact_sha256(clustered)
     except (OSError, ValueError, TypeError):
         return None
     return {
         "status": "VALID",
         "trajectory_role": "geometry",
         "path": str(geometry),
-        "sha256": digest.hexdigest(),
+        "sha256": geometry_sha256,
         "receptor_coherent": True,
         "multimer_mode": True,
         "aggregate_group": str(processed.get("aggregate_group") or "Multimer_Aggregate"),
         "pbc_pipeline": MULTIMER_PBC_PIPELINE,
         "clustered_path": str(clustered),
-        "clustered_sha256": clustered_digest.hexdigest(),
+        "clustered_sha256": clustered_sha256,
     }
 
 
@@ -583,15 +620,12 @@ def preprocess_trajectory(
         cwd=output_dir, stdin=f"{groups['System']}\n",
         required_inputs=[fit_reference, fitted, index], expected_outputs=[reference],
     )
-    source_digest = hashlib.sha256()
-    with Path(xtc).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            source_digest.update(block)
+    source_sha256 = exact_sha256(Path(xtc))
     geometry_evidence = _trajectory_role_evidence(
-        centered, role="geometry", source_sha256=source_digest.hexdigest(),
+        centered, role="geometry", source_sha256=source_sha256,
     )
     aligned_evidence = _trajectory_role_evidence(
-        fitted, role="aligned", source_sha256=source_digest.hexdigest(),
+        fitted, role="aligned", source_sha256=source_sha256,
         parent_role="geometry", parent_sha256=geometry_evidence["sha256"],
     )
     result = {
@@ -630,7 +664,8 @@ def preprocess_trajectory(
             frame_stride=reconstruction_stride,
             pbc_policy=MultimerTrajectoryPolicy().pipeline if multimer_mode else (
                 MonomerTrajectoryPolicy().pipeline if nojump_enabled else "whole -> mol-center"),
-            fit_policy=f"rot+trans; group_index={fit_group}")
+            fit_policy=f"rot+trans; group_index={fit_group}",
+            aligned_evidence=aligned_evidence)
     if multimer_mode:
         result["whole"] = whole
         result["clustered"] = clustered
@@ -1093,20 +1128,34 @@ def prepare_heavy_analysis_trajectory(
     estimated_frames: int | None,
     max_frames: int = 0,
     sampling_mode: str = "auto",
+    source_interval_frames: int | None = None,
+    planned_stride: int | None = None,
 ) -> dict[str, object]:
     """Create one shared uniformly sampled trajectory for heavy analyses.
 
-    PCA, clustering, DCCM and residue matrices all cover the complete selected
-    time window but do not each rescan thousands of nearly adjacent frames.
+    PCA, clustering and DCCM cover the complete selected time window using
+    this downstream materialization.  Residue ``mdmat`` remains on Geometry.
     A limit of zero keeps every preprocessed frame for the explicit full-frame
     precision profile.
     """
     if sampling_mode not in {"auto", "full", "capped"}:
         raise ValueError("sampling_mode must be auto, full, or capped")
-    total = None if estimated_frames is None else max(0, int(estimated_frames))
+    # The sampling plan owns the stride.  ``estimated_frames`` is retained for
+    # older direct callers; it must never stand in for the source interval count
+    # when a canonical plan is supplied.
+    source_count = source_interval_frames if source_interval_frames is not None else estimated_frames
+    total = None if source_count is None else max(0, int(source_count))
     requested_limit = max(0, int(max_frames))
     limit = 0 if sampling_mode == "full" else requested_limit
-    if limit == 0 or total is None or total <= limit:
+    if planned_stride is not None and int(planned_stride) < 1:
+        raise ValueError("planned stride must be positive")
+    stride = (
+        int(planned_stride) if planned_stride is not None else
+        max(1, math.ceil(total / limit)) if limit and total is not None else 1
+    )
+    if limit and total is not None and math.ceil(total / stride) > limit:
+        raise ValueError("planned stride does not realize requested frame cap")
+    if limit == 0 or total is None or stride == 1:
         return {
             "trajectory": fitted,
             "frame_stride": 1,
@@ -1115,10 +1164,9 @@ def prepare_heavy_analysis_trajectory(
             "max_frames": limit,
             "requested_max_frames": requested_limit,
             "sampling_mode": sampling_mode,
-            "sampling_policy": "full" if limit == 0 else "capped",
+            "sampling_policy": "full",
             "shared": False,
         }
-    stride = max(1, math.ceil(total / limit))
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / "heavy_uniform.xtc"
     runner.run(
@@ -1140,6 +1188,33 @@ def prepare_heavy_analysis_trajectory(
         "sampling_policy": "capped",
         "shared": True,
     }
+
+
+def validate_heavy_sampling_cap(
+    heavy_sampling: Mapping[str, object], actual_sampling: Mapping[str, object],
+) -> None:
+    """Require measured frames for a sampled artifact and reject any cap overrun."""
+
+    limit = int(heavy_sampling.get("max_frames") or 0)
+    if limit <= 0:
+        return
+    raw_count = actual_sampling.get("frame_count")
+    try:
+        count = None if raw_count is None else int(raw_count)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(
+            "SAMPLING_EVIDENCE_UNAVAILABLE: materialized heavy frame count is invalid"
+        ) from exc
+    if count is None or count < 1:
+        raise ValidationError(
+            "SAMPLING_EVIDENCE_UNAVAILABLE: requested heavy-analysis frame limit "
+            "cannot be verified from a materialized frame count"
+        )
+    if count is not None and count > limit:
+        raise ValidationError(
+            "SAMPLING_CAP_NOT_REALIZED: materialized heavy trajectory has "
+            f"{count} frames, exceeding the requested cap of {limit}"
+        )
 
 
 def prepare_full_viewer_trajectory(

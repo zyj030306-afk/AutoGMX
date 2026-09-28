@@ -75,14 +75,17 @@ def test_full_file_hash_including_middle_and_tail(tmp_path):
 def test_hash_reads_one_mib_chunks(tmp_path, monkeypatch):
     import io
     sizes = []
+    payload = b"x" * (1024 * 1024 + 1)
+    path = tmp_path / "file"
+    path.write_bytes(payload)
 
     class RecordingFile(io.BytesIO):
         def read(self, size=-1):
             sizes.append(size)
             return super().read(size)
 
-    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: RecordingFile(b"x" * (1024 * 1024 + 1)))
-    assert hash_file_sha256(tmp_path / "file") == hashlib.sha256(b"x" * (1024 * 1024 + 1)).hexdigest()
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: RecordingFile(payload))
+    assert hash_file_sha256(path) == hashlib.sha256(payload).hexdigest()
     assert sizes == [1024 * 1024] * 3
 
 

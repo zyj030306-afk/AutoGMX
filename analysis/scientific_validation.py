@@ -8,10 +8,14 @@ result to decide whether the ordinary numerical result is interpretable.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+import copy
+import hashlib
 import math
 import json
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .result_model import AnalysisStatus
 from .scientific_identity import SASA_IMAGE_POLICY_ID
@@ -44,6 +48,16 @@ class ScientificValidationResult:
         }
 
 
+@dataclass(frozen=True)
+class SASAPrevalidatedGeometry:
+    """Runtime-only proof handoff; output membership is not a cache entry."""
+
+    spatial_key: tuple[Any, ...]
+    observable_digest: str
+    output_membership: tuple[int, ...]
+    result: ScientificValidationResult
+
+
 def _pass(message: str, **details: Any) -> ScientificValidationResult:
     return ScientificValidationResult(AnalysisStatus.SUCCESS, "VALIDATION_PASS", message, details)
 
@@ -58,6 +72,375 @@ def _invalid(code: str, message: str, **details: Any) -> ScientificValidationRes
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
+
+
+class SASASpatialValidationMemo:
+    """One run's validated materialized spatial artifacts, not output verdicts."""
+
+    def __init__(self) -> None:
+        self._results: dict[tuple[Any, ...], ScientificValidationResult] = {}
+        self._frame_results: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._common_geometry_results: dict[tuple[Any, ...], ScientificValidationResult] = {}
+        self.requests = 0
+        self.actual_runs = 0
+        self.cache_hits = 0
+        self.frame_evidence_requests = 0
+        self.frame_evidence_actual_runs = 0
+        self.frame_evidence_cache_hits = 0
+        self.common_geometry_requests = 0
+        self.common_geometry_actual_runs = 0
+        self.common_geometry_cache_hits = 0
+
+    @staticmethod
+    def _spatial_key(
+        spatial: Mapping[str, Any], *, cancel_check: Callable[[], None] | None = None,
+        hash_progress: Callable[[int, int], None] | None = None,
+    ) -> tuple[Any, ...] | None:
+        """Build a key from exact files and compact, writer-provided evidence.
+
+        Per-frame coordinates, image diagnostics and timestamps are deliberately
+        represented by the writer's frame-mapping digest rather than serialized
+        again for every SASA output.  Older or incomplete evidence fails closed
+        to uncached validation.
+        """
+        from pathlib import Path
+        from .periodic_assembly import surface_membership_hash
+        from workflow.file_identity import exact_sha256
+
+        continuity = _mapping(spatial.get("continuity_validation"))
+        frame_mapping_sha256 = str(continuity.get("frame_mapping_sha256") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", frame_mapping_sha256) is None:
+            return None
+        frame_evidence = spatial.get("frame_evidence")
+        if not isinstance(frame_evidence, Sequence) or isinstance(frame_evidence, (str, bytes)):
+            return None
+        mapping_digest = hashlib.sha256()
+        encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+        for chunk_number, chunk in enumerate(encoder.iterencode(frame_evidence)):
+            if cancel_check is not None and chunk_number % 4096 == 0:
+                cancel_check()
+            mapping_digest.update(chunk.encode("utf-8"))
+        if mapping_digest.hexdigest() != frame_mapping_sha256:
+            return None
+
+        surface_members = spatial.get("surface_atom_indices")
+        if not isinstance(surface_members, Sequence) or isinstance(surface_members, (str, bytes)):
+            return None
+        surface_indices = [int(index) for index in surface_members]
+        surface_membership_sha256 = str(spatial.get("membership_sha256") or "")
+        if (
+            not surface_indices or len(surface_indices) != len(set(surface_indices))
+            or any(index < 1 for index in surface_indices)
+            or len(surface_indices) != int(spatial.get("surface_atom_count") or 0)
+            or surface_membership_hash(surface_indices) != surface_membership_sha256
+        ):
+            return None
+
+        time_evidence = _mapping(spatial.get("time_evidence"))
+        timestamps = time_evidence.get("timestamps_ps")
+        if not isinstance(timestamps, Sequence) or isinstance(timestamps, (str, bytes)):
+            return None
+        if len(timestamps) != int(time_evidence.get("frame_count") or 0):
+            return None
+        timestamp_digest = hashlib.sha256()
+        for chunk_number, chunk in enumerate(encoder.iterencode(timestamps)):
+            if cancel_check is not None and chunk_number % 4096 == 0:
+                cancel_check()
+            timestamp_digest.update(chunk.encode("utf-8"))
+
+        paths = tuple(
+            Path(str(spatial.get(name) or ""))
+            for name in ("path", "source_path", "topology_path")
+        )
+        if not all(path.is_file() for path in paths):
+            return None
+
+        identities = []
+        for path in paths:
+            resolved = path.resolve()
+            before = resolved.stat()
+            digest = exact_sha256(
+                resolved, cancel_check=cancel_check,
+                progress_callback=hash_progress,
+            )
+            after = resolved.stat()
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+            ):
+                return None
+            identities.append((
+                str(resolved), int(after.st_dev), int(after.st_ino),
+                int(after.st_size), int(after.st_mtime_ns),
+                int(after.st_ctime_ns), digest,
+            ))
+
+        def membership_records(value: Any) -> tuple[tuple[Any, ...], ...]:
+            if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+                raise TypeError("SASA component membership evidence is incomplete")
+            records = []
+            for item in value:
+                if not isinstance(item, Mapping):
+                    raise TypeError("SASA component membership evidence is malformed")
+                digest = str(item.get("membership_sha256") or "")
+                if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                    raise ValueError("SASA component membership digest is missing")
+                raw_indices = item.get("atom_indices")
+                if not isinstance(raw_indices, Sequence) or isinstance(raw_indices, (str, bytes)):
+                    raise TypeError("SASA component atom indices are missing")
+                indices = [int(index) for index in raw_indices]
+                if (
+                    not indices or len(indices) != len(set(indices))
+                    or any(index < 1 for index in indices)
+                    or len(indices) != int(item.get("atom_count") or 0)
+                    or surface_membership_hash(indices) != digest
+                ):
+                    raise ValueError("SASA component membership differs from its digest")
+                records.append((
+                    str(item.get("component_id") or ""),
+                    str(item.get("role") or ""),
+                    int(item.get("atom_count") or 0), digest,
+                    tuple(int(index) for index in (item.get("representative_atom_indices") or ())),
+                ))
+            return tuple(records)
+
+        if re.fullmatch(r"[0-9a-f]{64}", surface_membership_sha256) is None:
+            return None
+
+        topology_validation = _mapping(spatial.get("component_topology_validation"))
+        topology_evidence = _mapping(topology_validation.get("topology_evidence"))
+        definition = {
+            "trajectory_role": spatial.get("trajectory_role"),
+            "parent_role": spatial.get("parent_role"),
+            "parent_sha256": spatial.get("parent_sha256"),
+            "fitting_applied": spatial.get("fitting_applied"),
+            "box_preserved": spatial.get("box_preserved"),
+            "atom_order_preserved": spatial.get("atom_order_preserved"),
+            "policy": spatial.get("policy"),
+            "image_policy_id": spatial.get("image_policy_id"),
+            "mapping_description": spatial.get("mapping_description"),
+            "component_image_reference": spatial.get("component_image_reference"),
+            "assembly_policy": tuple(
+                (name, _mapping(spatial.get("assembly_policy")).get(name))
+                for name in ("status", "policy", "code")
+            ),
+            "compactness_validation_policy": spatial.get("compactness_validation_policy"),
+            "membership_sha256": surface_membership_sha256,
+            "surface_atom_count": int(spatial.get("surface_atom_count") or 0),
+            "anchor_components": membership_records(spatial.get("anchor_components")),
+            "components": membership_records(spatial.get("components")),
+            "component_atom_counts": tuple(sorted(
+                (str(name), int(count))
+                for name, count in _mapping(spatial.get("component_atom_counts")).items()
+            )),
+            "component_topology_validation": (
+                topology_validation.get("status"),
+                topology_validation.get("code"),
+                topology_validation.get("allows_scientific_interpretation"),
+                tuple(sorted(
+                    (str(name), _mapping(item).get("translation_coherent"))
+                    for name, item in topology_evidence.items()
+                )),
+            ),
+            "atom_count": int(spatial.get("atom_count") or 0),
+            "atom_identity_sha256": spatial.get("atom_identity_sha256"),
+            "atom_order_sha256": spatial.get("atom_order_sha256"),
+            "source_frame_count": int(spatial.get("source_frame_count") or 0),
+            "frame_evidence_count": len(spatial.get("frame_evidence") or ()),
+            "time_evidence": tuple(
+                (name, _mapping(spatial.get("time_evidence")).get(name))
+                for name in ("status", "frame_count", "time_axis_status", "median_dt_ps")
+            ),
+            "timestamps_sha256": timestamp_digest.hexdigest(),
+            "continuity_validation": (
+                continuity.get("status"), continuity.get("code"),
+                continuity.get("allows_scientific_interpretation"),
+                bool(continuity.get("ambiguous_frames")), frame_mapping_sha256,
+            ),
+            "geometry_validation_status": spatial.get("geometry_validation_status"),
+            "internal_geometry_status": spatial.get("internal_geometry_status"),
+            "temporal_status": spatial.get("temporal_status"),
+            "temporal_validation": tuple(
+                (name, _mapping(spatial.get("temporal_validation")).get(name))
+                for name in ("status", "code", "allows_scientific_interpretation")
+            ),
+            "recorded_file_identity": (
+                spatial.get("sha256"), spatial.get("source_sha256"),
+                spatial.get("topology_sha256"), spatial.get("file_mtime_ns"),
+            ),
+        }
+        encoded = json.dumps(
+            definition, sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+        return (hashlib.sha256(encoded).hexdigest(), tuple(identities))
+
+    def validate_common_geometry(
+        self,
+        evidence: Mapping[str, Any],
+        compute: Callable[[], ScientificValidationResult],
+        *,
+        runtime_context: Any = None,
+    ) -> ScientificValidationResult:
+        """Reuse only the completed common spatial verdict, never output binding."""
+        self.common_geometry_requests += 1
+        parameters = _mapping(evidence.get("parameters")) or evidence
+        spatial = _mapping(parameters.get("sasa_spatial_definition"))
+        try:
+            spatial_key = self._spatial_key(
+                spatial, cancel_check=(
+                    runtime_context.check_cancelled if runtime_context is not None else None
+                ),
+                hash_progress=(
+                    lambda current, total: runtime_context.report(
+                        "校验文件 SHA-256", current, total,
+                    ) if runtime_context is not None else None
+                ),
+            )
+        except (OSError, TypeError, ValueError):
+            spatial_key = None
+        key = (
+            spatial_key,
+            str(parameters.get("trajectory_parent_sha256") or ""),
+            "sasa-common-geometry-v14.3",
+        ) if spatial_key is not None else None
+        if key is not None and key in self._common_geometry_results:
+            if runtime_context is not None:
+                runtime_context.check_cancelled()
+                runtime_context.report("复用已完成的 SASA 科学验证", 1, 1, force=True)
+            self.common_geometry_cache_hits += 1
+            return copy.deepcopy(self._common_geometry_results[key])
+        self.common_geometry_actual_runs += 1
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+            runtime_context.report("科学验证", 0, 1, force=True)
+        result = compute()
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+        if key is not None:
+            self._common_geometry_results[key] = copy.deepcopy(result)
+        return result
+
+    def validate_frame_evidence(
+        self, spatial: Mapping[str, Any], *, runtime_context: Any = None,
+    ) -> dict[str, Any]:
+        self.frame_evidence_requests += 1
+        try:
+            key = self._spatial_key(
+                spatial, cancel_check=(
+                    runtime_context.check_cancelled if runtime_context is not None else None
+                ),
+                hash_progress=(
+                    lambda current, total: runtime_context.report(
+                        "校验文件 SHA-256", current, total,
+                    ) if runtime_context is not None else None
+                ),
+            )
+        except (OSError, TypeError, ValueError):
+            key = None
+        if key is not None and key in self._frame_results:
+            if runtime_context is not None:
+                runtime_context.check_cancelled()
+            self.frame_evidence_cache_hits += 1
+            return copy.deepcopy(self._frame_results[key])
+        self.frame_evidence_actual_runs += 1
+        from .periodic_assembly import validate_sasa_frame_evidence
+
+        result = (
+            validate_sasa_frame_evidence(spatial, runtime_context=runtime_context)
+            if runtime_context is not None else validate_sasa_frame_evidence(spatial)
+        )
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+        if key is not None and result.get("status") == "VALID":
+            self._frame_results[key] = copy.deepcopy(result)
+        return result
+
+    def validate(
+        self, evidence: Mapping[str, Any], *, runtime_context: Any = None,
+    ) -> ScientificValidationResult:
+        self.requests += 1
+        parameters = _mapping(evidence.get("parameters")) or evidence
+        spatial = _mapping(parameters.get("sasa_assembly") or parameters.get("sasa_spatial_definition"))
+        try:
+            key = self._spatial_key(
+                spatial,
+                cancel_check=(
+                    runtime_context.check_cancelled if runtime_context is not None else None
+                ),
+                hash_progress=(
+                    lambda current, total: runtime_context.report(
+                        "校验文件 SHA-256", current, total,
+                    ) if runtime_context is not None else None
+                ),
+            )
+        except (OSError, TypeError, ValueError):
+            key = None
+        if key is not None and key in self._results:
+            if runtime_context is not None:
+                runtime_context.check_cancelled()
+            self.cache_hits += 1
+            return copy.deepcopy(self._results[key])
+        self.actual_runs += 1
+        validator = SASASurfaceCompactnessValidator()
+        result = (
+            validator.validate(evidence, runtime_context=runtime_context)
+            if runtime_context is not None else validator.validate(evidence)
+        )
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+        if key is not None:
+            self._results[key] = copy.deepcopy(result)
+        return result
+
+
+_SASA_MEMO: ContextVar[SASASpatialValidationMemo | None] = ContextVar(
+    "autogmx_sasa_spatial_validation_memo", default=None,
+)
+
+
+@contextmanager
+def sasa_spatial_validation_scope():
+    memo = SASASpatialValidationMemo()
+    token = _SASA_MEMO.set(memo)
+    try:
+        yield memo
+    finally:
+        _SASA_MEMO.reset(token)
+
+
+def current_sasa_spatial_memo() -> SASASpatialValidationMemo | None:
+    return _SASA_MEMO.get()
+
+
+def _validate_sasa_compactness(
+    evidence: Mapping[str, Any], *, runtime_context: Any = None,
+) -> ScientificValidationResult:
+    memo = current_sasa_spatial_memo()
+    return (
+        memo.validate(evidence, runtime_context=runtime_context)
+        if memo is not None
+        else (
+            SASASurfaceCompactnessValidator().validate(
+                evidence, runtime_context=runtime_context,
+            )
+            if runtime_context is not None else
+            SASASurfaceCompactnessValidator().validate(evidence)
+        )
+    )
+
+
+def _validate_sasa_frame_evidence(
+    spatial: Mapping[str, Any], *, runtime_context: Any = None,
+) -> dict[str, Any]:
+    memo = current_sasa_spatial_memo()
+    if memo is not None:
+        return memo.validate_frame_evidence(spatial, runtime_context=runtime_context)
+    from .periodic_assembly import validate_sasa_frame_evidence
+
+    return (
+        validate_sasa_frame_evidence(spatial, runtime_context=runtime_context)
+        if runtime_context is not None else validate_sasa_frame_evidence(spatial)
+    )
 
 
 def _version_year(value: Any) -> int | None:
@@ -530,10 +913,220 @@ class ComponentWholeValidator:
         )
 
 
+def validate_component_whole_batch(
+    evidence_rows: Sequence[Mapping[str, Any]],
+    *, telemetry: dict[str, int] | None = None,
+) -> list[ScientificValidationResult]:
+    """Validate independent components in one compatible Geometry pass."""
+    from pathlib import Path
+    from workflow.system_builder import read_index_atom_groups
+    from .periodic_assembly import (
+        COMPONENT_WHOLE_POLICY_VERSION, _minimum_image,
+        validate_sasa_component_topology,
+    )
+
+    rows = list(evidence_rows)
+    if telemetry is not None:
+        telemetry["component_whole_requested_components"] = (
+            telemetry.get("component_whole_requested_components", 0) + len(rows)
+        )
+    if len(rows) < 2:
+        return [ComponentWholeValidator().validate(item) for item in rows]
+    parameters = [_mapping(item.get("parameters")) or item for item in rows]
+    locations = [
+        tuple(str(Path(str(item.get(key) or "")).resolve()) for key in (
+            "index_path", "topology_path", "trajectory_path",
+        ))
+        for item in parameters
+    ]
+    if len(set(locations)) != 1:
+        return [ComponentWholeValidator().validate(item) for item in rows]
+    index_path, topology_path, trajectory_path = map(Path, locations[0])
+    results: list[ScientificValidationResult | None] = [None] * len(rows)
+    states: list[dict[str, Any] | None] = [None] * len(rows)
+    for position, item in enumerate(parameters):
+        if item.get("trajectory_role") != "geometry":
+            results[position] = _invalid(
+                "COMPONENT_WHOLE_TRAJECTORY_INVALID",
+                "Isolated component validation requires GeometryAnalysisTrajectory",
+            )
+    if not all(path.is_file() for path in (index_path, topology_path, trajectory_path)):
+        return [
+            value or _invalid("COMPONENT_WHOLE_EVIDENCE_MISSING",
+                              "Component selection, NDX, topology, or geometry trajectory is unavailable")
+            for value in results
+        ]
+    try:
+        groups = read_index_atom_groups(index_path)
+    except (OSError, TypeError, ValueError) as exc:
+        return [
+            value or _invalid("COMPONENT_MEMBERSHIP_INVALID",
+                              "Component NDX membership cannot be read", error=str(exc))
+            for value in results
+        ]
+    try:
+        import MDAnalysis as mda
+        import numpy as np
+
+        universe = mda.Universe(str(topology_path), str(trajectory_path))
+        if telemetry is not None:
+            telemetry["component_whole_geometry_passes"] = (
+                telemetry.get("component_whole_geometry_passes", 0) + 1
+            )
+        try:
+            for position, item in enumerate(parameters):
+                if results[position] is not None:
+                    continue
+                selection = str(item.get("selection") or item.get("output_selection") or "")
+                actual = [int(value) for value in (groups.get(selection) or ())]
+                claimed = [int(value) for value in (
+                    item.get("atom_indices") or item.get("output_atom_indices") or ()
+                )]
+                if not selection or not actual or len(actual) != len(set(actual)) or (claimed and actual != claimed):
+                    results[position] = _invalid(
+                        "COMPONENT_MEMBERSHIP_INVALID",
+                        "Actual one-based NDX membership is empty, duplicated, or differs from provenance",
+                        selection=selection, actual_atom_indices=actual,
+                        claimed_atom_indices=claimed,
+                    )
+                    continue
+                topology = validate_sasa_component_topology(
+                    topology_path, anchor_components=(),
+                    components=({"component_id": selection, "role": "isolated_component",
+                                 "atom_indices": actual},), universe=universe,
+                )
+                if topology.get("status") != "VALID":
+                    results[position] = _invalid(
+                        "COMPONENT_NOT_WHOLE",
+                        str(topology.get("reason") or "Selected component is not one topology-coherent unit"),
+                        topology_validation=dict(topology),
+                    )
+                    continue
+                indices = np.asarray(actual, dtype=np.int64) - 1
+                if np.any(indices < 0) or np.any(indices >= universe.atoms.n_atoms):
+                    results[position] = _invalid(
+                        "COMPONENT_MEMBERSHIP_INVALID",
+                        "Component NDX membership is outside the topology atom range",
+                    )
+                    continue
+                selected = {int(value) for value in indices}
+                residue_members = {
+                    int(atom.index)
+                    for residue in universe.atoms[indices].residues
+                    for atom in residue.atoms
+                }
+                missing_residue_atoms = sorted(residue_members - selected)
+                bonded_outside: set[int] = set()
+                try:
+                    for bond in universe.bonds:
+                        left, right = (int(atom.index) for atom in bond.atoms)
+                        if left in selected and right not in selected:
+                            bonded_outside.add(right)
+                        if right in selected and left not in selected:
+                            bonded_outside.add(left)
+                except Exception:
+                    bonded_outside = set()
+                if missing_residue_atoms or bonded_outside:
+                    results[position] = _invalid(
+                        "COMPONENT_SELECTION_INCOMPLETE",
+                        "Selected NDX group does not cover the whole intended topology residue/component",
+                        missing_one_based_atom_indices=[
+                            value + 1 for value in sorted(set(missing_residue_atoms) | bonded_outside)
+                        ],
+                        selected_one_based_atom_indices=actual,
+                    )
+                    continue
+                states[position] = dict(
+                    selection=selection, actual=actual, topology=topology,
+                    indices=indices, ambiguous_frames=set(),
+                )
+            frames = 0
+            for timestep in universe.trajectory:
+                frames += 1
+                all_coordinates = np.asarray(universe.atoms.positions, dtype=np.float64)
+                cell = None
+                for position, state in enumerate(states):
+                    if state is None or results[position] is not None:
+                        continue
+                    indices = state["indices"]
+                    coordinates = all_coordinates[indices]
+                    if not np.all(np.isfinite(coordinates)):
+                        results[position] = _invalid(
+                            "COMPONENT_COORDINATES_NONFINITE",
+                            "Selected component has non-finite geometry coordinates", frame=frames - 1,
+                        )
+                        continue
+                    if len(indices) <= 1:
+                        continue
+                    if cell is None:
+                        cell = np.asarray(timestep.triclinic_dimensions, dtype=np.float64)
+                    if (
+                        cell.shape != (3, 3) or not np.all(np.isfinite(cell))
+                        or abs(float(np.linalg.det(cell))) <= np.finfo(float).tiny
+                    ):
+                        results[position] = _invalid(
+                            "COMPONENT_WHOLE_UNVERIFIABLE",
+                            "A finite non-singular box is required to verify component wholeness",
+                            frame=frames - 1,
+                        )
+                        continue
+                    displacement = coordinates[1:] - coordinates[0]
+                    tolerance = np.finfo(np.float32).eps * max(
+                        1.0, float(np.max(np.abs(cell))),
+                    ) * 128.0
+                    for delta in displacement:
+                        nearest, _shift, tie = _minimum_image(delta, cell)
+                        if float(np.linalg.norm(delta)) > float(np.linalg.norm(nearest)) + tolerance:
+                            results[position] = _invalid(
+                                "COMPONENT_NOT_WHOLE",
+                                "Selected component is split across periodic images on GeometryAnalysisTrajectory",
+                                frame=frames - 1,
+                            )
+                            break
+                        if tie or not np.allclose(delta, nearest, rtol=0.0, atol=tolerance):
+                            state["ambiguous_frames"].add(frames - 1)
+            for position, state in enumerate(states):
+                if state is None or results[position] is not None:
+                    continue
+                if frames < 1:
+                    results[position] = _invalid(
+                        "COMPONENT_WHOLE_UNVERIFIABLE", "GeometryAnalysisTrajectory has no frames",
+                    )
+                elif state["ambiguous_frames"]:
+                    results[position] = _suspect(
+                        "COMPONENT_WHOLE_AMBIGUOUS",
+                        "Component wholeness has tied or precision-indistinguishable periodic images",
+                        ambiguous_frames=sorted(state["ambiguous_frames"]),
+                    )
+                else:
+                    results[position] = _pass(
+                        "Actual NDX membership, topology coherence, finite coordinates, and component wholeness are verified",
+                        selection=state["selection"], atom_indices=state["actual"],
+                        frame_count=frames, topology_validation=dict(state["topology"]),
+                        trajectory_role="geometry",
+                        definition_version=COMPONENT_WHOLE_POLICY_VERSION,
+                        index_path=str(index_path), topology_path=str(topology_path),
+                        trajectory_path=str(trajectory_path),
+                    )
+        finally:
+            universe.trajectory.close()
+    except Exception as exc:
+        for position, result in enumerate(results):
+            if result is None:
+                results[position] = _invalid(
+                    "COMPONENT_WHOLE_UNVERIFIABLE",
+                    "Component-whole geometry evidence could not be verified", error=str(exc),
+                )
+    return [item for item in results if item is not None]
+
+
 class SASASurfaceGeometryValidator:
     """Require a role-matched, un-fitted and membership-complete spatial surface."""
 
-    def validate(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+    def validate(
+        self, evidence: Mapping[str, Any] | None, *, binding_only: bool = False,
+        runtime_context: Any = None,
+    ) -> ScientificValidationResult:
         data = _mapping(evidence)
         parameters = _mapping(data.get("parameters")) or data
         trajectory_policy = _mapping(data.get("trajectory_policy"))
@@ -610,8 +1203,24 @@ class SASASurfaceGeometryValidator:
                 spatial_path=str(spatial_path), command_path=str(command_path or ""),
                 provenance_path=str(parameter_path or ""), role_path=str(role_path or ""),
             )
-        from .provenance import hash_file_sha256
-        actual_sha256 = hash_file_sha256(spatial_path)
+        from workflow.file_identity import exact_sha256
+        cancel_check = (
+            runtime_context.check_cancelled if runtime_context is not None else None
+        )
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+            runtime_context.report(
+                "核对轨迹文件 SHA-256", 0, spatial_path.stat().st_size,
+                force=True,
+            )
+        actual_sha256 = exact_sha256(
+            spatial_path, cancel_check=cancel_check,
+            progress_callback=(
+                lambda current, total: runtime_context.report(
+                    "核对轨迹文件 SHA-256", current, total,
+                ) if runtime_context is not None else None
+            ),
+        )
         if (
             not spatial.get("sha256")
             or spatial.get("sha256") != actual_sha256
@@ -634,52 +1243,120 @@ class SASASurfaceGeometryValidator:
                 "SASA_SURFACE_SPATIAL_IDENTITY_MISMATCH",
                 "SASA spatial assembly membership differs from the canonical surface",
             )
-        component_counts = _mapping(spatial.get("component_atom_counts"))
-        if (
-            not component_counts
-            or sum(int(value) for value in component_counts.values())
-            != int(spatial.get("surface_atom_count") or -1)
-        ):
-            return _invalid(
-                "SASA_SURFACE_GEOMETRY_INVALID",
-                "SASA spatial components do not partition the canonical surface",
-            )
-        from .periodic_assembly import validate_sasa_frame_evidence
-        diagnostics = validate_sasa_frame_evidence(spatial)
-        continuity = _mapping(spatial.get("continuity_validation"))
-        if diagnostics.get("status") != "VALID":
-            return _invalid(
-                "SASA_SURFACE_PBC_SPLIT",
-                "SASA surface spatial frame evidence is invalid or ambiguous",
-                continuity=continuity, diagnostics=dict(diagnostics),
-            )
-        internal = str(spatial.get("internal_geometry_status") or "")
-        if internal != "VALID":
-            return _invalid(
-                "SASA_COMPONENT_INTERNAL_GEOMETRY_CHANGED",
-                "SASA assembly changed a component's internal geometry",
-            )
-        compactness = SASASurfaceCompactnessValidator().validate({
-            "analysis": "sasa", "parameters": {
-                **parameters, "sasa_assembly": spatial,
-            },
-        })
-        if compactness.status is not AnalysisStatus.SUCCESS:
-            if compactness.code == "SASA_COMPONENT_NOT_TRANSLATION_COHERENT":
+        if binding_only:
+            return _pass("SASA command, role and canonical surface binding are verified")
+
+        def compute_common() -> ScientificValidationResult:
+            component_counts = _mapping(spatial.get("component_atom_counts"))
+            if (
+                not component_counts
+                or sum(int(value) for value in component_counts.values())
+                != int(spatial.get("surface_atom_count") or -1)
+            ):
                 return _invalid(
-                    compactness.code,
-                    compactness.message,
+                    "SASA_SURFACE_GEOMETRY_INVALID",
+                    "SASA spatial components do not partition the canonical surface",
+                )
+            diagnostics = _validate_sasa_frame_evidence(
+                spatial, runtime_context=runtime_context,
+            )
+            continuity = _mapping(spatial.get("continuity_validation"))
+            if diagnostics.get("status") != "VALID":
+                return _invalid(
+                    "SASA_SURFACE_PBC_SPLIT",
+                    "SASA surface spatial frame evidence is invalid or ambiguous",
+                    continuity=continuity, diagnostics=dict(diagnostics),
+                )
+            internal = str(spatial.get("internal_geometry_status") or "")
+            if internal != "VALID":
+                return _invalid(
+                    "SASA_COMPONENT_INTERNAL_GEOMETRY_CHANGED",
+                    "SASA assembly changed a component's internal geometry",
+                )
+            compactness = _validate_sasa_compactness({
+                "analysis": "sasa", "parameters": {
+                    **parameters, "sasa_assembly": spatial,
+                },
+            }, runtime_context=runtime_context)
+            if compactness.status is not AnalysisStatus.SUCCESS:
+                if compactness.code == "SASA_COMPONENT_NOT_TRANSLATION_COHERENT":
+                    return _invalid(
+                        compactness.code,
+                        compactness.message,
+                        compactness=compactness.to_dict(),
+                    )
+                return _invalid(
+                    "SASA_SURFACE_GEOMETRY_INVALID",
+                    "SASA final coordinates are not compactly assembled or do not match image evidence",
                     compactness=compactness.to_dict(),
                 )
-            return _invalid(
-                "SASA_SURFACE_GEOMETRY_INVALID",
-                "SASA final coordinates are not compactly assembled or do not match image evidence",
-                compactness=compactness.to_dict(),
+            return _pass("SASA surface membership and per-frame periodic assembly are verified")
+
+        memo = current_sasa_spatial_memo()
+        return (
+            memo.validate_common_geometry(
+                data, compute_common, runtime_context=runtime_context,
             )
-        return _pass("SASA surface membership and per-frame periodic assembly are verified")
+            if memo is not None else compute_common()
+        )
+
+    def validate_binding(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+        return self.validate(evidence, binding_only=True)
 
 
-def _representative_contact_check(output: Any, component: Mapping[str, Any], anchor_indices: Any, box: Any) -> dict[str, Any]:
+def make_sasa_prevalidated_geometry(
+    evidence: Mapping[str, Any], result: ScientificValidationResult,
+) -> SASAPrevalidatedGeometry | None:
+    """Bind a completed SASA verdict to this spatial and output definition."""
+    parameters = _mapping(evidence.get("parameters"))
+    spatial = _mapping(parameters.get("sasa_spatial_definition"))
+    digest = str(parameters.get("observable_definition_digest") or "")
+    indices = parameters.get("output_atom_indices")
+    if not digest or not isinstance(indices, Sequence) or isinstance(indices, (str, bytes)):
+        return None
+    try:
+        key = SASASpatialValidationMemo._spatial_key(spatial)
+        membership = tuple(int(index) for index in indices)
+    except (OSError, TypeError, ValueError):
+        return None
+    if key is None:
+        return None
+    return SASAPrevalidatedGeometry(key, digest, membership, copy.deepcopy(result))
+
+
+def reuse_prevalidated_sasa_geometry(
+    evidence: Mapping[str, Any], token: SASAPrevalidatedGeometry | None,
+) -> ScientificValidationResult | None:
+    """Return a prior verdict only after fresh cheap identity/binding checks."""
+    if token is None:
+        return None
+    parameters = _mapping(evidence.get("parameters"))
+    spatial = _mapping(parameters.get("sasa_spatial_definition"))
+    try:
+        key = SASASpatialValidationMemo._spatial_key(spatial)
+        membership = tuple(int(index) for index in parameters.get("output_atom_indices", ()))
+    except (OSError, TypeError, ValueError):
+        return None
+    if (
+        key is None or key != token.spatial_key
+        or str(parameters.get("observable_definition_digest") or "") != token.observable_digest
+        or membership != token.output_membership
+    ):
+        return None
+    binding = SASASurfaceGeometryValidator().validate_binding(evidence)
+    return copy.deepcopy(token.result) if binding.status is AnalysisStatus.SUCCESS else binding
+
+
+def _representative_contact_check(
+    output: Any,
+    component: Mapping[str, Any],
+    anchor_indices: Any,
+    box: Any,
+    *,
+    positions: Any = None,
+    prepared: Mapping[str, Any] | None = None,
+    box_norm: float | None = None,
+) -> dict[str, Any]:
     """Compare actual atom contacts over exact lattice images, not COG distances.
 
     At most 8 component atoms and 128 evenly spaced heavy anchor atoms are
@@ -701,20 +1378,31 @@ def _representative_contact_check(output: Any, component: Mapping[str, Any], anc
                 heavy.append(index)
         return heavy or indices
 
-    members = [int(index) - 1 for index in component["atom_indices"]]
-    explicit = component.get("representative_atom_indices")
-    component_reps = [int(index) - 1 for index in explicit] if explicit else heavy_or_all(members)
-    if not component_reps or not set(component_reps) <= set(members):
-        raise ValueError("SASA representative atom metadata is outside its component or empty")
-    component_reps = component_reps[:8]
-    anchor_candidates = heavy_or_all([int(index) for index in anchor_indices])
-    anchor_reps = [anchor_candidates[index] for index in np.linspace(
-        0, len(anchor_candidates) - 1, min(128, len(anchor_candidates)), dtype=int,
-    )]
-    positions = np.asarray(output.atoms.positions, dtype=np.float64)
+    if prepared is not None:
+        component_reps = prepared["component_reps"]
+        anchor_candidates = prepared["anchor_candidates"]
+        anchor_reps = prepared["anchor_reps"]
+    else:
+        members = [int(index) - 1 for index in component["atom_indices"]]
+        explicit = component.get("representative_atom_indices")
+        component_reps = (
+            [int(index) - 1 for index in explicit] if explicit
+            else heavy_or_all(members)
+        )
+        if not component_reps or not set(component_reps) <= set(members):
+            raise ValueError("SASA representative atom metadata is outside its component or empty")
+        component_reps = component_reps[:8]
+        anchor_candidates = heavy_or_all([int(index) for index in anchor_indices])
+        anchor_reps = [anchor_candidates[index] for index in np.linspace(
+            0, len(anchor_candidates) - 1, min(128, len(anchor_candidates)), dtype=int,
+        )]
+    if positions is None:
+        positions = np.asarray(output.atoms.positions, dtype=np.float64)
     deltas = positions[component_reps, None, :] - positions[None, anchor_reps, :]
     chosen = float(np.min(np.linalg.norm(deltas, axis=-1)))
-    tolerance = np.finfo(np.float32).eps * max(1.0, float(np.linalg.norm(box, ord=2))) * 256.0
+    tolerance = np.finfo(np.float32).eps * max(
+        1.0, float(box_norm if box_norm is not None else np.linalg.norm(box, ord=2))
+    ) * 256.0
     best = math.inf
     best_shifts: set[tuple[int, ...]] = set()
     tied = False
@@ -749,7 +1437,9 @@ def _representative_contact_check(output: Any, component: Mapping[str, Any], anc
 class SASASurfaceCompactnessValidator:
     """Reopen a materialized SASA trajectory and verify final coordinates."""
 
-    def validate(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+    def validate(
+        self, evidence: Mapping[str, Any] | None, *, runtime_context: Any = None,
+    ) -> ScientificValidationResult:
         data = _mapping(evidence)
         parameters = _mapping(data.get("parameters")) or data
         spatial = _mapping(parameters.get("sasa_assembly") or parameters.get("sasa_spatial_definition"))
@@ -779,12 +1469,19 @@ class SASASurfaceCompactnessValidator:
         recorded_topology_hash = str(spatial.get("topology_sha256") or "")
         if not recorded_topology_hash:
             return _invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA topology identity hash is missing")
-        from hashlib import sha256
-        topology_digest = sha256()
-        with topology_path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                topology_digest.update(block)
-        if topology_digest.hexdigest() != recorded_topology_hash:
+        from workflow.file_identity import exact_sha256
+        cancel_check = (
+            runtime_context.check_cancelled if runtime_context is not None else None
+        )
+        hash_progress = (
+            lambda current, total: runtime_context.report(
+                "校验文件 SHA-256", current, total,
+            ) if runtime_context is not None else None
+        )
+        if exact_sha256(
+            topology_path, cancel_check=cancel_check,
+            progress_callback=hash_progress,
+        ) != recorded_topology_hash:
             return _invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA topology bytes differ from recorded evidence")
         recorded_hash = str(spatial.get("sha256") or "")
         recorded_mtime = spatial.get("file_mtime_ns")
@@ -798,12 +1495,10 @@ class SASASurfaceCompactnessValidator:
             except OSError:
                 return _invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA final-coordinate output metadata is unavailable")
         if recorded_hash:
-            from hashlib import sha256
-            digest = sha256()
-            with output_path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != recorded_hash:
+            if exact_sha256(
+                output_path, cancel_check=cancel_check,
+                progress_callback=hash_progress,
+            ) != recorded_hash:
                 return _invalid(
                     "SASA_SURFACE_GEOMETRY_INVALID",
                     "SASA final-coordinate output bytes differ from recorded evidence",
@@ -888,12 +1583,10 @@ class SASASurfaceCompactnessValidator:
             recorded_source_hash = str(spatial.get("source_sha256") or "")
             if not source_path.exists() or not recorded_source_hash:
                 return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA source trajectory path or content hash evidence is missing"))
-            from hashlib import sha256
-            source_digest = sha256()
-            with source_path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    source_digest.update(block)
-            if source_digest.hexdigest() != recorded_source_hash:
+            if exact_sha256(
+                source_path, cancel_check=cancel_check,
+                progress_callback=hash_progress,
+            ) != recorded_source_hash:
                 return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA source trajectory bytes differ from recorded evidence"))
             try:
                 source = mda.Universe(str(topology_path), str(source_path))
@@ -915,8 +1608,59 @@ class SASASurfaceCompactnessValidator:
             if source_frame_count != output_frame_count or int(spatial.get("source_frame_count")) != source_frame_count:
                 return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA source trajectory is shorter than or differs from output", source_frames=source_frame_count, output_frames=output_frame_count))
             time_bound = np.finfo(np.float32).eps * max(1.0, max((abs(float(item.get("time_ps", 0.0))) for item in frame_records), default=0.0)) * 128.0
+            surface_mask = np.zeros(n_atoms, dtype=bool)
+            surface_mask[surface_indices] = True
+            outside_indices = np.flatnonzero(~surface_mask)
+
+            def heavy_or_all_indices(indices: Sequence[int]) -> list[int]:
+                heavy = []
+                for index in indices:
+                    atom = output.atoms[int(index)]
+                    element = str(getattr(atom, "element", "") or "").upper()
+                    name = str(getattr(atom, "name", "") or "").upper()
+                    if element not in {"H", "D"} and not name.startswith(("H", "D")):
+                        heavy.append(int(index))
+                return heavy or [int(index) for index in indices]
+
+            anchor_candidates = heavy_or_all_indices(anchor_indices.tolist())
+            anchor_reps = [anchor_candidates[index] for index in np.linspace(
+                0, len(anchor_candidates) - 1,
+                min(128, len(anchor_candidates)), dtype=int,
+            )]
+            prepared_components: dict[str, dict[str, Any]] = {}
+            for component in components:
+                component_id = str(component.get("component_id") or "")
+                members = [int(index) - 1 for index in component.get("atom_indices", ())]
+                explicit = component.get("representative_atom_indices")
+                reps = [int(index) - 1 for index in explicit] if explicit else heavy_or_all_indices(members)
+                if not reps or not set(reps) <= set(members):
+                    return finish(_invalid(
+                        "SASA_SURFACE_GEOMETRY_INVALID",
+                        "SASA representative atom metadata is outside its component or empty",
+                        component_id=component_id,
+                    ))
+                prepared_components[component_id] = {
+                    "indices": np.asarray(members, dtype=np.int64),
+                    "component_reps": tuple(reps[:8]),
+                    "anchor_candidates": tuple(anchor_candidates),
+                    "anchor_reps": tuple(anchor_reps),
+                }
+            if runtime_context is not None:
+                runtime_context.check_cancelled()
+                runtime_context.report("科学验证", 0, len(frame_records), force=True)
             for frame_number, expected_frame in enumerate(frame_records):
+                if runtime_context is not None and (
+                    frame_number % runtime_context.cancel_poll_frames == 0
+                ):
+                    runtime_context.check_cancelled()
                 timestep = output.trajectory[frame_number]
+                output_positions = np.asarray(timestep.positions, dtype=np.float64)
+                source_positions_all = None
+                if source is not None and frame_number < len(source.trajectory):
+                    source_positions_all = np.asarray(
+                        source.trajectory[frame_number].positions,
+                        dtype=np.float64,
+                    )
                 actual_time = float(timestep.time)
                 if "time_ps" not in expected_frame:
                     return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA timestamp evidence is missing", frame=frame_number))
@@ -930,23 +1674,24 @@ class SASASurfaceCompactnessValidator:
                 box_bound = np.finfo(np.float32).eps * max(1.0, float(np.max(np.abs(expected_box)))) * 128.0
                 if not np.allclose(box, expected_box, rtol=0.0, atol=box_bound):
                     return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA output box differs from evidence", frame=frame_number))
-                anchor_center = np.asarray(output.atoms.positions, dtype=np.float64)[anchor_indices].mean(axis=0)
-                if source is not None and frame_number < len(source.trajectory) and surface_set:
+                anchor_center = output_positions[anchor_indices].mean(axis=0)
+                box_norm = float(np.linalg.norm(box, ord=2))
+                if source_positions_all is not None and outside_indices.size:
                     # The assembled writer only translates SASA surface atoms;
                     # all other coordinates must remain byte-for-byte
                     # equivalent (within trajectory precision).  This also
                     # catches tampering of a non-surface atom in the final
                     # output, even though it is not part of a component image.
-                    outside = np.asarray(sorted(set(range(n_atoms)) - surface_set), dtype=np.int64)
-                    if outside.size:
-                        source_positions = np.asarray(source.trajectory[frame_number].positions, dtype=np.float64)[outside]
-                        output_positions = np.asarray(output.atoms.positions, dtype=np.float64)[outside]
-                        if not np.allclose(source_positions, output_positions, rtol=0.0, atol=2e-3):
-                            return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA output contains tampered non-surface coordinates", frame=frame_number))
+                    if not np.allclose(
+                        source_positions_all[outside_indices], output_positions[outside_indices],
+                        rtol=0.0, atol=2e-3,
+                    ):
+                        return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA output contains tampered non-surface coordinates", frame=frame_number))
                 expected_components = _mapping(expected_frame.get("components"))
                 for component in components:
                     component_id = str(component.get("component_id") or "")
-                    indices = np.asarray([int(index) for index in component.get("atom_indices", ())], dtype=np.int64) - 1
+                    prepared = prepared_components[component_id]
+                    indices = prepared["indices"]
                     details = _mapping(expected_components.get(component_id))
                     if not details:
                         values = _mapping(spatial.get("component_frame_evidence")).get(component_id) or ()
@@ -954,9 +1699,9 @@ class SASASurfaceCompactnessValidator:
                     expected_image = np.asarray(details.get("imaged_relative_center_angstrom"), dtype=np.float64)
                     if expected_image.shape != (3,) or not np.all(np.isfinite(expected_image)):
                         return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA component image evidence is incomplete", frame=frame_number, component_id=component_id))
-                    final_center = np.asarray(output.atoms.positions, dtype=np.float64)[indices].mean(axis=0)
+                    final_center = output_positions[indices].mean(axis=0)
                     displacement = final_center - anchor_center
-                    tolerance = np.finfo(np.float32).eps * max(1.0, float(np.linalg.norm(box, ord=2)), float(np.linalg.norm(expected_image))) * 256.0
+                    tolerance = np.finfo(np.float32).eps * max(1.0, box_norm, float(np.linalg.norm(expected_image))) * 256.0
                     error = float(np.linalg.norm(displacement - expected_image))
                     max_error = max(max_error, error)
                     if not np.allclose(displacement, expected_image, rtol=0.0, atol=tolerance):
@@ -976,9 +1721,9 @@ class SASASurfaceCompactnessValidator:
                     if raw_tie or not np.allclose(recomputed, expected_image, rtol=0.0, atol=tolerance) or not np.array_equal(recomputed_shift, shift):
                         return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA lattice image representation differs from evidence", frame=frame_number, component_id=component_id))
                     if source is not None:
-                        source_positions = np.asarray(source.trajectory[frame_number].positions, dtype=np.float64)[indices]
-                        output_positions = np.asarray(output.atoms.positions, dtype=np.float64)[indices]
-                        translations = output_positions - source_positions
+                        source_positions = source_positions_all[indices]
+                        component_positions = output_positions[indices]
+                        translations = component_positions - source_positions
                         # A common translation preserves every internal pair
                         # vector without an all-component quadratic scan.
                         if float(np.max(np.abs(translations - translations[:1]))) > 2e-3:
@@ -987,10 +1732,14 @@ class SASASurfaceCompactnessValidator:
                             # Retain the existing small-component distance
                             # tolerance as well as translation coherence.
                             source_distances = np.linalg.norm(source_positions[:, None, :] - source_positions[None, :, :], axis=-1)
-                            output_distances = np.linalg.norm(output_positions[:, None, :] - output_positions[None, :, :], axis=-1)
+                            output_distances = np.linalg.norm(component_positions[:, None, :] - component_positions[None, :, :], axis=-1)
                             if not np.allclose(source_distances, output_distances, rtol=0.0, atol=2e-3):
                                 return finish(_invalid("SASA_SURFACE_GEOMETRY_INVALID", "SASA component internal geometry differs in final output", frame=frame_number, component_id=component_id))
-                    contact = _representative_contact_check(output, component, anchor_indices, box)
+                    contact = _representative_contact_check(
+                        output, component, anchor_indices, box,
+                        positions=output_positions, prepared=prepared,
+                        box_norm=box_norm,
+                    )
                     contact.update(frame=frame_number, atom_count=int(len(indices)))
                     if contact["status"] == "INVALID":
                         return finish(_invalid(
@@ -1002,9 +1751,13 @@ class SASASurfaceCompactnessValidator:
                     previous = representative.get(component_id, {})
                     if previous.get("status") != "INSUFFICIENT_DATA":
                         representative[component_id] = contact
+                if runtime_context is not None:
+                    runtime_context.report("科学验证", frame_number + 1, len(frame_records))
             if source is not None:
                 source.trajectory.close()
             output.trajectory.close()
+            if runtime_context is not None:
+                runtime_context.report("科学验证", len(frame_records), len(frame_records), force=True)
             if source is None:
                 return _suspect("SASA_SURFACE_COMPACTNESS_EVIDENCE_INSUFFICIENT", "SASA source trajectory is unavailable for per-atom and representative image checks", representative_geometry=representative)
             if any(item.get("status") == "INSUFFICIENT_DATA" for item in representative.values()):
@@ -1015,6 +1768,15 @@ class SASASurfaceCompactnessValidator:
                 {"max_coordinate_error_angstrom": max_error, "representative_geometry": representative},
             )
         except Exception as exc:
+            from workflow.errors import WorkflowCancelled
+            if isinstance(exc, WorkflowCancelled):
+                for universe in (locals().get("source"), locals().get("output")):
+                    if universe is not None:
+                        try:
+                            universe.trajectory.close()
+                        except Exception:
+                            pass
+                raise
             for universe in (locals().get("source"), locals().get("output")):
                 if universe is not None:
                     try:
@@ -1575,11 +2337,15 @@ _VALIDATORS = {
 }
 
 
-def validate_scientific_evidence(kind: str, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+def validate_scientific_evidence(
+    kind: str, evidence: Mapping[str, Any] | None, *, runtime_context: Any = None,
+) -> ScientificValidationResult:
     """Run the named validator; unknown kinds pass without hiding evidence."""
     validator = _VALIDATORS.get(str(kind).casefold())
     if validator is None:
         return _pass(f"No specialized validator registered for {kind}")
+    if str(kind).casefold() in {"sasa_geometry", "sasa_compactness"}:
+        return validator().validate(evidence, runtime_context=runtime_context)
     return validator().validate(evidence)
 
 

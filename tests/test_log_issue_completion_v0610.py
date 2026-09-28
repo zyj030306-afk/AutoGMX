@@ -149,7 +149,7 @@ def test_standalone_surface_without_basins(tmp_path, monkeypatch):
     monkeypatch.setattr(sa, 'plot_pca_projection', lambda *args: [])
     monkeypatch.setattr(sa, 'generate_scientific_report', _fake_trusted_report)
     result = sa.run_standalone_analysis(sa.discover_inputs([tpr, xtc, gro]), tmp_path / 'out',
-        ['pca', 'free_energy_landscape'], runner=_FakeRunner())
+        ['pca', 'free_energy_landscape'], runner=_FakeRunner(), max_analysis_frames=0)
     assert seen and any('pc1_pc2_fes.png' in p for p in result['plots'])
     assert not result['free_energy_basins']
 

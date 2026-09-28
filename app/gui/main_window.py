@@ -8257,8 +8257,9 @@ class AnalysisPage(QWidget):
         self.rmsd_reference_mode.addItem("分析区间第一帧（推荐）", "first_analyzed_frame")
         self.rmsd_reference_mode.addItem("TPR 参考结构", "tpr")
         self.rmsd_reference_mode.setToolTip(
-            "分析区间第一帧是时间窗和采样后实际进入分析的第一帧，"
-            "不是原始轨迹的第 0 帧；TPR 使用 TPR 中的参考坐标。"
+            "分析区间第一帧是时间窗经完整 PBC 重建和拟合后的第一帧，"
+            "不是原始轨迹的第 0 帧；重型分析抽帧不改变此 RMSD 参考帧。"
+            "TPR 模式使用 TPR 中的参考坐标。"
         )
         controls.addWidget(self.rmsd_reference_mode, 2, 1, 1, 3)
         controls.setColumnStretch(3, 1)
@@ -8268,28 +8269,30 @@ class AnalysisPage(QWidget):
         performance_controls.addWidget(QLabel("执行策略"), 0, 0)
         self.analysis_execution_profile = QComboBox()
         self.analysis_execution_profile.addItem(
-            "完整结果 · 平衡加速（推荐）", 5000,
+            "保留全部项目 · 重型分析平衡采样（推荐）", 5000,
         )
         self.analysis_execution_profile.addItem(
-            "完整结果 · 超长轨迹加速", 2500,
+            "保留全部项目 · 重型分析超长轨迹采样", 2500,
         )
         self.analysis_execution_profile.addItem(
-            "完整结果 · 全帧最高精度", 0,
+            "保留全部项目 · 重型分析全帧", 0,
         )
         self.analysis_execution_profile.addItem("自定义", None)
         self.analysis_execution_profile.setToolTip(
-            "三种策略都保留勾选的全部指标和完整时间范围；区别只在均匀采样帧数。"
-            "PCA、聚类和自由能面仍基于同一完整时间窗，不做错误的增量拼接。"
+            "三种策略都保留勾选的全部项目和完整时间范围；仅 PCA、聚类、DCCM "
+            "及由 PCA 派生的 FEL 使用重型采样轨迹。RMSD、RMSF、SASA、氢键、"
+            "距离、接触与 mdmat 保持各自科学轨迹。PBC 重建先逐帧完成。"
         )
         performance_controls.addWidget(self.analysis_execution_profile, 0, 1, 1, 3)
-        performance_controls.addWidget(QLabel("最多分析帧数"), 1, 0)
+        performance_controls.addWidget(QLabel("重型分析最多帧数"), 1, 0)
         self.max_analysis_frames = QSpinBox()
         self.max_analysis_frames.setRange(0, 1_000_000)
         self.max_analysis_frames.setValue(5000)
         self.max_analysis_frames.setSpecialValueText("全部帧（最慢）")
         self.max_analysis_frames.setToolTip(
-            "只控制轨迹时间窗内的均匀采样密度，不删除分析项目；"
-            "长轨迹均匀覆盖完整时间窗；末端与最后采样帧最多相差一个步长，设为 0 则逐帧分析。"
+            "只限制 PCA、聚类、DCCM 的输入帧数及其 FEL 派生结果；不改变其他指标。"
+            "先完整重建 PBC，再从拟合轨迹均匀抽帧；末端与最后采样帧最多相差一个步长。"
+            "设为 0 时重型分析使用全部帧。"
         )
         performance_controls.addWidget(self.max_analysis_frames, 1, 1)
         performance_controls.addWidget(QLabel("分析 CPU 线程"), 1, 2)
@@ -12405,8 +12408,8 @@ class AnalysisPage(QWidget):
         self._append_analysis_log(
             "性能设置："
             + (
-                f"长轨迹最多均匀分析 {frame_cap:,} 帧"
-                if frame_cap > 0 else "使用全部轨迹帧"
+                f"PCA/聚类/DCCM 重型轨迹最多均匀使用 {frame_cap:,} 帧"
+                if frame_cap > 0 else "PCA/聚类/DCCM 重型轨迹使用全部帧"
             )
             + f"；分析 CPU 线程上限 {self.analysis_cpu_threads.value()}；"
             + (

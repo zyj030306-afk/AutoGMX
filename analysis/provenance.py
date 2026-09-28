@@ -136,11 +136,9 @@ class AnalysisDigestSet:
 
 def hash_file_sha256(path: Path) -> str:
     """Hash every byte, including large-file interiors, in 1 MiB chunks."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from workflow.file_identity import exact_sha256
+
+    return exact_sha256(Path(path))
 
 
 def normalize_relative_path(root: Path, path: Path) -> str:

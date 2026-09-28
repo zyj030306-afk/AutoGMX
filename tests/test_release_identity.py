@@ -60,6 +60,27 @@ def test_archive_payload_redacts_machine_local_gromacs_binary_path(tmp_path: Pat
     assert b"[configured GROMACS 2020.3 binary path]" in payload
 
 
+def test_archive_payload_generalizes_historical_absolute_paths(tmp_path: Path) -> None:
+    report = tmp_path / "historical-paths.md"
+    report.write_text(
+        "Input: `C:\\Users\\analyst name\\Desktop\\md.tpr`\n"
+        "Runtime: `F:\\gromacsWin\\bin\\gmx.exe`\n"
+        "WSL: `/home/analyst/miniforge3`\n",
+        encoding="utf-8",
+    )
+
+    payload = archive_payload.sanitized_archive_payload(report)
+
+    assert payload is not None
+    assert b"analyst name" not in payload
+    assert b"C:\\Users" not in payload
+    assert b"F:\\gromacsWin" not in payload
+    assert b"/home/analyst" not in payload
+    assert b"[local Windows user home]\\Desktop\\md.tpr" in payload
+    assert b"[local Windows drive]\\gromacsWin\\bin\\gmx.exe" in payload
+    assert b"/home/[user]/miniforge3" in payload
+
+
 def test_source_paths_exclude_generated_runtime_install_state(tmp_path: Path, monkeypatch) -> None:
     runtime = tmp_path / "runtime"
     (runtime / "install").mkdir(parents=True)
@@ -142,6 +163,12 @@ def test_source_archive_uses_active_release_identity(tmp_path: Path, monkeypatch
         "docs/updates/GUI_RUNTIME_VALIDATION_CHECKLIST.md",
         "docs/updates/RELEASE_NOTES_v0.6.24.md",
         "docs/updates/v0.6.24.md",
+        "docs/updates/ANALYSIS_REUSE_V14_PRE_REPAIR_AUDIT.md",
+        "docs/updates/ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md",
+        "docs/updates/PERFORMANCE_REUSE_V14_REPORT.md",
+        "docs/updates/REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md",
+        "docs/updates/RELEASE_NOTES_v0.6.25.md",
+        "docs/updates/v0.6.25.md",
         f"docs/updates/v{current}.md",
     } <= paths
 

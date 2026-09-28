@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from workflow.checkpoint import CheckpointStore
 from workflow.errors import ValidationError
+from workflow.file_identity import with_strong_file_identity_scope
 from workflow.resume import RecoveryReport
 from workflow.runner import CommandRunner
 from workflow.quality_control import append_analysis_quality
@@ -53,15 +54,19 @@ from .plotting import (
     write_figure_insight,
 )
 from .scientific_report import build_figure_metadata, generate_scientific_report
+from .frame_sources import build_frame_sources
+from .reuse_context import write_reuse_summary
 from .standard import legacy_ligand_group_names, run_standard_analyses
 from .trajectory import (
     MONOMER_PBC_PIPELINE,
     MULTIMER_PBC_PIPELINE,
     prepare_heavy_analysis_trajectory,
+    validate_heavy_sampling_cap,
     multichain_geometry_anchor_evidence,
     preprocess_trajectory,
     prepare_v10_spatial_analysis_trajectories,
     read_actual_sampling_evidence,
+    actual_sampling_from_role_evidence,
 )
 from .ensemble import (
     ENSEMBLE_LEGACY_NOTICE, compatibility_report_transaction,
@@ -852,6 +857,7 @@ def _load_resumable_replica_summary(
     return None
 
 
+@with_strong_file_identity_scope
 def _analyze_replica(
     project_root: Path,
     config: Mapping[str, Any],
@@ -939,7 +945,8 @@ def _analyze_replica(
     sampling = choose_analysis_sampling(
         tpr,
         xtc,
-        int(analysis_options.get("max_analysis_frames", 5000) or 0),
+        (0 if analysis_options.get("heavy_analysis_sampling_mode", "auto") == "full"
+         else int(analysis_options.get("max_analysis_frames", 5000) or 0)),
         start_ps=start_ps,
         end_ps=end_ps,
         cache_path=analysis_root / ".analysis_cache" / "sampling.json",
@@ -1111,21 +1118,25 @@ def _analyze_replica(
         analysis_root / "processed" / "heavy",
         groups,
         runner,
-        estimated_frames=sampling.get("estimated_analyzed_frames"),
+        estimated_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
         max_frames=heavy_limit,
         sampling_mode=heavy_sampling_mode,
+        source_interval_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
+        planned_stride=int(sampling.get("frame_stride", 1)),
     )
     sampling["heavy_analyses"] = {
         key: (str(value) if isinstance(value, Path) else value)
         for key, value in heavy_sampling.items()
     }
     try:
-        sampling["actual_sampling"] = read_actual_sampling_evidence(
-            Path(processed["fitted"]), expected_stride=1,
+        sampling["actual_sampling"] = actual_sampling_from_role_evidence(
+            Path(processed["fitted"]),
+            (processed.get("trajectory_roles") or {}).get("aligned"),
+            expected_stride=1,
         ).as_dict()
     except (ImportError, OSError, ValueError, TypeError, StopIteration) as exc:
         sampling["actual_sampling"] = {"status": "UNAVAILABLE", "reason": str(exc)}
-    if heavy_sampling.get("trajectory") is not processed.get("fitted"):
+    if Path(str(heavy_sampling["trajectory"])) != Path(str(processed["fitted"])):
         try:
             sampling["heavy_analyses"]["actual_sampling"] = read_actual_sampling_evidence(
                 Path(str(heavy_sampling["trajectory"])),
@@ -1135,6 +1146,13 @@ def _analyze_replica(
             sampling["heavy_analyses"]["actual_sampling"] = {
                 "status": "UNAVAILABLE", "reason": str(exc),
             }
+    else:
+        sampling["heavy_analyses"]["actual_sampling"] = dict(
+            sampling.get("actual_sampling") or {}
+        )
+    validate_heavy_sampling_cap(
+        heavy_sampling, sampling["heavy_analyses"]["actual_sampling"],
+    )
     analysis_plan["sampling"] = dict(sampling)
     analysis_plan["actual_sampling"] = dict(sampling.get("actual_sampling") or {})
     analysis_plan["heavy_analysis_sampling"] = dict(sampling.get("heavy_analyses") or {})
@@ -1690,6 +1708,12 @@ def _analyze_replica(
             },
         },
     }
+    standard["frame_sources"] = build_frame_sources(
+        standard.get("analysis_outcomes", []),
+        processed.get("trajectory_roles") or {},
+        sampling.get("heavy_analyses") or {},
+        projection_source=analysis_root / "pca" / "pc1_pc2.xvg",
+    )
     realized_definition = build_realized_analysis_definition(
         planned=planned_definition, realized=realized_payload,
     )
@@ -1739,6 +1763,9 @@ def _analyze_replica(
             basins=basin_analysis,
             language=str(config.get("analysis", {}).get("language", "zh")),
             result_snapshot=result_snapshot,
+        )
+        reuse_summary_path, reuse_counters = write_reuse_summary(
+            analysis_root, runner, standard,
         )
         window_recommendation = _analysis_window_recommendation(
             analysis_root, replica=replica,
@@ -1803,6 +1830,9 @@ def _analyze_replica(
             "presentation_digest": presentation_identity,
             "analysis_window_recommendation": window_recommendation,
             "scientific_report": scientific_report,
+            "frame_sources": standard.get("frame_sources", []),
+            "analysis_reuse_summary": str(reuse_summary_path),
+            "analysis_reuse_counters": reuse_counters,
             "interpretation": {
                 "landscape": "Relative conformational free energy from probability, not absolute binding free energy.",
                 "basins": "Free-energy minima are geometric FEL basins (ΔG relative to the deepest sampled well, not absolute binding energy or kinetic metastability); populations use nearest-minimum partitioning, and each basin's representative frame/time can be extracted with gmx trjconv -dump.",

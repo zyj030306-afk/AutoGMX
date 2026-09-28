@@ -16,6 +16,9 @@ from analysis.provenance import canonical_json, digest_json
 from analysis.standalone import _summary_output_paths
 
 
+_run_standalone_analysis = sa.run_standalone_analysis
+
+
 REPORT_FILES = (
     "MD_analysis_report.md", "MD_analysis_report.html", "MD_analysis_report.pdf",
     "MD_analysis_report_trace.json", "report_manifest.json",
@@ -158,6 +161,14 @@ def _resolved_test_capabilities():
 
 
 def _patch_coordinator(monkeypatch, *, report=True):
+    def run_trust_fixture(*args, **kwargs):
+        # This module exercises trust/report transactions with sentinel TPR/XTC
+        # bytes. Sampling semantics are covered by the dedicated V14 tests, so
+        # do not let the production positive-cap default try to parse a fake XTC.
+        kwargs.setdefault("max_analysis_frames", 0)
+        return _run_standalone_analysis(*args, **kwargs)
+
+    monkeypatch.setattr(sa, "run_standalone_analysis", run_trust_fixture)
     monkeypatch.setattr(
         sa, "probe_analysis_features",
         lambda *_a, **_k: _resolved_test_capabilities(),
@@ -235,10 +246,14 @@ def _project(tmp_path):
 def _run(tmp_path, monkeypatch, *, runner=None, output=None, selection=None):
     _patch_coordinator(monkeypatch)
     inputs, _tpr, _xtc, _gro = _project(tmp_path)
+    # These tests exercise trust/report publication with sentinel TPR/XTC
+    # bytes, not sampling.  The positive-cap fail-closed contract is covered
+    # by the dedicated V14 sampling tests.
     return sa.run_standalone_analysis(
         inputs, output or (tmp_path / "out"),
         selection or ["pca", "free_energy_landscape", "free_energy_basins"],
         runner=runner or _TrustRunner(),
+        max_analysis_frames=0,
     )
 
 
@@ -595,7 +610,11 @@ def test_trusted_cache_reuse_and_legacy_cache_are_distinct(tmp_path, monkeypatch
     )
     # Inputs are deliberately placed beside the old cache, as in a real
     # project cache; no trusted files are synthesized during this return path.
-    result = sa.run_standalone_analysis(inputs, legacy_root, ["pca", "free_energy_landscape", "free_energy_basins"], runner=_TrustRunner())
+    result = sa.run_standalone_analysis(
+        inputs, legacy_root,
+        ["pca", "free_energy_landscape", "free_energy_basins"],
+        runner=_TrustRunner(), max_analysis_frames=5000,
+    )
     assert result["trust_status"] == "LEGACY_UNVERIFIED"
     assert not (legacy_root / "manifest" / "artifact_manifest.json").exists()
 

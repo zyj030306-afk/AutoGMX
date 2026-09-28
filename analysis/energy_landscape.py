@@ -349,8 +349,15 @@ def analyze_energy_landscape(
     if times is not None:
         times = times[:length]
 
-    free_energy, xedges, yedges = boltzmann_free_energy(
-        x_values, y_values, bins=bins, temperature_K=temperature_K
+    from .fel_surface import surface_from_coordinates
+
+    surface = surface_from_coordinates(
+        x_values, y_values, source=Path(coordinate_xvg),
+        x_column=x_column, y_column=(second_column if second_xvg is not None else y_column),
+        bins=bins, temperature_K=temperature_K, second_source=second_xvg,
+    )
+    free_energy, xedges, yedges = (
+        surface.free_energy, surface.xedges, surface.yedges,
     )
     minima = find_minima(free_energy, xedges, yedges, max_minima=max_minima)
     basins = build_basins(x_values, y_values, minima, times_ps=times)
