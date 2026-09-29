@@ -78,15 +78,18 @@ Result: `31 passed, 2 xfailed, 1 warning in 9.90s`. The two xfails are
 platform-gated only when the Qt backend is `offscreen` and Qt is `6.11.2`; the
 warning is the existing shared `.pytest_cache` `WinError 183` condition.
 
-Task 6 focused wheel/startup/restart/RMSD run:
+Final-tree wheel/startup/restart/RMSD compatibility run (executed for this
+documentation evidence correction; not the historical Task 6 run):
 
 ```powershell
-$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_gui_wheel_safe_inputs_v0627.py tests/test_main_window_startup_v0514.py tests/test_md_restart_gui_v0609.py tests/test_rmsd_reference_mode_gui.py -q --basetemp <workspace-local unique directory>
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_gui_wheel_safe_inputs_v0627.py tests/test_main_window_startup_v0514.py tests/test_md_restart_gui_v0609.py tests/test_rmsd_reference_mode_gui.py -q --basetemp .pytest-task8-restart-verify
 ```
 
-Result: `33 passed, 1 warning in 19.24s`. The workspace-local `--basetemp`
-avoided an existing shared Windows Temp permission issue; the remaining warning
-was the existing cache-path conflict.
+Result: `41 passed, 2 xfailed, 1 warning in 19.29s`. The two xfails are the
+same Qt `6.11.2` `offscreen` parent-propagation limitation described below.
+The workspace-local `--basetemp` avoids the shared Windows Temp permission
+issue; the remaining warning is the existing `.pytest_cache` permission error
+for `nodeids`.
 
 ## Parent-scroll limitation and release boundary
 
