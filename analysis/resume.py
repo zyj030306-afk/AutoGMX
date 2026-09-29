@@ -9,14 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import tempfile
 import threading
+from typing import BinaryIO
 
 from analysis.artifact_manifest import atomic_write_json
 from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
@@ -28,7 +31,18 @@ _REQUEST_KEYS = frozenset({
     "schema_version", "mode", "created_at", "software", "analysis_generation",
     "output_dir", "inputs", "request", "request_digest",
 })
-_STATE_KEYS = frozenset({"schema_version", "request_digest", "state"})
+_STATE_KEYS = frozenset({"schema_version", "request_digest", "state", "history"})
+_RESUME_STATES = frozenset({
+    "created", "preparing_environment", "running", "completed", "failed", "cancelled",
+})
+_STATE_TRANSITIONS = {
+    "created": frozenset({"preparing_environment"}),
+    "preparing_environment": frozenset({"running", "failed", "cancelled"}),
+    "running": frozenset({"completed", "failed", "cancelled"}),
+    "completed": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+}
 
 
 class ResumeStatus(str, Enum):
@@ -56,6 +70,14 @@ class ResumeInputRaceError(RuntimeError):
     def __init__(self, path: Path):
         self.path = Path(path)
         super().__init__(self.path)
+
+
+class OutputLeaseError(RuntimeError):
+    """Raised when exclusive ownership of an analysis output is unsafe."""
+
+    def __init__(self, status: ResumeStatus, message: str):
+        self.status = status
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -341,6 +363,236 @@ def _metadata_path(root: Path, name: str) -> Path:
     return path
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _process_creation_identity() -> float | None:
+    """Return a PID-reuse-resistant identity when the runtime can provide one."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        return float(psutil.Process().create_time())
+    except (psutil.Error, OSError, ValueError):
+        return None
+
+
+def unlock_and_close(handle: BinaryIO) -> None:
+    """Release the platform lock before closing its descriptor."""
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _owner_paths(root: Path) -> tuple[Path, Path]:
+    resume_dir = root / ".analysis_cache" / "resume"
+    lock_path = resume_dir / "writer.lock"
+    owner_path = resume_dir / "owner.json"
+    _no_links(resume_dir)
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    _no_links(resume_dir)
+    _no_links(lock_path)
+    _no_links(owner_path)
+    return lock_path, owner_path
+
+
+def _validate_previous_owner(value: object, hostname: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("writer metadata is not an object")
+    required = {
+        "pid", "process_created_at", "hostname", "request_digest", "state", "acquired_at",
+    }
+    allowed = required | {"released_at"}
+    if not required.issubset(value) or not set(value).issubset(allowed):
+        raise ValueError("writer metadata has an unsupported schema")
+    if type(value["pid"]) is not int or value["pid"] <= 0:
+        raise ValueError("writer pid is invalid")
+    created = value["process_created_at"]
+    if created is not None and not isinstance(created, (int, float)):
+        raise ValueError("writer process creation identity is invalid")
+    if not isinstance(value["hostname"], str) or not value["hostname"]:
+        raise ValueError("writer hostname is invalid")
+    if value["hostname"] != hostname:
+        raise ValueError("writer metadata belongs to another host")
+    if value["state"] not in {"running", "released"}:
+        raise ValueError("writer state is unknown")
+    _nonblank(value["acquired_at"], "writer acquired_at")
+    if value["state"] == "released":
+        _nonblank(value.get("released_at"), "writer released_at")
+    if value["request_digest"] is None:
+        raise ValueError("writer metadata has no bound request digest")
+    _digest(value["request_digest"], "writer request_digest")
+    return dict(value)
+
+
+class AnalysisOutputLease:
+    """One live OS-backed writer lease for an analysis output directory."""
+
+    def __init__(
+        self,
+        handle: BinaryIO,
+        owner_path: Path,
+        owner: Mapping[str, object],
+        *,
+        stale: bool,
+    ) -> None:
+        self._handle: BinaryIO | None = handle
+        self._owner_path = owner_path
+        self.owner = dict(owner)
+        self.stale = stale
+
+    @property
+    def request_digest(self) -> str | None:
+        value = self.owner["request_digest"]
+        return value if isinstance(value, str) else None
+
+    def bind_request_digest(self, request_digest: str) -> None:
+        """Bind a fresh lease once, publishing the final digest under lock."""
+        if self._handle is None:
+            raise RuntimeError("output lease is closed")
+        request_digest = _digest(request_digest, "request_digest")
+        current = self.request_digest
+        if current is not None:
+            if current != request_digest:
+                raise OutputLeaseError(
+                    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                    "output lease is already bound to another request digest",
+                )
+            return
+        root = self._owner_path.parents[2]
+        request_path = _metadata_path(root, _REQUEST_FILENAME)
+        if request_path.exists():
+            raise OutputLeaseError(
+                ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                "an unbound fresh lease cannot adopt an existing request",
+            )
+        self.owner["request_digest"] = request_digest
+        atomic_write_json(self._owner_path, self.owner)
+
+    def close(self) -> None:
+        if self._handle is None:
+            return
+        handle, self._handle = self._handle, None
+        self.owner["state"] = "released" if self.request_digest is not None else "abandoned_unbound"
+        self.owner["released_at"] = _utc_now()
+        try:
+            atomic_write_json(self._owner_path, self.owner)
+        finally:
+            unlock_and_close(handle)
+
+    def __enter__(self) -> AnalysisOutputLease:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+
+def acquire_output_lease(
+    output_dir: str | Path,
+    request_digest: str | None,
+) -> AnalysisOutputLease:
+    """Acquire exclusive writer ownership, optionally fresh and unbound.
+
+    ``None`` is accepted only for an output with no request or ownership
+    history.  The fresh caller must bind the final digest before publishing
+    its frozen request.
+    """
+    try:
+        root = _trusted_output_dir(output_dir)
+        if request_digest is not None:
+            request_digest = _digest(request_digest, "request_digest")
+        lock_path, owner_path = _owner_paths(root)
+    except (OSError, TypeError, ValueError) as exc:
+        raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, str(exc)) from exc
+
+    try:
+        handle = lock_path.open("a+b")
+    except OSError as exc:
+        raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, str(exc)) from exc
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise OutputLeaseError(ResumeStatus.ACTIVE_OUTPUT_LOCK, str(exc)) from exc
+
+    try:
+        try:
+            raw_previous = json.loads(owner_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            previous_owner = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OutputLeaseError(ResumeStatus.AMBIGUOUS_OUTPUT_OWNER, str(exc)) from exc
+        else:
+            try:
+                previous_owner = _validate_previous_owner(raw_previous, socket.gethostname())
+            except (TypeError, ValueError) as exc:
+                raise OutputLeaseError(ResumeStatus.AMBIGUOUS_OUTPUT_OWNER, str(exc)) from exc
+
+        request_path = _metadata_path(root, _REQUEST_FILENAME)
+        if request_digest is None:
+            if previous_owner is not None or request_path.exists():
+                raise OutputLeaseError(
+                    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                    "an unbound lease is permitted only for a fresh output",
+                )
+        else:
+            if previous_owner is not None and previous_owner["request_digest"] != request_digest:
+                raise OutputLeaseError(
+                    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                    "output ownership is bound to another request digest",
+                )
+            if request_path.exists():
+                try:
+                    persisted = read_frozen_request(root)
+                except (OSError, TypeError, ValueError) as exc:
+                    raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, str(exc)) from exc
+                if persisted["request_digest"] != request_digest:
+                    raise OutputLeaseError(
+                        ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                        "frozen request is bound to another request digest",
+                    )
+
+        owner = {
+            "pid": os.getpid(),
+            "process_created_at": _process_creation_identity(),
+            "hostname": socket.gethostname(),
+            "request_digest": request_digest,
+            "state": "running",
+            "acquired_at": _utc_now(),
+        }
+        atomic_write_json(owner_path, owner)
+        return AnalysisOutputLease(
+            handle, owner_path, owner,
+            stale=bool(previous_owner and previous_owner["state"] == "running"),
+        )
+    except BaseException:
+        unlock_and_close(handle)
+        raise
+
+
 def _nonblank(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a nonblank string")
@@ -399,13 +651,36 @@ def _validate_state(value: object, request: Mapping[str, object]) -> dict[str, o
     _digest(value["request_digest"], "state request_digest")
     if value["request_digest"] != request["request_digest"]:
         raise ValueError("state request_digest does not match request")
-    _nonblank(value["state"], "state")
+    state_name = _nonblank(value["state"], "state")
+    if state_name not in _RESUME_STATES:
+        raise ValueError("Unsupported resume state")
+    history = value["history"]
+    if not isinstance(history, list) or not history:
+        raise ValueError("resume state history must be a non-empty array")
+    for entry in history:
+        if not isinstance(entry, dict) or set(entry) != {"state", "at"}:
+            raise ValueError("resume state history entry is invalid")
+        if entry["state"] not in _RESUME_STATES:
+            raise ValueError("resume state history contains an unsupported state")
+        _nonblank(entry["at"], "resume state history timestamp")
+    if history[0]["state"] != "created" or any(
+        later["state"] not in _STATE_TRANSITIONS[earlier["state"]]
+        for earlier, later in zip(history, history[1:])
+    ):
+        raise ValueError("resume state history contains an invalid transition")
+    if history[-1]["state"] != state_name:
+        raise ValueError("resume state history does not end at current state")
     return dict(value)
 
 
 def initial_resume_state(request):
     request = _validate_request(request)
-    return {"schema_version": 1, "request_digest": request["request_digest"], "state": "prepared"}
+    return {
+        "schema_version": 1,
+        "request_digest": request["request_digest"],
+        "state": "created",
+        "history": [{"state": "created", "at": request["created_at"]}],
+    }
 
 
 def write_frozen_request(output_dir, request) -> None:
@@ -451,7 +726,52 @@ def write_resume_state(output_dir, state) -> None:
     root = _trusted_output_dir(output_dir)
     request = read_frozen_request(root)
     state = _validate_state(state, request)
-    atomic_write_json(_metadata_path(root, _STATE_FILENAME), state)
+    path = _metadata_path(root, _STATE_FILENAME)
+    if path.exists():
+        try:
+            previous = _validate_state(json.loads(path.read_text(encoding="utf-8")), request)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Invalid resume state JSON") from exc
+        if state == previous:
+            return
+        previous_history = previous["history"]
+        history = state["history"]
+        if (
+            len(history) != len(previous_history) + 1
+            or history[:-1] != previous_history
+            or state["state"] not in _STATE_TRANSITIONS[previous["state"]]
+        ):
+            raise ValueError("resume state update does not preserve valid execution history")
+    elif state["state"] != "created" or len(state["history"]) != 1:
+        raise ValueError("initial resume state must be created")
+    atomic_write_json(path, state)
+
+
+def transition_resume_state(output_dir, target: str, *, request_digest: str) -> dict[str, object]:
+    """Atomically publish one valid state transition without losing history."""
+    root = _trusted_output_dir(output_dir)
+    request = read_frozen_request(root)
+    request_digest = _digest(request_digest, "request_digest")
+    if request["request_digest"] != request_digest:
+        raise ValueError("state request_digest does not match request")
+    path = _metadata_path(root, _STATE_FILENAME)
+    try:
+        current = _validate_state(json.loads(path.read_text(encoding="utf-8")), request)
+    except FileNotFoundError as exc:
+        raise ValueError("initial resume state is missing") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid resume state JSON") from exc
+    target = _nonblank(target, "target state")
+    if target not in _STATE_TRANSITIONS[current["state"]]:
+        raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
+    updated = {
+        "schema_version": 1,
+        "request_digest": request_digest,
+        "state": target,
+        "history": [*current["history"], {"state": target, "at": _utc_now()}],
+    }
+    write_resume_state(root, updated)
+    return updated
 
 
 def _inspection(status: ResumeStatus, message: str, *, request=None, state=None) -> ResumeInspection:

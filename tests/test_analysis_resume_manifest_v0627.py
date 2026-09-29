@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -11,9 +13,11 @@ import pytest
 import analysis.resume as resume
 from analysis.resume import (
     InputIdentity,
+    OutputLeaseError,
     ResumeCancelled,
     ResumeInputRaceError,
     ResumeStatus,
+    acquire_output_lease,
     canonical_request_digest,
     freeze_input_records,
     hash_input,
@@ -21,6 +25,7 @@ from analysis.resume import (
     inspect_input_records,
     inspect_resume,
     read_frozen_request,
+    transition_resume_state,
     write_frozen_request,
     write_resume_state,
 )
@@ -150,6 +155,131 @@ def test_generation_mismatch_is_scientific_mismatch(tmp_path):
     request["request_digest"] = canonical_request_digest(request)
     write_frozen_request(tmp_path, request)
     assert inspect_resume(tmp_path).status is ResumeStatus.SCIENTIFIC_MISMATCH
+
+
+def test_fresh_lease_binds_final_digest_before_freezing_request(tmp_path):
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    with acquire_output_lease(tmp_path, None) as lease:
+        assert lease.request_digest is None
+        lease.bind_request_digest(digest)
+        lease.bind_request_digest(digest)  # same-digest retry is idempotent
+        with pytest.raises(OutputLeaseError) as mismatch:
+            lease.bind_request_digest("0" * 64)
+        assert mismatch.value.status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+        owner_path = tmp_path / ".analysis_cache" / "resume" / "owner.json"
+        assert json.loads(owner_path.read_text(encoding="utf-8"))["request_digest"] == digest
+        write_frozen_request(tmp_path, request)
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    assert owner["state"] == "released"
+    assert owner["request_digest"] == digest
+    with acquire_output_lease(tmp_path, digest) as resumed:
+        assert resumed.stale is False
+
+
+def test_unbound_fresh_lease_release_leaves_output_non_resumable(tmp_path):
+    acquire_output_lease(tmp_path, None).close()
+    owner_path = tmp_path / ".analysis_cache" / "resume" / "owner.json"
+    assert json.loads(owner_path.read_text(encoding="utf-8"))["state"] == "abandoned_unbound"
+    with pytest.raises(OutputLeaseError) as ambiguous:
+        acquire_output_lease(tmp_path, "1" * 64)
+    assert ambiguous.value.status is ResumeStatus.AMBIGUOUS_OUTPUT_OWNER
+
+
+def test_process_lock_reports_active_then_stale_owner_after_crash(tmp_path):
+    digest = "2" * 64
+    script = """
+import sys
+from analysis.resume import acquire_output_lease
+lease = acquire_output_lease(sys.argv[1], sys.argv[2])
+print('READY', flush=True)
+sys.stdin.read()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path), digest],
+        cwd=Path(__file__).parents[1],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "READY"
+        with pytest.raises(OutputLeaseError) as active:
+            acquire_output_lease(tmp_path, digest)
+        assert active.value.status is ResumeStatus.ACTIVE_OUTPUT_LOCK
+        child.kill()
+        child.wait(timeout=10)
+        with acquire_output_lease(tmp_path, digest) as adopted:
+            assert adopted.stale is True
+            assert adopted.owner["pid"] == os.getpid()
+            assert adopted.owner["process_created_at"] is not None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+
+
+@pytest.mark.parametrize("owner_payload", [
+    {"pid": os.getpid()},
+    {
+        "pid": 123,
+        "process_created_at": 1.0,
+        "hostname": "foreign.invalid",
+        "request_digest": "3" * 64,
+        "state": "released",
+        "acquired_at": "2026-09-29T00:00:00+00:00",
+        "released_at": "2026-09-29T00:01:00+00:00",
+    },
+])
+def test_malformed_or_foreign_owner_is_ambiguous(tmp_path, owner_payload):
+    owner_dir = tmp_path / ".analysis_cache" / "resume"
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "owner.json").write_text(json.dumps(owner_payload), encoding="utf-8")
+    with pytest.raises(OutputLeaseError) as ambiguous:
+        acquire_output_lease(tmp_path, "3" * 64)
+    assert ambiguous.value.status is ResumeStatus.AMBIGUOUS_OUTPUT_OWNER
+
+
+def test_lease_rejects_a_different_frozen_request_digest(tmp_path):
+    request = request_fixture(tmp_path)
+    write_frozen_request(tmp_path, request)
+    before = (tmp_path / "request.json").read_bytes()
+    with pytest.raises(OutputLeaseError) as conflict:
+        acquire_output_lease(tmp_path, "4" * 64)
+    assert conflict.value.status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+    assert (tmp_path / "request.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+def test_state_transitions_preserve_digest_and_history_atomically(tmp_path, terminal):
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    write_frozen_request(tmp_path, request)
+    write_resume_state(tmp_path, initial_resume_state(request))
+    transition_resume_state(tmp_path, "preparing_environment", request_digest=digest)
+    transition_resume_state(tmp_path, "running", request_digest=digest)
+    final = transition_resume_state(tmp_path, terminal, request_digest=digest)
+    assert final["request_digest"] == digest
+    assert [entry["state"] for entry in final["history"]] == [
+        "created", "preparing_environment", "running", terminal,
+    ]
+    state_path = tmp_path / "state.json"
+    before = state_path.read_bytes()
+    with pytest.raises(ValueError, match="does not match"):
+        transition_resume_state(tmp_path, "completed", request_digest="5" * 64)
+    assert state_path.read_bytes() == before
+
+
+def test_inspection_never_creates_output_ownership_metadata(tmp_path):
+    request = request_fixture(tmp_path)
+    write_frozen_request(tmp_path, request)
+    before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    inspect_resume(tmp_path)
+    after = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert after == before
+    assert not (tmp_path / ".analysis_cache").exists()
 
 
 def test_freeze_input_records_hashes_shared_file_once_and_records_exact_identity(tmp_path, monkeypatch):
