@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import errno
@@ -85,7 +85,6 @@ class OutputLeaseError(RuntimeError):
 # Task 11 owns evidence reconstruction.  Task 8 exposes only this narrow
 # integration seam and refuses legacy adoption when that builder is absent.
 LEGACY_RESUME_BUILDER = None
-_CONFIRMED_RESUME_TOKEN = object()
 
 
 @dataclass(frozen=True)
@@ -116,6 +115,44 @@ class ResumeInspection:
     pending_work: tuple[str, ...]
     message: str
     checkpoint_evidence: tuple[str, ...] = ()
+    _confirmation: object = field(default=None, init=False, repr=False, compare=False)
+
+
+class _ConfirmedResumeCapability:
+    """Single-use authority tied to one lease and one revalidated snapshot."""
+
+    def __init__(self, lease, root, inspection, request, state):
+        self.lease = lease
+        self.root = root
+        self.inspection = inspection
+        self.request_bytes = _canonical_bytes(request)
+        self.inspection_state_bytes = _canonical_bytes(inspection.state)
+        self.state_bytes = _canonical_bytes(state)
+        self.input_checks = inspection.input_checks
+        self.checkpoint_evidence = inspection.checkpoint_evidence
+        self.pending_work = inspection.pending_work
+        self.status = inspection.status
+        self.used = False
+        self.persisted = False
+
+
+def _require_confirmation_capability(inspection, lease, root, request_digest):
+    capability = getattr(inspection, "_confirmation", None)
+    if not isinstance(capability, _ConfirmedResumeCapability) or capability.inspection is not inspection:
+        raise ValueError("confirmed resume requires a lease-held revalidation proof")
+    if capability.used or capability.lease is not lease or capability.root != root:
+        raise ValueError("resume revalidation proof is used or belongs to another lease/output")
+    _require_active_lease(lease, root, request_digest)
+    if _canonical_bytes(read_frozen_request(root)) != capability.request_bytes:
+        raise ValueError("request changed after locked revalidation")
+    if (_canonical_bytes(inspection.request) != capability.request_bytes
+            or _canonical_bytes(inspection.state) != capability.inspection_state_bytes
+            or inspection.status is not capability.status
+            or inspection.pending_work != capability.pending_work):
+        raise ValueError("confirmation snapshot changed after locked revalidation")
+    if inspection.input_checks != capability.input_checks or inspection.checkpoint_evidence != capability.checkpoint_evidence:
+        raise ValueError("resume evidence changed after locked revalidation")
+    return capability
 
 
 _INPUT_CHUNK_BYTES = 1024 * 1024
@@ -850,9 +887,17 @@ def transition_resume_state(
     *,
     request_digest: str,
     lease: AnalysisOutputLease,
-    _confirmation_token=None,
 ) -> dict[str, object]:
     """Atomically publish one valid state transition without losing history."""
+    return _transition_resume_state(
+        output_dir, target, request_digest=request_digest, lease=lease,
+        confirmation=None,
+    )
+
+
+def _transition_resume_state(
+    output_dir, target, *, request_digest, lease, confirmation,
+) -> dict[str, object]:
     root = _trusted_output_dir(output_dir)
     request_digest = _digest(request_digest, "request_digest")
     if not isinstance(lease, AnalysisOutputLease):
@@ -871,8 +916,10 @@ def transition_resume_state(
             raise ValueError("Invalid resume state JSON") from exc
         target = _nonblank(target, "target state")
         if current["state"] == "cancelled" and target == "running":
-            if _confirmation_token is not _CONFIRMED_RESUME_TOKEN:
+            if not isinstance(confirmation, _ConfirmedResumeCapability) or not confirmation.persisted or confirmation.used:
                 raise ValueError("cancelled -> running requires confirmed resume")
+            if confirmation.lease is not lease or confirmation.root != root or _canonical_bytes(current) != confirmation.state_bytes:
+                raise ValueError("cancelled -> running requires current locked revalidation")
         elif target not in _STATE_TRANSITIONS[current["state"]]:
             raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
         updated = {
@@ -900,13 +947,17 @@ def confirm_resume_state(
         raise ValueError("confirmed resume requires a successful revalidation proof")
     if proof.request is None or proof.request.get("request_digest") != request_digest:
         raise ValueError("resume proof does not match request digest")
-    current = read_resume_state(output_dir)
-    if proof.state is None or proof.state.get("request_digest") != current["request_digest"]:
-        raise ValueError("resume proof state is stale")
-    return transition_resume_state(
-        output_dir, "running", request_digest=request_digest, lease=lease,
-        _confirmation_token=_CONFIRMED_RESUME_TOKEN,
-    )
+    root = _trusted_output_dir(output_dir)
+    with lease._state_lock:
+        capability = _require_confirmation_capability(proof, lease, root, request_digest)
+        if not capability.persisted or _canonical_bytes(read_resume_state(root)) != capability.state_bytes:
+            raise ValueError("resume proof state is stale or was not persisted")
+        result = _transition_resume_state(
+            root, "running", request_digest=request_digest, lease=lease,
+            confirmation=capability,
+        )
+        capability.used = True
+        return result
 
 
 def revalidate_confirmed_resume(
@@ -918,31 +969,30 @@ def revalidate_confirmed_resume(
 ) -> ResumeInspection:
     """Re-read every resume identity while the caller owns the output lease."""
     if inspection.status not in {
-        ResumeStatus.RESUMABLE_EXACT,
-        ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
-        ResumeStatus.LEGACY_RECOVERY_POSSIBLE,
-    }:
+        ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+    } or inspection.request is None or inspection.state is None:
         raise ValueError("resume confirmation requires a resumable preview")
     root = _trusted_output_dir(output_dir)
-    request = read_frozen_request(root)
-    if lease.request_digest != request["request_digest"]:
-        raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, "output lease digest changed")
-    state = read_resume_state(root)
-    if inspection.request is not None and inspection.request.get("request_digest") != request["request_digest"]:
-        raise ValueError("request changed after preview")
-    if inspection.state is not None and (
-        inspection.state.get("state") != state.get("state")
-        or dict(inspection.state) != dict(state)
-    ):
-        raise ValueError("state changed after preview")
-    current = inspect_resume(root, proposed_relocations=proposed_relocations)
-    if current.status not in {ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS}:
-        raise ValueError(f"resume evidence changed after preview: {current.status.value}")
-    if current.request is None or current.request["request_digest"] != request["request_digest"]:
-        raise ValueError("request digest changed after preview")
-    if current.state is None or current.state["request_digest"] != state["request_digest"]:
-        raise ValueError("state changed after preview")
-    return current
+    if not isinstance(lease, AnalysisOutputLease):
+        raise TypeError("confirmed resume requires an AnalysisOutputLease")
+    with lease._state_lock:
+        request = read_frozen_request(root)
+        _require_active_lease(lease, root, request["request_digest"])
+        state = read_resume_state(root)
+        if _canonical_bytes(inspection.request) != _canonical_bytes(request):
+            raise ValueError("request changed after preview")
+        if _canonical_bytes(inspection.state) != _canonical_bytes(state):
+            raise ValueError("state changed after preview")
+        current = inspect_resume(root, proposed_relocations=proposed_relocations)
+        if current.status not in {ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS}:
+            raise ValueError(f"resume evidence changed after preview: {current.status.value}")
+        if current.request is None or current.request["request_digest"] != request["request_digest"]:
+            raise ValueError("request digest changed after preview")
+        if current.state is None or _canonical_bytes(current.state) != _canonical_bytes(state):
+            raise ValueError("state changed after preview")
+        capability = _ConfirmedResumeCapability(lease, root, current, request, state)
+        object.__setattr__(current, "_confirmation", capability)
+        return current
 
 
 def adopt_legacy_resume_under_lease(
@@ -951,6 +1001,7 @@ def adopt_legacy_resume_under_lease(
     *,
     lease: AnalysisOutputLease,
     builder=None,
+    prepare_request=None,
 ) -> dict[str, object]:
     """Adopt legacy evidence only through the dedicated Task 11 builder."""
     if inspection.status is not ResumeStatus.LEGACY_RECOVERY_POSSIBLE:
@@ -987,6 +1038,8 @@ def adopt_legacy_resume_under_lease(
     root = _trusted_output_dir(output_dir)
     request["output_dir"] = str(root)
     request["request_digest"] = canonical_request_digest(request)
+    if prepare_request is not None:
+        prepare_request(request)
     lease.bind_request_digest(request["request_digest"])
     adoption_marker = root / ".analysis_cache" / "resume" / "adoption.pending"
     atomic_write_json(adoption_marker, {"request_digest": request["request_digest"]})
@@ -1009,31 +1062,41 @@ def persist_confirmed_resume(
 ) -> dict[str, object]:
     """Persist only approved presentation relocations and resume provenance."""
     root = _trusted_output_dir(output_dir)
-    request = read_frozen_request(root)
-    state = read_resume_state(root)
-    relocations = {str(key): str(Path(value).resolve()) for key, value in (proposed_relocations or {}).items()}
-    checks = {input_relocation_key(InputIdentity(**raw)): check for raw, check in zip(request["inputs"], inspection.input_checks, strict=True)}
-    for key, path in relocations.items():
-        if key not in checks or checks[key].status not in {_INPUT_RELOCATED, _INPUT_EXACT}:
-            raise ValueError("unverified input relocation")
-        if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
-            raise ValueError("relocation changed after input verification")
-    updated = dict(state)
-    # Persist only paths validated by this confirmation.  A prior relocation
-    # is deliberately pruned when the original path becomes valid again.
-    updated["approved_relocations"] = {
-        key: path for key, path in relocations.items()
-        if checks[key].status == _INPUT_RELOCATED
-    }
-    updated["resume_history"] = [*updated.get("resume_history", []), {
-        "at": _utc_now(), "request_digest": request["request_digest"],
-        "relocations": dict(relocations),
-        "verified_checkpoint_count": len(inspection.checkpoint_evidence),
-        "pending_operation_count": len(inspection.pending_work),
-    }]
-    updated["resume_count"] = int(updated.get("resume_count", 0)) + 1
-    write_resume_state(root, updated, lease=lease)
-    return updated
+    if not isinstance(lease, AnalysisOutputLease):
+        raise TypeError("confirmed resume requires an AnalysisOutputLease")
+    with lease._state_lock:
+        request = read_frozen_request(root)
+        capability = _require_confirmation_capability(
+            inspection, lease, root, request["request_digest"],
+        )
+        if _canonical_bytes(read_resume_state(root)) != capability.state_bytes:
+            raise ValueError("resume state changed after locked revalidation")
+        state = read_resume_state(root)
+        relocations = {str(key): str(Path(value).resolve()) for key, value in (proposed_relocations or {}).items()}
+        checks = {input_relocation_key(InputIdentity(**raw)): check for raw, check in zip(request["inputs"], inspection.input_checks, strict=True)}
+        for key, path in relocations.items():
+            if key not in checks or checks[key].status not in {_INPUT_RELOCATED, _INPUT_EXACT}:
+                raise ValueError("unverified input relocation")
+            if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
+                raise ValueError("relocation changed after input verification")
+        updated = dict(state)
+        # Persist only paths validated by this confirmation.  A prior relocation
+        # is deliberately pruned when the original path becomes valid again.
+        updated["approved_relocations"] = {
+            key: path for key, path in relocations.items()
+            if checks[key].status == _INPUT_RELOCATED
+        }
+        updated["resume_history"] = [*updated.get("resume_history", []), {
+            "at": _utc_now(), "request_digest": request["request_digest"],
+            "relocations": dict(relocations),
+            "verified_checkpoint_count": len(inspection.checkpoint_evidence),
+            "pending_operation_count": len(inspection.pending_work),
+        }]
+        updated["resume_count"] = int(updated.get("resume_count", 0)) + 1
+        write_resume_state(root, updated, lease=lease)
+        capability.state_bytes = _canonical_bytes(updated)
+        capability.persisted = True
+        return updated
 
 
 def _inspection(status: ResumeStatus, message: str, *, request=None, state=None) -> ResumeInspection:

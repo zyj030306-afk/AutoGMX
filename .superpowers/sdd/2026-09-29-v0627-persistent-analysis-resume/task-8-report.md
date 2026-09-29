@@ -121,3 +121,77 @@ Round 3 verification:
 python -m pytest --basetemp .pytest-tmp-task8-round3-final tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py -q
 82 passed, 9 warnings in 28.91s
 ```
+
+## Review round 4 fixes
+
+Changed files: `analysis/resume.py`, `app/gui/main_window.py`,
+`tests/test_analysis_resume_confirmation_v0627.py`, and this report.
+
+- `confirm_resume_state()` now requires a single-use capability attached only by
+  successful, live-lease `revalidate_confirmed_resume()`. It binds the resolved
+  output root, lease object, immutable request snapshot, complete state and
+  inspection snapshot, verified input/checkpoint evidence, and the exact
+  persisted resume state. An ordinary preview inspection, stale state, another
+  lease, or a consumed proof cannot authorize the cancelled-to-running edge.
+  The public transition function has no confirmation override.
+- The real `ResidueFocusPanel.restore_draft()` receives the frozen frame or
+  time value, selection, and interaction setting. Widget values are checked
+  after restoration; missing catalog keys, unavailable catalogs, and unsupported
+  report languages fail visibly. No unsupported language option is added.
+- The confirmed handler prepares the complete frozen UI before changing resume
+  metadata, clearing the stop marker, or publishing `running`. The Task 11
+  legacy builder seam accepts the same preparation callback before adopting
+  request/state files, and remains fail-closed without actual evidence.
+- Replaced synthetic ordering and repeated-resume tests with two actual dialog
+  confirmation → page handler → existing worker construction/start → stop-marker
+  write → terminal callback cycles. A deterministic Qt worker substitutes only
+  for GROMACS. Tests assert the eight-event order, two durable cancellations,
+  immutable request bytes/digest, and `resume_count == 2`. Additional tests use
+  real Qt controls and catalogs and verify that restoration failure leaves
+  state and stop-marker bytes unchanged.
+
+Exact verification command:
+
+```
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider --basetemp .pytest-tmp-task8-round4-verified tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py -q
+```
+
+Complete output:
+
+```
+................................................................
+........ [ 85%]
+............                                                             [100%]
+============================== warnings summary ===============================
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[trusted]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[tampered]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[missing]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[failed]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[cancelled]
+tests/test_analysis_persistent_resume_v0627.py::test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline
+tests/test_analysis_resume_gui_v0627.py::test_only_real_trusted_complete_cache_classifies_completed
+tests/test_analysis_resume_gui_v0627.py::test_cancel_during_real_output_hash_joins_readonly_worker[artifact]
+  C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\_pytest\unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored while calling deallocator <function ReaderBase.__del__ at 0x0000021AC0D3C1A0>: None
+
+  Traceback (most recent call last):
+    File "C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\MDAnalysis\coordinates\base.py", line 1533, in __del__
+      self.close()
+      ~~~~~~~~~~^^
+    File "C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\MDAnalysis\coordinates\XDR.py", line 204, in close
+      self._xdr.close()
+      ^^^^^^^^^
+  AttributeError: 'XTCReader' object has no attribute '_xdr'
+
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+84 passed, 8 warnings in 37.34s
+```
+
+Self-review: `git diff --check` passed. No GROMACS command, sampling rule,
+scientific identity, implementation generation, or worker algorithm changed.
+The request file remains byte-for-byte immutable across both resumed cycles.
+The eight warnings arise from the pre-existing MDAnalysis `XTCReader` destructor
+in the focused suite. No real GROMACS run or Windows crash-restart validation
+was performed. Legacy adoption remains unavailable until Task 11 supplies a
+complete evidence builder.

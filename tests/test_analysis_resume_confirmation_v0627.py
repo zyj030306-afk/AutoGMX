@@ -1,13 +1,13 @@
 """Confirmed analysis resume ordering and immutable-request regressions."""
 
 from dataclasses import asdict
-import json
 from pathlib import Path
+import time
 
 import pytest
 
 import analysis.resume as resume
-from workflow.control import clear_stop_request
+from workflow.control import request_stop, stop_request_path, stop_requested
 
 
 def _fixture(tmp_path: Path):
@@ -33,8 +33,8 @@ def _fixture(tmp_path: Path):
         resume.write_resume_state(root, resume.initial_resume_state(request), lease=lease)
         resume.transition_resume_state(root, "preparing_environment",
                                        request_digest=request["request_digest"], lease=lease)
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
-                                    proof=resume.inspect_resume(root))
+        resume.transition_resume_state(root, "running",
+                                       request_digest=request["request_digest"], lease=lease)
         resume.transition_resume_state(root, "cancelled",
                                        request_digest=request["request_digest"], lease=lease)
     return root, request, topology
@@ -84,58 +84,39 @@ def test_resume_state_rejects_unconfirmed_cancelled_to_running(tmp_path):
             resume.transition_resume_state(root, "running",
                                            request_digest=request["request_digest"], lease=lease,
                                            confirmed_resume=True)
+        with pytest.raises(ValueError, match="lease-held revalidation proof"):
+            resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                        proof=resume.inspect_resume(root))
+        checked = resume.revalidate_confirmed_resume(root, resume.inspect_resume(root),
+                                                      proposed_relocations={}, lease=lease)
+        resume.persist_confirmed_resume(root, checked, proposed_relocations={}, lease=lease)
         resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
-                                    proof=resume.inspect_resume(root))
+                                    proof=checked)
+        with pytest.raises(ValueError, match="used"):
+            resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                        proof=checked)
     assert resume.read_resume_state(root)["state"] == "running"
 
 
-def test_confirmed_order_is_exactly_the_required_eight_events(tmp_path):
+def test_revalidation_proof_is_bound_to_one_live_lease_and_state(tmp_path):
     root, request, _ = _fixture(tmp_path)
-    events = ["confirmed"]
-    inspection = resume.inspect_resume(root)
-    with resume.acquire_output_lease(root, request["request_digest"]) as lease:
-        events.append("lease_acquired")
-        checked = resume.revalidate_confirmed_resume(
-            root, inspection, proposed_relocations={}, lease=lease,
-        )
-        events.extend(("request_revalidated", "inputs_revalidated"))
-        resume.persist_confirmed_resume(
-            root, checked, proposed_relocations={}, lease=lease,
-        )
-        events.append("relocations_persisted")
-        clear_stop_request(root, "analysis")
-        events.append("stop_cleared")
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
-                                    proof=checked)
-        events.append("state_running")
-        events.append("existing_worker_started")
-    assert events == [
-        "confirmed", "lease_acquired", "request_revalidated", "inputs_revalidated",
-        "relocations_persisted", "stop_cleared", "state_running", "existing_worker_started",
-    ]
-
-
-def test_two_confirmed_resumes_preserve_request_bytes_and_digest(tmp_path):
-    root, request, _ = _fixture(tmp_path)
-    before = (root / "request.json").read_bytes()
-    for _ in range(2):
-        inspection = resume.inspect_resume(root)
-        with resume.acquire_output_lease(root, request["request_digest"]) as lease:
-            checked = resume.revalidate_confirmed_resume(
-                root, inspection, proposed_relocations={}, lease=lease,
-            )
-            resume.persist_confirmed_resume(
-                root, checked, proposed_relocations={}, lease=lease,
-            )
-            resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
-                                        proof=checked)
-            resume.transition_resume_state(
-                root, "cancelled", request_digest=request["request_digest"], lease=lease,
-            )
-    assert (root / "request.json").read_bytes() == before
-    assert resume.read_frozen_request(root)["request_digest"] == request["request_digest"]
-    state = resume.read_resume_state(root)
-    assert state["resume_count"] == 2
+    preview = resume.inspect_resume(root)
+    with resume.acquire_output_lease(root, request["request_digest"]) as first:
+        checked = resume.revalidate_confirmed_resume(root, preview,
+                                                      proposed_relocations={}, lease=first)
+        state = resume.read_resume_state(root)
+        changed = dict(state)
+        changed["resume_count"] = 1
+        resume.write_resume_state(root, changed, lease=first)
+        with pytest.raises(ValueError, match="state changed"):
+            resume.persist_confirmed_resume(root, checked, proposed_relocations={}, lease=first)
+    with resume.acquire_output_lease(root, request["request_digest"]) as second:
+        with pytest.raises(ValueError, match="another lease"):
+            resume.persist_confirmed_resume(root, checked, proposed_relocations={}, lease=second)
+        with pytest.raises(ValueError, match="lease-held revalidation proof"):
+            resume.confirm_resume_state(root, request_digest=request["request_digest"],
+                                        lease=second, proof=resume.inspect_resume(root))
+    assert resume.read_resume_state(root)["state"] == "cancelled"
 
 
 def test_relocation_is_pruned_when_original_path_is_valid_again(tmp_path):
@@ -198,8 +179,11 @@ def test_legacy_adoption_requires_fresh_complete_builder_and_preserves_provenanc
         )
         resume.transition_resume_state(root, "preparing_environment",
                                        request_digest=adopted["request_digest"], lease=lease)
+        checked = resume.revalidate_confirmed_resume(root, resume.inspect_resume(root),
+                                                      proposed_relocations={}, lease=lease)
+        resume.persist_confirmed_resume(root, checked, proposed_relocations={}, lease=lease)
         resume.confirm_resume_state(root, request_digest=adopted["request_digest"], lease=lease,
-                                    proof=resume.inspect_resume(root))
+                                    proof=checked)
     assert builder_calls == [(None, True, None)]
     assert resume.read_resume_state(root)["migration_provenance"]["source_version"] == "0.6.26"
 
@@ -227,78 +211,199 @@ def test_legacy_partial_publication_is_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(resume, "write_resume_state", original_write)
 
 
-def test_frozen_presentation_controls_are_restored_before_lock():
-    from types import SimpleNamespace
-    from app.gui.main_window import AnalysisPage
-    class Value:
-        def __init__(self): self.values = []
-        def setValue(self, value): self.values.append(value)
-        def setChecked(self, value): self.values.append(value)
-    class Combo(Value):
-        def findData(self, value): self.values.append(("find", value)); return 2
-        def setCurrentIndex(self, value): self.values.append(("index", value))
-    panel = SimpleNamespace(calls=[])
-    panel.restore_draft = lambda value: panel.calls.append(value)
-    page = SimpleNamespace(
-        start_ns=Value(), end_ns=Value(), max_analysis_frames=Value(),
-        analysis_cpu_threads=Value(), animation_max_frames=Value(), animation_fps=Value(),
-        generate_complex_only=Value(), multimer_mode=Value(), use_end=Value(),
-        report_language=Combo(), rmsd_reference_mode=Combo(), residue_focus_panel=panel,
-    )
-    AnalysisPage._restore_frozen_request_controls(page, {"request": {
+@pytest.mark.parametrize("mode,value", [("frame", 17), ("time_ns", 2.75)])
+def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, mode, value):
+    from selected_residue_v0601_helpers import make_analysis_page, make_catalog
+    page = make_analysis_page(monkeypatch)
+    page.residue_focus_panel.set_catalog(make_catalog())
+    frozen = {"request": {
         "start_ns": 1.5, "end_ns": 4.0, "end_enabled": True,
         "max_analysis_frames": 500, "analysis_cpu_threads": 3,
         "animation_max_frames": 100, "animation_fps": 24,
         "generate_complex_only": True, "multimer_mode": True,
-        "report_language": "en", "rmsd_reference_mode": "tpr",
-        "residue_request": {"selected_keys": ["A:1"]},
-    }})
-    assert page.start_ns.values == [1.5]
-    assert page.use_end.values == [True]
-    assert page.report_language.values[-1] == ("index", 2)
-    assert page.rmsd_reference_mode.values[-1] == ("index", 2)
-    assert page.residue_focus_panel.calls[0].table_checked_keys == ("A:1",)
+        "report_language": "zh", "rmsd_reference_mode": "tpr",
+        "residue_request": {"selected_keys": ["residue:0", "residue:1"],
+                            "reference": {"mode": mode, "value": value},
+                            "analyze_interactions": True},
+    }}
+    try:
+        page._restore_frozen_request_controls(frozen)
+        draft = page.residue_focus_panel.export_draft()
+        assert draft.table_checked_keys == ("residue:0", "residue:1")
+        assert draft.reference_mode == mode
+        assert (draft.reference_frame if mode == "frame" else draft.reference_time_ns) == value
+        assert draft.analyze_interactions
+        assert page.report_language.currentData() == "zh"
+        assert page.rmsd_reference_mode.currentData() == "tpr"
+        assert page.start_ns.value() == 1.5
+    finally:
+        page.deleteLater()
 
 
-def test_gui_confirmed_handler_exercises_production_order(monkeypatch, tmp_path):
+def test_real_frozen_restore_rejects_missing_catalog_key_and_language(monkeypatch):
+    from selected_residue_v0601_helpers import make_analysis_page, make_catalog
+    page = make_analysis_page(monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="catalog"):
+            page._restore_frozen_request_controls({"request": {
+                "residue_request": {"selected_keys": ["residue:1"]},
+            }})
+        page.residue_focus_panel.set_catalog(make_catalog())
+        with pytest.raises(ValueError, match="absent from the loaded catalog"):
+            page._restore_frozen_request_controls({"request": {
+                "residue_request": {"selected_keys": ["missing:key"]},
+            }})
+        count = page.report_language.count()
+        with pytest.raises(ValueError, match="report_language.*unsupported"):
+            page._restore_frozen_request_controls({"request": {"report_language": "en"}})
+        assert page.report_language.count() == count
+        assert page.report_language.currentData() == "zh"
+    finally:
+        page.deleteLater()
+
+
+def _wait_for_qt(application, predicate):
+    deadline = time.monotonic() + 10
+    while not predicate() and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(0.005)
+    assert predicate(), "Qt worker handoff did not complete"
+
+
+def test_two_real_confirmed_resume_cycles_and_production_order(monkeypatch, tmp_path,
+                                                               keep_qapplication_alive):
+    from PySide6.QtCore import QObject, Signal, Slot
     from selected_residue_v0601_helpers import make_analysis_page
     from app.gui import main_window as gui
-    root, _, _ = _fixture(tmp_path)
+    from app.gui.analysis_resume_dialog import AnalysisResumeDialog
+
+    root, request, _ = _fixture(tmp_path)
+    request_bytes = (root / "request.json").read_bytes()
     page = make_analysis_page(monkeypatch)
     page._resume_preview_output_dir = root
-    page._append_analysis_log = lambda *_args: None
-    page._start_frozen_single_analysis = lambda: events.append("existing_worker_started")
-    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *_args: None)
-    inspection = resume.inspect_resume(root)
-    events = ["confirmed"]
-    real_lease = gui.acquire_output_lease
-    real_revalidate = gui.revalidate_confirmed_resume
-    real_persist = gui.persist_confirmed_resume
-    real_clear = gui.clear_stop_request
-    real_confirm = gui.confirm_resume_state
+    warnings = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *args: gui.QMessageBox.Yes)
+    events = []
+
+    class FakeWorker(QObject):
+        started = Signal()
+        progress = Signal(str, float)
+        timing = Signal(object)
+        finished = Signal(object)
+        failed = Signal(str)
+        cancelled = Signal(str)
+
+        def __init__(self, output):
+            super().__init__()
+            self.output = output
+
+        @Slot()
+        def run(self):
+            assert resume.read_resume_state(self.output)["state"] == "running"
+            assert not stop_request_path(self.output, "analysis").exists()
+            events.append("existing_worker_started")
+            self.started.emit()
+            deadline = time.monotonic() + 10
+            while not stop_requested(stop_request_path(self.output, "analysis")) and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.cancelled.emit("deterministic stopped worker")
+
+    monkeypatch.setattr(gui, "StandaloneAnalysisWorker",
+                        lambda *args, **kwargs: FakeWorker(args[1]))
+    original_lease = gui.acquire_output_lease
+    original_revalidate = gui.revalidate_confirmed_resume
+    original_persist = gui.persist_confirmed_resume
+    original_clear = gui.clear_stop_request
+    original_confirm = gui.confirm_resume_state
+
     def lease(*args, **kwargs):
-        value = real_lease(*args, **kwargs); events.append("lease_acquired"); return value
+        result = original_lease(*args, **kwargs)
+        events.append("lease_acquired")
+        return result
+
     def revalidate(*args, **kwargs):
-        value = real_revalidate(*args, **kwargs)
-        events.extend(("request_revalidated", "inputs_revalidated")); return value
+        result = original_revalidate(*args, **kwargs)
+        events.extend(("request_revalidated", "inputs_revalidated"))
+        return result
+
     def persist(*args, **kwargs):
-        value = real_persist(*args, **kwargs); events.append("relocations_persisted"); return value
+        result = original_persist(*args, **kwargs)
+        events.append("relocations_persisted")
+        return result
+
     def clear(*args, **kwargs):
-        value = real_clear(*args, **kwargs); events.append("stop_cleared"); return value
+        assert stop_request_path(root, "analysis").exists()
+        result = original_clear(*args, **kwargs)
+        events.append("stop_cleared")
+        return result
+
     def confirm(*args, **kwargs):
-        value = real_confirm(*args, **kwargs); events.append("state_running"); return value
+        result = original_confirm(*args, **kwargs)
+        events.append("state_running")
+        return result
+
     monkeypatch.setattr(gui, "acquire_output_lease", lease)
     monkeypatch.setattr(gui, "revalidate_confirmed_resume", revalidate)
     monkeypatch.setattr(gui, "persist_confirmed_resume", persist)
     monkeypatch.setattr(gui, "clear_stop_request", clear)
     monkeypatch.setattr(gui, "confirm_resume_state", confirm)
     try:
-        page._on_resume_preview_action("resume", inspection, {})
-        assert events == [
-            "confirmed", "lease_acquired", "request_revalidated", "inputs_revalidated",
-            "relocations_persisted", "stop_cleared", "state_running", "existing_worker_started",
-        ]
+        for cycle in range(2):
+            request_stop(root, scope="analysis", reason="prior stop")
+            dialog = AnalysisResumeDialog(root, page)
+            dialog.render_inspection(resume.inspect_resume(root))
+            dialog.actionRequested.connect(lambda action, inspection, moves: (
+                events.append("confirmed"),
+                page._on_resume_preview_action(action, inspection, moves),
+            ))
+            dialog.confirm_button.click()
+            _wait_for_qt(keep_qapplication_alive, lambda: events.count("existing_worker_started") == cycle + 1)
+            assert events[-8:] == [
+                "confirmed", "lease_acquired", "request_revalidated", "inputs_revalidated",
+                "relocations_persisted", "stop_cleared", "state_running", "existing_worker_started",
+            ]
+            page._stop_analysis()
+            assert stop_request_path(root, "analysis").exists()
+            _wait_for_qt(keep_qapplication_alive, lambda: page._thread is None and page._analysis_output_lease is None)
+            assert resume.read_resume_state(root)["state"] == "cancelled"
+            assert (root / "request.json").read_bytes() == request_bytes
+            assert resume.read_frozen_request(root)["request_digest"] == request["request_digest"]
+            dialog.deleteLater()
+        assert resume.read_resume_state(root)["resume_count"] == 2
+        assert not warnings
     finally:
         if page._analysis_output_lease is not None:
             page._analysis_output_lease.close()
+        page.deleteLater()
+
+
+def test_restore_failure_preserves_running_boundary_and_stop_marker(monkeypatch, tmp_path):
+    from selected_residue_v0601_helpers import make_analysis_page
+    from app.gui import main_window as gui
+    root, request, _ = _fixture(tmp_path)
+    request["request"]["report_language"] = "en"
+    # Build a separate immutable request with unsupported presentation value.
+    other = tmp_path / "unsupported"
+    other.mkdir()
+    request["output_dir"] = str(other.resolve())
+    request["request_digest"] = resume.canonical_request_digest(request)
+    resume.write_frozen_request(other, request)
+    with resume.acquire_output_lease(other, request["request_digest"]) as lease:
+        resume.write_resume_state(other, resume.initial_resume_state(request), lease=lease)
+        resume.transition_resume_state(other, "preparing_environment", request_digest=request["request_digest"], lease=lease)
+        resume.transition_resume_state(other, "running", request_digest=request["request_digest"], lease=lease)
+        resume.transition_resume_state(other, "cancelled", request_digest=request["request_digest"], lease=lease)
+    marker = request_stop(other, scope="analysis", reason="prior stop")
+    before_state, before_marker = (other / "state.json").read_bytes(), marker.read_bytes()
+    page = make_analysis_page(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    try:
+        page._on_resume_preview_action("resume", resume.inspect_resume(other), {})
+        assert warnings and "report_language" in warnings[0]
+        assert (other / "state.json").read_bytes() == before_state
+        assert marker.read_bytes() == before_marker
+        assert page._thread is None
+    finally:
         page.deleteLater()

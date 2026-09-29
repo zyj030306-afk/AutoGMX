@@ -12461,7 +12461,10 @@ class AnalysisPage(QWidget):
             lease = acquire_output_lease(output_dir, digest)
             self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
             if is_legacy:
-                request = adopt_legacy_resume_under_lease(output_dir, inspection, lease=lease)
+                request = adopt_legacy_resume_under_lease(
+                    output_dir, inspection, lease=lease,
+                    prepare_request=self._restore_frozen_request_controls,
+                )
                 transition_resume_state(
                     output_dir, "preparing_environment",
                     request_digest=request["request_digest"], lease=lease,
@@ -12477,6 +12480,8 @@ class AnalysisPage(QWidget):
                 )
             self._append_analysis_log("[ANALYSIS-RESUME] schema/digest load; request revalidated")
             self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
+            if not is_legacy:
+                self._restore_frozen_request_controls(current.request)
             persist_confirmed_resume(
                 output_dir, current, proposed_relocations=relocations, lease=lease,
             )
@@ -12497,7 +12502,6 @@ class AnalysisPage(QWidget):
             self.run_button.setText("继续分析")
             self.run_button.setEnabled(False)
             self.stop_analysis_button.setEnabled(True)
-            self._restore_frozen_request_controls(self._frozen_single_request)
             self._set_resume_scientific_controls_locked(True)
             self._start_frozen_single_analysis()
         except Exception as exc:
@@ -13531,6 +13535,8 @@ class AnalysisPage(QWidget):
             setter = getattr(control, "setValue", None)
             if callable(setter) and values.get(key) is not None:
                 setter(values[key])
+                if control.value() != values[key]:
+                    raise ValueError(f"frozen {key} cannot be represented by this control")
         for key, name in {
             "generate_complex_only": "generate_complex_only",
             "multimer_mode": "multimer_mode",
@@ -13556,15 +13562,13 @@ class AnalysisPage(QWidget):
             index_setter = getattr(control, "setCurrentIndex", None)
             if callable(finder) and callable(index_setter):
                 index = finder(value)
-                if index < 0 and callable(getattr(control, "addItem", None)):
-                    control.addItem(f"未识别：{value}（按冻结请求运行）", str(value))
-                    index = finder(value)
-                if index >= 0:
-                    index_setter(index)
+                if index < 0:
+                    raise ValueError(f"frozen {key} value {value!r} is unsupported by this version")
+                index_setter(index)
+                if control.currentData() != value:
+                    raise ValueError(f"frozen {key} value could not be restored")
             else:
-                setter = getattr(control, "setCurrentText", None)
-                if callable(setter):
-                    setter(str(value))
+                raise ValueError(f"frozen {key} control cannot restore its value")
         residue_panel = getattr(self, "residue_focus_panel", None)
         if values.get("residue_request") is not None:
             from .residue_focus import ResidueFocusDraft
@@ -13572,16 +13576,31 @@ class AnalysisPage(QWidget):
             if not isinstance(raw, Mapping):
                 raise ValueError("frozen residue presentation state is invalid")
             restore = getattr(residue_panel, "restore_draft", None)
-            if callable(restore):
-                draft = ResidueFocusDraft(
-                    table_checked_keys=tuple(raw.get("selected_keys", ())),
-                    manual_expression="",
-                    reference_mode=str((raw.get("reference") or {}).get("mode", "first")),
-                    reference_frame=1,
-                    reference_time_ns=0.0,
-                    analyze_interactions=bool(raw.get("analyze_interactions", False)),
-                )
-                restore(draft)
+            if not callable(restore):
+                raise ValueError("residue controls are unavailable for frozen request restoration")
+            reference = raw.get("reference") or {}
+            if not isinstance(reference, Mapping):
+                raise ValueError("frozen residue reference is invalid")
+            mode = str(reference.get("mode", "first"))
+            value = reference.get("value")
+            if mode in {"frame", "time_ns"} and value is None:
+                raise ValueError(f"frozen residue reference {mode} has no value")
+            if mode == "frame" and (not isinstance(value, (int, float)) or int(value) != value):
+                raise ValueError("frozen residue reference frame is not an integer")
+            draft = ResidueFocusDraft(
+                table_checked_keys=tuple(sorted(raw.get("selected_keys", ()))),
+                manual_expression="",
+                reference_mode=mode,
+                reference_frame=int(value) if mode == "frame" and value is not None else 1,
+                reference_time_ns=float(value) if mode == "time_ns" and value is not None else 0.0,
+                analyze_interactions=bool(raw.get("analyze_interactions", False)),
+            )
+            missing = restore(draft)
+            if missing:
+                raise ValueError(f"frozen residue keys are absent from the loaded catalog: {', '.join(missing)}")
+            restored = residue_panel.export_draft()
+            if restored != draft:
+                raise ValueError("frozen residue reference or selection cannot be represented by this panel")
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)
