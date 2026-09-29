@@ -94,9 +94,34 @@ _INPUT_CHANGED = "changed"
 _INPUT_RELOCATED = "relocated"
 
 
+@dataclass(frozen=True)
+class _CachedInput:
+    identity: InputIdentity
+    stat_identity: tuple[int, int, int, int]
+
+
 def _input_stat_identity(info: os.stat_result) -> tuple[int, int, int, int]:
     """Return enough stable metadata to detect a replaced input file."""
     return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
+
+
+def _validated_input_path(path: Path) -> tuple[str, os.stat_result]:
+    """Resolve a regular input only while confirming it has no links.
+
+    The second check closes the cache-key race where ``resolve()`` could have
+    followed a path that was swapped for a symlink or reparse point.
+    """
+    path = Path(path)
+    _no_links(path)
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"Input must be a regular file: {path}")
+    resolved_path = str(path.resolve())
+    _no_links(path)
+    after = path.stat()
+    if _input_stat_identity(after) != _input_stat_identity(before):
+        raise ResumeInputRaceError(path)
+    return resolved_path, after
 
 
 def hash_input(
@@ -113,10 +138,7 @@ def hash_input(
     with a link/reparse point also fails closed.
     """
     path = Path(path)
-    _no_links(path)
-    before = path.stat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"Input must be a regular file: {path}")
+    resolved_before, before = _validated_input_path(path)
     initial_size = before.st_size
     digest = hashlib.sha256()
     bytes_read = 0
@@ -139,13 +161,40 @@ def hash_input(
     except OSError as exc:
         raise ValueError(f"Unable to read input file: {path}") from exc
     try:
-        _no_links(path)
-        after = path.stat()
+        resolved_after, after = _validated_input_path(path)
     except FileNotFoundError as exc:
         raise ResumeInputRaceError(path) from exc
-    if bytes_read != initial_size or _input_stat_identity(after) != _input_stat_identity(before):
+    if (
+        bytes_read != initial_size
+        or resolved_after != resolved_before
+        or _input_stat_identity(after) != _input_stat_identity(before)
+    ):
         raise ResumeInputRaceError(path)
-    return InputIdentity(role, str(path), str(path.resolve()), bytes_read, digest.hexdigest())
+    return InputIdentity(role, str(path), resolved_after, bytes_read, digest.hexdigest())
+
+
+def _cached_hash_input(
+    role: str,
+    path: Path,
+    *,
+    cancel_event: threading.Event | None,
+    progress: Callable[[Path, int, int], None] | None,
+    cached: dict[str, _CachedInput],
+) -> InputIdentity:
+    """Return a cached digest only after revalidating the caller's path."""
+    path = Path(path)
+    resolved_path, observed = _validated_input_path(path)
+    entry = cached.get(resolved_path)
+    if entry is not None:
+        if entry.stat_identity != _input_stat_identity(observed):
+            raise ResumeInputRaceError(path)
+        return entry.identity
+    identity = hash_input(role, path, cancel_event=cancel_event, progress=progress)
+    final_path, final_stat = _validated_input_path(path)
+    if final_path != resolved_path or _input_stat_identity(final_stat) != _input_stat_identity(observed):
+        raise ResumeInputRaceError(path)
+    cached[resolved_path] = _CachedInput(identity, _input_stat_identity(final_stat))
+    return identity
 
 
 def freeze_input_records(
@@ -155,17 +204,14 @@ def freeze_input_records(
     progress: Callable[[Path, int, int], None] | None = None,
 ) -> tuple[InputIdentity, ...]:
     """Freeze every role/path pair, hashing each resolved file only once."""
-    cached: dict[str, InputIdentity] = {}
+    cached: dict[str, _CachedInput] = {}
     records: list[InputIdentity] = []
     for role, paths in role_paths.items():
         for raw_path in paths:
             path = Path(raw_path)
-            _no_links(path)
-            resolved_path = str(path.resolve())
-            identity = cached.get(resolved_path)
-            if identity is None:
-                identity = hash_input(role, path, cancel_event=cancel_event, progress=progress)
-                cached[resolved_path] = identity
+            identity = _cached_hash_input(
+                role, path, cancel_event=cancel_event, progress=progress, cached=cached,
+            )
             records.append(InputIdentity(
                 role, str(path), identity.resolved_path, identity.size_bytes, identity.sha256,
             ))
@@ -179,14 +225,12 @@ def _check_input_identity(
     relocated: bool,
     cancel_event: threading.Event | None,
     progress: Callable[[Path, int, int], None] | None,
-    cached: dict[str, InputIdentity],
+    cached: dict[str, _CachedInput],
 ) -> InputCheck:
     path = Path(path)
-    resolved_path = str(path.resolve())
-    actual = cached.get(resolved_path)
-    if actual is None:
-        actual = hash_input(record.role, path, cancel_event=cancel_event, progress=progress)
-        cached[resolved_path] = actual
+    actual = _cached_hash_input(
+        record.role, path, cancel_event=cancel_event, progress=progress, cached=cached,
+    )
     if actual.size_bytes == record.size_bytes and actual.sha256 == record.sha256:
         return InputCheck(
             record.role, _INPUT_RELOCATED if relocated else _INPUT_EXACT,
@@ -208,7 +252,7 @@ def inspect_input_records(
     it is never persisted or substituted into the frozen request.
     """
     relocations = proposed_relocations or {}
-    cached: dict[str, InputIdentity] = {}
+    cached: dict[str, _CachedInput] = {}
     checks: list[InputCheck] = []
     for record in records:
         original = Path(record.original_path)

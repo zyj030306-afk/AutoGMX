@@ -8,6 +8,7 @@ import threading
 
 import pytest
 
+import analysis.resume as resume
 from analysis.resume import (
     InputIdentity,
     ResumeCancelled,
@@ -237,3 +238,63 @@ def test_hash_input_rejects_racing_input_content(tmp_path):
 
     with pytest.raises(ResumeInputRaceError):
         hash_input("trajectory", source, progress=replace_after_read)
+
+
+def _inject_symlink_cache_race(monkeypatch, unsafe_path: Path, target: Path) -> None:
+    """Make resolve follow a newly unsafe path after its first link check."""
+    real_no_links = resume._no_links
+    real_resolve = Path.resolve
+    unsafe_checks = 0
+
+    def recheck_as_unsafe(path):
+        nonlocal unsafe_checks
+        if Path(path) == unsafe_path:
+            unsafe_checks += 1
+            if unsafe_checks > 1:
+                raise ValueError(f"Symlink or reparse point is not allowed: {unsafe_path}")
+        return real_no_links(path)
+
+    def resolve_to_target(path, *args, **kwargs):
+        if path == unsafe_path:
+            return real_resolve(target, *args, **kwargs)
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr("analysis.resume._no_links", recheck_as_unsafe)
+    monkeypatch.setattr(Path, "resolve", resolve_to_target)
+
+
+def test_inspect_input_cache_rejects_original_path_replaced_by_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "target.xtc"
+    original = tmp_path / "original.xtc"
+    target.write_bytes(b"exact bytes")
+    original.write_bytes(b"exact bytes")
+    records = freeze_input_records({"cached": [target], "trajectory": [original]})
+    _inject_symlink_cache_race(monkeypatch, original, target)
+
+    with pytest.raises(ValueError, match="Symlink or reparse"):
+        inspect_input_records(records)
+
+
+def test_inspect_input_cache_rejects_symlink_proposed_relocation(tmp_path, monkeypatch):
+    target = tmp_path / "target.xtc"
+    original = tmp_path / "original.xtc"
+    proposed = tmp_path / "proposed.xtc"
+    target.write_bytes(b"exact bytes")
+    original.write_bytes(b"exact bytes")
+    proposed.write_bytes(b"exact bytes")
+    records = freeze_input_records({"cached": [target], "trajectory": [original]})
+    original.unlink()
+    _inject_symlink_cache_race(monkeypatch, proposed, target)
+
+    with pytest.raises(ValueError, match="Symlink or reparse"):
+        inspect_input_records(records, proposed_relocations={"trajectory": proposed})
+
+
+def test_freeze_input_cache_rejects_path_swapped_to_symlink_before_cache_reuse(tmp_path, monkeypatch):
+    target = tmp_path / "target.xtc"
+    alias = tmp_path / "alias.xtc"
+    target.write_bytes(b"exact bytes")
+    alias.write_bytes(b"exact bytes")
+    _inject_symlink_cache_race(monkeypatch, alias, target)
+    with pytest.raises(ValueError, match="Symlink or reparse"):
+        freeze_input_records({"cached": [target], "trajectory": [alias]})
