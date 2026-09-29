@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -69,7 +70,8 @@ def test_frozen_request_is_immutable_and_state_is_atomic(tmp_path):
     write_frozen_request(tmp_path, request)
     write_frozen_request(tmp_path, request)
     assert read_frozen_request(tmp_path) == request
-    write_resume_state(tmp_path, initial_resume_state(request))
+    with acquire_output_lease(tmp_path, request["request_digest"]) as lease:
+        write_resume_state(tmp_path, initial_resume_state(request), lease=lease)
     assert json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))["request_digest"] == request["request_digest"]
     changed = request_fixture(tmp_path)
     changed["request"] = {"max_analysis_frames": 2500}
@@ -119,8 +121,9 @@ def test_state_digest_must_match_the_frozen_request(tmp_path):
     write_frozen_request(tmp_path, request)
     state = initial_resume_state(request)
     state["request_digest"] = "0" * 64
-    with pytest.raises(ValueError, match="does not match"):
-        write_resume_state(tmp_path, state)
+    with acquire_output_lease(tmp_path, request["request_digest"]) as lease:
+        with pytest.raises(OutputLeaseError, match="does not match"):
+            write_resume_state(tmp_path, state, lease=lease)
     assert not (tmp_path / "state.json").exists()
 
 
@@ -170,6 +173,7 @@ def test_fresh_lease_binds_final_digest_before_freezing_request(tmp_path):
         owner_path = tmp_path / ".analysis_cache" / "resume" / "owner.json"
         assert json.loads(owner_path.read_text(encoding="utf-8"))["request_digest"] == digest
         write_frozen_request(tmp_path, request)
+        write_resume_state(tmp_path, initial_resume_state(request), lease=lease)
     owner = json.loads(owner_path.read_text(encoding="utf-8"))
     assert owner["state"] == "released"
     assert owner["request_digest"] == digest
@@ -187,7 +191,9 @@ def test_unbound_fresh_lease_release_leaves_output_non_resumable(tmp_path):
 
 
 def test_process_lock_reports_active_then_stale_owner_after_crash(tmp_path):
-    digest = "2" * 64
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    write_frozen_request(tmp_path, request)
     script = """
 import sys
 from analysis.resume import acquire_output_lease
@@ -252,24 +258,163 @@ def test_lease_rejects_a_different_frozen_request_digest(tmp_path):
     assert (tmp_path / "request.json").read_bytes() == before
 
 
+def test_concrete_digest_lease_requires_an_existing_frozen_request(tmp_path):
+    with pytest.raises(OutputLeaseError, match="requires a frozen request") as missing:
+        acquire_output_lease(tmp_path, "6" * 64)
+    assert missing.value.status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+
+
+def test_crash_after_fresh_binding_cannot_be_resumed_without_request(tmp_path):
+    lease = acquire_output_lease(tmp_path, None)
+    digest = "7" * 64
+    lease.bind_request_digest(digest)
+    # Simulate an interrupted freeze by releasing the OS handle without
+    # publishing request.json while retaining the bound owner metadata.
+    lease.close()
+    with pytest.raises(OutputLeaseError, match="requires a frozen request") as missing:
+        acquire_output_lease(tmp_path, digest)
+    assert missing.value.status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+
+
+def test_owner_metadata_is_immutable_and_cannot_rebind_close(tmp_path):
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    write_frozen_request(tmp_path, request)
+    lease = acquire_output_lease(tmp_path, digest)
+    with pytest.raises(TypeError):
+        lease.owner["request_digest"] = "8" * 64
+    assert lease.request_digest == digest
+    lease.close()
+    owner_path = tmp_path / ".analysis_cache" / "resume" / "owner.json"
+    assert json.loads(owner_path.read_text(encoding="utf-8"))["request_digest"] == digest
+
+
+def test_unsupported_lock_error_is_ambiguous_not_active(tmp_path, monkeypatch):
+    if os.name == "nt":
+        import msvcrt
+
+        monkeypatch.setattr(
+            msvcrt, "locking",
+            lambda *args: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "unsupported lock")),
+        )
+    else:
+        import fcntl
+
+        monkeypatch.setattr(
+            fcntl, "flock",
+            lambda *args: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "unsupported lock")),
+        )
+    with pytest.raises(OutputLeaseError) as ambiguous:
+        acquire_output_lease(tmp_path, None)
+    assert ambiguous.value.status is ResumeStatus.AMBIGUOUS_OUTPUT_OWNER
+
+
 @pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
 def test_state_transitions_preserve_digest_and_history_atomically(tmp_path, terminal):
     request = request_fixture(tmp_path)
     digest = request["request_digest"]
     write_frozen_request(tmp_path, request)
-    write_resume_state(tmp_path, initial_resume_state(request))
-    transition_resume_state(tmp_path, "preparing_environment", request_digest=digest)
-    transition_resume_state(tmp_path, "running", request_digest=digest)
-    final = transition_resume_state(tmp_path, terminal, request_digest=digest)
-    assert final["request_digest"] == digest
-    assert [entry["state"] for entry in final["history"]] == [
-        "created", "preparing_environment", "running", terminal,
+    with acquire_output_lease(tmp_path, digest) as lease:
+        write_resume_state(tmp_path, initial_resume_state(request), lease=lease)
+        transition_resume_state(
+            tmp_path, "preparing_environment", request_digest=digest, lease=lease,
+        )
+        transition_resume_state(tmp_path, "running", request_digest=digest, lease=lease)
+        final = transition_resume_state(tmp_path, terminal, request_digest=digest, lease=lease)
+        assert final["request_digest"] == digest
+        assert [entry["state"] for entry in final["history"]] == [
+            "created", "preparing_environment", "running", terminal,
+        ]
+        state_path = tmp_path / "state.json"
+        before = state_path.read_bytes()
+        with pytest.raises(OutputLeaseError, match="does not match"):
+            transition_resume_state(
+                tmp_path, "completed", request_digest="5" * 64, lease=lease,
+            )
+        assert state_path.read_bytes() == before
+
+
+def test_state_writes_require_a_live_matching_output_lease(tmp_path):
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    state = initial_resume_state(request)
+    write_frozen_request(tmp_path, request)
+    with pytest.raises(TypeError, match="lease"):
+        write_resume_state(tmp_path, state)
+
+    closed = acquire_output_lease(tmp_path, digest)
+    closed.close()
+    with pytest.raises(OutputLeaseError, match="closed"):
+        write_resume_state(tmp_path, state, lease=closed)
+
+    other = tmp_path / "other"
+    other.mkdir()
+    foreign = acquire_output_lease(other, None)
+    foreign.bind_request_digest(digest)
+    try:
+        with pytest.raises(OutputLeaseError, match="does not match"):
+            write_resume_state(tmp_path, state, lease=foreign)
+    finally:
+        foreign.close()
+
+    with acquire_output_lease(tmp_path, digest) as lease:
+        write_resume_state(tmp_path, state, lease=lease)
+
+
+def test_same_lease_serializes_competing_state_transitions(tmp_path, monkeypatch):
+    request = request_fixture(tmp_path)
+    digest = request["request_digest"]
+    write_frozen_request(tmp_path, request)
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    second_done = threading.Event()
+    results: list[tuple[str, object]] = []
+    real_atomic_write_json = resume.atomic_write_json
+
+    def block_first_terminal_write(path, payload):
+        if Path(path).name == "state.json" and payload.get("state") == "completed":
+            entered_write.set()
+            assert release_write.wait(timeout=5)
+        return real_atomic_write_json(path, payload)
+
+    monkeypatch.setattr("analysis.resume.atomic_write_json", block_first_terminal_write)
+    with acquire_output_lease(tmp_path, digest) as lease:
+        write_resume_state(tmp_path, initial_resume_state(request), lease=lease)
+        transition_resume_state(
+            tmp_path, "preparing_environment", request_digest=digest, lease=lease,
+        )
+        transition_resume_state(tmp_path, "running", request_digest=digest, lease=lease)
+
+        def transition(target):
+            try:
+                value = transition_resume_state(
+                    tmp_path, target, request_digest=digest, lease=lease,
+                )
+            except Exception as exc:  # result is asserted below
+                results.append((target, exc))
+            else:
+                results.append((target, value))
+            if target == "failed":
+                second_done.set()
+
+        first = threading.Thread(target=transition, args=("completed",))
+        second = threading.Thread(target=transition, args=("failed",))
+        first.start()
+        assert entered_write.wait(timeout=5)
+        second.start()
+        assert not second_done.wait(timeout=0.2)
+        release_write.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+
+    by_target = dict(results)
+    assert by_target["completed"]["state"] == "completed"
+    assert isinstance(by_target["failed"], ValueError)
+    persisted = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert persisted["state"] == "completed"
+    assert [entry["state"] for entry in persisted["history"]] == [
+        "created", "preparing_environment", "running", "completed",
     ]
-    state_path = tmp_path / "state.json"
-    before = state_path.read_bytes()
-    with pytest.raises(ValueError, match="does not match"):
-        transition_resume_state(tmp_path, "completed", request_digest="5" * 64)
-    assert state_path.read_bytes() == before
 
 
 def test_inspection_never_creates_output_ownership_metadata(tmp_path):

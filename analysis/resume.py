@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+import errno
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import socket
 import stat
 import tempfile
 import threading
+from types import MappingProxyType
 from typing import BinaryIO
 
 from analysis.artifact_manifest import atomic_write_json
@@ -442,54 +444,63 @@ class AnalysisOutputLease:
     def __init__(
         self,
         handle: BinaryIO,
+        root: Path,
         owner_path: Path,
         owner: Mapping[str, object],
         *,
         stale: bool,
     ) -> None:
         self._handle: BinaryIO | None = handle
+        self._root = root
         self._owner_path = owner_path
-        self.owner = dict(owner)
+        self._owner = dict(owner)
+        self._state_lock = threading.RLock()
         self.stale = stale
 
     @property
+    def owner(self) -> Mapping[str, object]:
+        """Return an immutable snapshot of the published owner metadata."""
+        return MappingProxyType(dict(self._owner))
+
+    @property
     def request_digest(self) -> str | None:
-        value = self.owner["request_digest"]
+        value = self._owner["request_digest"]
         return value if isinstance(value, str) else None
 
     def bind_request_digest(self, request_digest: str) -> None:
         """Bind a fresh lease once, publishing the final digest under lock."""
-        if self._handle is None:
-            raise RuntimeError("output lease is closed")
-        request_digest = _digest(request_digest, "request_digest")
-        current = self.request_digest
-        if current is not None:
-            if current != request_digest:
+        with self._state_lock:
+            if self._handle is None:
+                raise RuntimeError("output lease is closed")
+            request_digest = _digest(request_digest, "request_digest")
+            current = self.request_digest
+            if current is not None:
+                if current != request_digest:
+                    raise OutputLeaseError(
+                        ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                        "output lease is already bound to another request digest",
+                    )
+                return
+            request_path = _metadata_path(self._root, _REQUEST_FILENAME)
+            if request_path.exists():
                 raise OutputLeaseError(
                     ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
-                    "output lease is already bound to another request digest",
+                    "an unbound fresh lease cannot adopt an existing request",
                 )
-            return
-        root = self._owner_path.parents[2]
-        request_path = _metadata_path(root, _REQUEST_FILENAME)
-        if request_path.exists():
-            raise OutputLeaseError(
-                ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
-                "an unbound fresh lease cannot adopt an existing request",
-            )
-        self.owner["request_digest"] = request_digest
-        atomic_write_json(self._owner_path, self.owner)
+            self._owner["request_digest"] = request_digest
+            atomic_write_json(self._owner_path, self._owner)
 
     def close(self) -> None:
-        if self._handle is None:
-            return
-        handle, self._handle = self._handle, None
-        self.owner["state"] = "released" if self.request_digest is not None else "abandoned_unbound"
-        self.owner["released_at"] = _utc_now()
-        try:
-            atomic_write_json(self._owner_path, self.owner)
-        finally:
-            unlock_and_close(handle)
+        with self._state_lock:
+            if self._handle is None:
+                return
+            handle, self._handle = self._handle, None
+            self._owner["state"] = "released" if self.request_digest is not None else "abandoned_unbound"
+            self._owner["released_at"] = _utc_now()
+            try:
+                atomic_write_json(self._owner_path, self._owner)
+            finally:
+                unlock_and_close(handle)
 
     def __enter__(self) -> AnalysisOutputLease:
         return self
@@ -536,7 +547,13 @@ def acquire_output_lease(
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         handle.close()
-        raise OutputLeaseError(ResumeStatus.ACTIVE_OUTPUT_LOCK, str(exc)) from exc
+        contention_errors = {errno.EACCES, errno.EAGAIN}
+        status = (
+            ResumeStatus.ACTIVE_OUTPUT_LOCK
+            if isinstance(exc, BlockingIOError) or exc.errno in contention_errors
+            else ResumeStatus.AMBIGUOUS_OUTPUT_OWNER
+        )
+        raise OutputLeaseError(status, str(exc)) from exc
 
     try:
         try:
@@ -564,16 +581,20 @@ def acquire_output_lease(
                     ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
                     "output ownership is bound to another request digest",
                 )
-            if request_path.exists():
-                try:
-                    persisted = read_frozen_request(root)
-                except (OSError, TypeError, ValueError) as exc:
-                    raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, str(exc)) from exc
-                if persisted["request_digest"] != request_digest:
-                    raise OutputLeaseError(
-                        ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
-                        "frozen request is bound to another request digest",
-                    )
+            if not request_path.exists():
+                raise OutputLeaseError(
+                    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                    "a concrete-digest lease requires a frozen request",
+                )
+            try:
+                persisted = read_frozen_request(root)
+            except (OSError, TypeError, ValueError) as exc:
+                raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, str(exc)) from exc
+            if persisted["request_digest"] != request_digest:
+                raise OutputLeaseError(
+                    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+                    "frozen request is bound to another request digest",
+                )
 
         owner = {
             "pid": os.getpid(),
@@ -585,7 +606,7 @@ def acquire_output_lease(
         }
         atomic_write_json(owner_path, owner)
         return AnalysisOutputLease(
-            handle, owner_path, owner,
+            handle, root, owner_path, owner,
             stale=bool(previous_owner and previous_owner["state"] == "running"),
         )
     except BaseException:
@@ -722,9 +743,23 @@ def read_frozen_request(output_dir):
     return _validate_request(request, output_dir=root)
 
 
-def write_resume_state(output_dir, state) -> None:
-    root = _trusted_output_dir(output_dir)
-    request = read_frozen_request(root)
+def _require_active_lease(
+    lease: AnalysisOutputLease,
+    root: Path,
+    request_digest: str,
+) -> None:
+    if not isinstance(lease, AnalysisOutputLease):
+        raise TypeError("mutable resume state requires an AnalysisOutputLease")
+    if lease._handle is None:
+        raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, "output lease is closed")
+    if lease._root != root or lease.request_digest != request_digest:
+        raise OutputLeaseError(
+            ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY,
+            "output lease does not match the resume state request",
+        )
+
+
+def _write_resume_state_locked(root: Path, request: Mapping[str, object], state: object) -> None:
     state = _validate_state(state, request)
     path = _metadata_path(root, _STATE_FILENAME)
     if path.exists():
@@ -747,31 +782,54 @@ def write_resume_state(output_dir, state) -> None:
     atomic_write_json(path, state)
 
 
-def transition_resume_state(output_dir, target: str, *, request_digest: str) -> dict[str, object]:
+def write_resume_state(output_dir, state, *, lease: AnalysisOutputLease) -> None:
+    root = _trusted_output_dir(output_dir)
+    if not isinstance(state, Mapping):
+        raise TypeError("resume state must be a mapping")
+    request_digest = _digest(state.get("request_digest"), "state request_digest")
+    if not isinstance(lease, AnalysisOutputLease):
+        raise TypeError("mutable resume state requires an AnalysisOutputLease")
+    with lease._state_lock:
+        _require_active_lease(lease, root, request_digest)
+        request = read_frozen_request(root)
+        _write_resume_state_locked(root, request, state)
+
+
+def transition_resume_state(
+    output_dir,
+    target: str,
+    *,
+    request_digest: str,
+    lease: AnalysisOutputLease,
+) -> dict[str, object]:
     """Atomically publish one valid state transition without losing history."""
     root = _trusted_output_dir(output_dir)
-    request = read_frozen_request(root)
     request_digest = _digest(request_digest, "request_digest")
-    if request["request_digest"] != request_digest:
-        raise ValueError("state request_digest does not match request")
-    path = _metadata_path(root, _STATE_FILENAME)
-    try:
-        current = _validate_state(json.loads(path.read_text(encoding="utf-8")), request)
-    except FileNotFoundError as exc:
-        raise ValueError("initial resume state is missing") from exc
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Invalid resume state JSON") from exc
-    target = _nonblank(target, "target state")
-    if target not in _STATE_TRANSITIONS[current["state"]]:
-        raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
-    updated = {
-        "schema_version": 1,
-        "request_digest": request_digest,
-        "state": target,
-        "history": [*current["history"], {"state": target, "at": _utc_now()}],
-    }
-    write_resume_state(root, updated)
-    return updated
+    if not isinstance(lease, AnalysisOutputLease):
+        raise TypeError("mutable resume state requires an AnalysisOutputLease")
+    with lease._state_lock:
+        _require_active_lease(lease, root, request_digest)
+        request = read_frozen_request(root)
+        if request["request_digest"] != request_digest:
+            raise ValueError("state request_digest does not match request")
+        path = _metadata_path(root, _STATE_FILENAME)
+        try:
+            current = _validate_state(json.loads(path.read_text(encoding="utf-8")), request)
+        except FileNotFoundError as exc:
+            raise ValueError("initial resume state is missing") from exc
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Invalid resume state JSON") from exc
+        target = _nonblank(target, "target state")
+        if target not in _STATE_TRANSITIONS[current["state"]]:
+            raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
+        updated = {
+            "schema_version": 1,
+            "request_digest": request_digest,
+            "state": target,
+            "history": [*current["history"], {"state": target, "at": _utc_now()}],
+        }
+        _write_resume_state_locked(root, request, updated)
+        return updated
 
 
 def _inspection(status: ResumeStatus, message: str, *, request=None, state=None) -> ResumeInspection:
