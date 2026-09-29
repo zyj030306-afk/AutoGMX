@@ -70,7 +70,9 @@ from analysis.batch_analysis import (
 from analysis.comparison import ComparisonDatasetResult, ComparisonRequest
 from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 from analysis.resume import (
-    acquire_output_lease, read_frozen_request, transition_resume_state,
+    acquire_output_lease, read_frozen_request, read_resume_state,
+    revalidate_confirmed_resume, persist_confirmed_resume,
+    transition_resume_state,
 )
 from analysis.residue_selection import ResidueCatalog
 from workflow.charge import ChargeResult, charge_from_itp, estimate_component_charge_automatically
@@ -7856,6 +7858,7 @@ class AnalysisPage(QWidget):
         self._analysis_env_continuation_generation = 0
         self._batch_terminal_relay: BatchTerminalRelay | None = None
         self._analysis_worker_has_started = False
+        self._resume_scientific_controls_locked = False
         self._batch_jobs: tuple[AnalysisBatchJob, ...] = ()
         self._batch_jobs_by_id: dict[str, AnalysisBatchJob] = {}
         self._batch_state: AnalysisBatchState | None = None
@@ -12431,9 +12434,51 @@ class AnalysisPage(QWidget):
 
     @Slot(str, object, object)
     def _on_resume_preview_action(self, action, inspection, relocations) -> None:
-        # Task 8 owns explicit confirmation, lease acquisition, revalidation,
-        # control loading/locking and launch. Never route this to _run().
-        QMessageBox.information(self, "续分析预览", "请求已通过预览。执行确认尚未启用；未修改科学参数或启动分析。")
+        if action != "resume" or inspection is None:
+            return
+        if self._thread is not None or self._analysis_resume_io_thread is not None:
+            return
+        request = inspection.request or {}
+        output_dir = Path(request.get("output_dir", ""))
+        digest = request.get("request_digest")
+        if not output_dir.is_absolute() or not isinstance(digest, str):
+            QMessageBox.warning(self, "无法继续分析", "恢复请求缺少可信的输出绑定或摘要。")
+            return
+        self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
+        lease = None
+        try:
+            lease = acquire_output_lease(output_dir, digest)
+            self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
+            current = revalidate_confirmed_resume(
+                output_dir, inspection, proposed_relocations=relocations, lease=lease,
+            )
+            self._append_analysis_log("[ANALYSIS-RESUME] schema/digest load; request revalidated")
+            self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
+            persist_confirmed_resume(
+                output_dir, current, proposed_relocations=relocations, lease=lease,
+            )
+            self._append_analysis_log(
+                f"[ANALYSIS-RESUME] reusable checkpoint count: {len(current.checkpoint_evidence)}; "
+                f"pending operation count: {len(current.pending_work)}"
+            )
+            clear_stop_request(output_dir, "analysis")
+            self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
+            transition_resume_state(output_dir, "running", request_digest=digest, lease=lease)
+            self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
+            self._analysis_output_lease = lease
+            self._frozen_single_request = read_frozen_request(output_dir)
+            self._output_dir = output_dir
+            self._analysis_cancel_requested = False
+            self.run_button.setText("继续分析")
+            self.run_button.setEnabled(False)
+            self.stop_analysis_button.setEnabled(True)
+            self._set_resume_scientific_controls_locked(True)
+            self._start_frozen_single_analysis()
+        except Exception as exc:
+            if lease is not None:
+                lease.close()
+            self._analysis_output_lease = None
+            QMessageBox.warning(self, "无法继续分析", str(exc))
 
     def _run(self) -> None:
         if self._residue_dynamics_thread is not None:
@@ -12714,10 +12759,50 @@ class AnalysisPage(QWidget):
         output_dir = Path(request["output_dir"])
         try:
             decoded = decode_frozen_request(read_frozen_request(output_dir))
-            transition_resume_state(
-                output_dir, "running", request_digest=request["request_digest"],
-                lease=self._analysis_output_lease,
-            )
+            state = read_resume_state(output_dir)
+            # Relocations are execution-only presentation state.  The frozen
+            # request remains byte-for-byte immutable; rebuild domain inputs
+            # with the approved paths before handing them to the existing
+            # worker.
+            approved = state.get("approved_relocations", {})
+            if approved:
+                input_values = decoded["inputs"]
+                updates = {}
+                relocation_map = {}
+                support = dict(getattr(input_values, "support_files", {}) or {})
+                for raw_key, raw_path in approved.items():
+                    try:
+                        role, original = json.loads(raw_key)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    replacement = Path(raw_path)
+                    relocation_map[original] = replacement
+                    for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
+                        if getattr(input_values, field_name, None) is not None and str(getattr(input_values, field_name)) == original:
+                            updates[field_name] = replacement
+                    if role.startswith("support:"):
+                        support_role = role.split(":", 1)[1]
+                        support[support_role] = [
+                            replacement if str(item) == original else item
+                            for item in support.get(support_role, [])
+                        ]
+                if updates or support != getattr(input_values, "support_files", {}):
+                    decoded["inputs"] = replace(input_values, support_files=support, **updates)
+                    for request_key in ("residue_request",):
+                        domain_request = decoded.get(request_key)
+                        if domain_request is not None:
+                            request_updates = {}
+                            for field_name in ("topology", "trajectory", "coordinates"):
+                                value = getattr(domain_request, field_name, None)
+                                if value is not None and str(value) in relocation_map:
+                                    request_updates[field_name] = relocation_map[str(value)]
+                            if request_updates:
+                                decoded[request_key] = replace(domain_request, **request_updates)
+            if state["state"] != "running":
+                transition_resume_state(
+                    output_dir, "running", request_digest=request["request_digest"],
+                    lease=self._analysis_output_lease,
+                )
             worker = StandaloneAnalysisWorker(
                 decoded["inputs"], output_dir, decoded["selection"],
                 decoded["start_ns"], decoded["end_ns"], decoded["gmx"],
@@ -13365,6 +13450,7 @@ class AnalysisPage(QWidget):
         self._thread = None
         self._update_manual_comparison_button()
         self._analysis_worker = None
+        self._set_resume_scientific_controls_locked(False)
         self._analysis_worker_has_started = False
         self._update_vmd_buttons()
         self._analysis_eta_timer.stop()
@@ -13386,6 +13472,21 @@ class AnalysisPage(QWidget):
             self.run_button.setText("从断点继续分析")
         elif self.run_button.text() == "分析进行中…":
             self.run_button.setText("再次分析")
+
+    def _set_resume_scientific_controls_locked(self, locked: bool) -> None:
+        """Freeze presentation controls while a confirmed frozen request runs."""
+        self._resume_scientific_controls_locked = bool(locked)
+        names = (
+            "start_ns", "end_ns", "use_end", "max_analysis_frames",
+            "analysis_cpu_threads", "generate_complex_only", "animation_max_frames",
+            "animation_fps", "multimer_mode", "report_language",
+            "rmsd_reference_mode", "residue_focus_panel",
+        )
+        for name in names:
+            control = getattr(self, name, None)
+            setter = getattr(control, "setEnabled", None)
+            if callable(setter):
+                setter(not locked)
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)

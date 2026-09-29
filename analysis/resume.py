@@ -28,7 +28,9 @@ _REQUEST_KEYS = frozenset({
     "schema_version", "mode", "created_at", "software", "analysis_generation",
     "output_dir", "inputs", "request", "request_digest",
 })
-_STATE_KEYS = frozenset({"schema_version", "request_digest", "state", "history"})
+_STATE_REQUIRED_KEYS = frozenset({"schema_version", "request_digest", "state", "history"})
+_STATE_OPTIONAL_KEYS = frozenset({"approved_relocations", "resume_count", "resume_history", "migration_provenance"})
+_STATE_KEYS = _STATE_REQUIRED_KEYS | _STATE_OPTIONAL_KEYS
 _RESUME_STATES = frozenset({
     "created", "preparing_environment", "running", "completed", "failed", "cancelled",
 })
@@ -38,7 +40,8 @@ _STATE_TRANSITIONS = {
     "running": frozenset({"completed", "failed", "cancelled"}),
     "completed": frozenset(),
     "failed": frozenset(),
-    "cancelled": frozenset(),
+    # A confirmed resume is the one legal transition out of a safe stop.
+    "cancelled": frozenset({"running"}),
 }
 
 
@@ -673,7 +676,7 @@ def _validate_state(value: object, request: Mapping[str, object]) -> dict[str, o
     if not isinstance(value, dict):
         raise TypeError("resume state must be a JSON object")
     _json_value(value)
-    if set(value) != _STATE_KEYS or type(value["schema_version"]) is not int or value["schema_version"] != 1:
+    if not _STATE_REQUIRED_KEYS.issubset(value) or not set(value).issubset(_STATE_KEYS) or type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise ValueError("Unsupported resume state schema")
     _digest(value["request_digest"], "state request_digest")
     if value["request_digest"] != request["request_digest"]:
@@ -697,7 +700,25 @@ def _validate_state(value: object, request: Mapping[str, object]) -> dict[str, o
         raise ValueError("resume state history contains an invalid transition")
     if history[-1]["state"] != state_name:
         raise ValueError("resume state history does not end at current state")
-    return dict(value)
+    normalized = dict(value)
+    relocations = normalized.setdefault("approved_relocations", {})
+    if not isinstance(relocations, dict):
+        raise ValueError("approved_relocations must be an object")
+    for key, path in relocations.items():
+        _nonblank(key, "approved relocation key")
+        _nonblank(path, "approved relocation path")
+        if not Path(path).is_absolute():
+            raise ValueError("approved relocation path must be absolute")
+    count = normalized.setdefault("resume_count", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("resume_count must be a non-negative integer")
+    resume_history = normalized.setdefault("resume_history", [])
+    if not isinstance(resume_history, list) or any(not isinstance(item, dict) for item in resume_history):
+        raise ValueError("resume_history must be an array of objects")
+    provenance = normalized.get("migration_provenance")
+    if provenance is not None and not isinstance(provenance, dict):
+        raise ValueError("migration_provenance must be an object")
+    return normalized
 
 
 def initial_resume_state(request):
@@ -707,6 +728,9 @@ def initial_resume_state(request):
         "request_digest": request["request_digest"],
         "state": "created",
         "history": [{"state": "created", "at": request["created_at"]}],
+        "approved_relocations": {},
+        "resume_count": 0,
+        "resume_history": [],
     }
 
 
@@ -784,7 +808,8 @@ def _write_resume_state_locked(root: Path, request: Mapping[str, object], state:
             return
         previous_history = previous["history"]
         history = state["history"]
-        if (
+        metadata_only = history == previous_history and state["state"] == previous["state"]
+        if not metadata_only and (
             len(history) != len(previous_history) + 1
             or history[:-1] != previous_history
             or state["state"] not in _STATE_TRANSITIONS[previous["state"]]
@@ -840,9 +865,81 @@ def transition_resume_state(
             "request_digest": request_digest,
             "state": target,
             "history": [*current["history"], {"state": target, "at": _utc_now()}],
+            "approved_relocations": dict(current.get("approved_relocations", {})),
+            "resume_count": int(current.get("resume_count", 0)),
+            "resume_history": list(current.get("resume_history", [])),
         }
         _write_resume_state_locked(root, request, updated)
         return updated
+
+
+def revalidate_confirmed_resume(
+    output_dir: str | Path,
+    inspection: ResumeInspection,
+    *,
+    proposed_relocations: Mapping[str, Path] | None,
+    lease: AnalysisOutputLease,
+) -> ResumeInspection:
+    """Re-read every resume identity while the caller owns the output lease."""
+    if inspection.status not in {
+        ResumeStatus.RESUMABLE_EXACT,
+        ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+        ResumeStatus.LEGACY_RECOVERY_POSSIBLE,
+    }:
+        raise ValueError("resume confirmation requires a resumable preview")
+    root = _trusted_output_dir(output_dir)
+    request = read_frozen_request(root)
+    if lease.request_digest != request["request_digest"]:
+        raise OutputLeaseError(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, "output lease digest changed")
+    state = read_resume_state(root)
+    if inspection.request is not None and inspection.request.get("request_digest") != request["request_digest"]:
+        raise ValueError("request changed after preview")
+    if inspection.state is not None and (
+        inspection.state.get("state") != state.get("state")
+        or inspection.state.get("history") != state.get("history")
+    ):
+        raise ValueError("state changed after preview")
+    current = inspect_resume(root, proposed_relocations=proposed_relocations)
+    if current.status not in {ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS}:
+        raise ValueError(f"resume evidence changed after preview: {current.status.value}")
+    if current.request is None or current.request["request_digest"] != request["request_digest"]:
+        raise ValueError("request digest changed after preview")
+    if current.state is None or current.state["request_digest"] != state["request_digest"]:
+        raise ValueError("state changed after preview")
+    return current
+
+
+def persist_confirmed_resume(
+    output_dir: str | Path,
+    inspection: ResumeInspection,
+    *,
+    proposed_relocations: Mapping[str, Path] | None,
+    lease: AnalysisOutputLease,
+) -> dict[str, object]:
+    """Persist only approved presentation relocations and resume provenance."""
+    root = _trusted_output_dir(output_dir)
+    request = read_frozen_request(root)
+    state = read_resume_state(root)
+    relocations = {str(key): str(Path(value).resolve()) for key, value in (proposed_relocations or {}).items()}
+    checks = {input_relocation_key(InputIdentity(**raw)): check for raw, check in zip(request["inputs"], inspection.input_checks, strict=True)}
+    for key, path in relocations.items():
+        if key not in checks or checks[key].status not in {_INPUT_RELOCATED, _INPUT_EXACT}:
+            raise ValueError("unverified input relocation")
+        if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
+            raise ValueError("relocation changed after input verification")
+    updated = dict(state)
+    approved = dict(updated.get("approved_relocations", {}))
+    approved.update(relocations)
+    updated["approved_relocations"] = approved
+    updated["resume_history"] = [*updated.get("resume_history", []), {
+        "at": _utc_now(), "request_digest": request["request_digest"],
+        "relocations": dict(relocations),
+        "verified_checkpoint_count": len(inspection.checkpoint_evidence),
+        "pending_operation_count": len(inspection.pending_work),
+    }]
+    updated["resume_count"] = int(updated.get("resume_count", 0)) + 1
+    write_resume_state(root, updated, lease=lease)
+    return updated
 
 
 def _inspection(status: ResumeStatus, message: str, *, request=None, state=None) -> ResumeInspection:

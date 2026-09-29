@@ -67,7 +67,7 @@ class AnalysisResumeDialog(QDialog):
         relink.addWidget(self.relink_button)
         layout.addLayout(relink)
         row = QHBoxLayout()
-        self.confirm_button = QPushButton("请求继续分析")
+        self.confirm_button = QPushButton("确认并继续分析")
         self.confirm_button.clicked.connect(lambda: self._propose_action("resume"))
         self.open_results_button = QPushButton("打开结果")
         self.open_results_button.clicked.connect(self._open_results)
@@ -188,6 +188,10 @@ class AnalysisResumeDialog(QDialog):
             return
         if action == "resume" and not self.confirm_button.isEnabled():
             return
+        if action == "resume":
+            # The caller owns the lease and race revalidation.  Disable the
+            # one-shot confirmation so a second click cannot launch twice.
+            self.confirm_button.setEnabled(False)
         self.actionRequested.emit(action, self.inspection, dict(self.proposed_relocations))
 
     def _open_results(self):
