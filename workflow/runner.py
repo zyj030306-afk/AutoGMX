@@ -68,6 +68,16 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class CheckpointInspection:
+    """Read-only verdict for command-checkpoint evidence."""
+
+    reusable: bool
+    checkpoint_id: str | None
+    source_path: Path | None
+    rejection_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ProcessStopOutcome:
     """Observed process-stop transition; safe stop never aliases force stop."""
 
@@ -585,61 +595,77 @@ class CommandRunner:
             return [CommandRunner._portable_command_identity(item) for item in value]
         return value
 
-    def _reusable_command_checkpoint(
+    def _command_checkpoint_evidence(
         self,
         checkpoint_path: Path,
         checkpoint_identity: Mapping[str, object],
         expected_paths: Sequence[Path],
-        *,
-        migrate: bool,
-    ) -> bool:
-        """Validate exact or older-version command evidence and migrate it."""
-        if not self.resume or not expected_paths:
-            return False
-        def candidates():
-            yield checkpoint_path
-            if migrate:
-                yield from (
-                    path for path in self.command_checkpoints.glob("*.json")
-                    if path != checkpoint_path
-                )
+    ) -> tuple[CheckpointInspection, Mapping[str, object] | None]:
+        """Validate exact or portable checkpoint evidence without publishing it."""
+        if not expected_paths:
+            return CheckpointInspection(
+                False, None, None, ("expected_outputs_required",),
+            ), None
+
+        candidates = (checkpoint_path, *(
+            path for path in self.command_checkpoints.glob("*.json")
+            if path != checkpoint_path
+        ))
         current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
         if any(
             item.get("missing") or int(item.get("size", 0)) <= 0
             for item in current_outputs
         ):
-            return False
+            return CheckpointInspection(
+                False, None, None, ("expected_output_missing_or_empty",),
+            ), None
         portable_current = self._portable_command_identity(checkpoint_identity)
-        for candidate in candidates():
+        rejection_reasons: list[str] = []
+        for candidate in candidates:
             if not candidate.is_file():
                 continue
             try:
                 checkpoint = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, ValueError, json.JSONDecodeError):
+                rejection_reasons.append("checkpoint_unreadable")
                 continue
             if self._portable_command_identity(checkpoint.get("identity")) != portable_current:
+                rejection_reasons.append("checkpoint_identity_mismatch")
                 continue
             recorded = checkpoint.get("output_fingerprints")
             if recorded != current_outputs and not _same_output_content(recorded, current_outputs):
+                rejection_reasons.append("checkpoint_output_fingerprint_mismatch")
                 continue
-            if candidate != checkpoint_path or checkpoint.get("identity") != checkpoint_identity:
-                diagnostics_available = (
-                    isinstance(checkpoint.get("stdout"), str)
-                    and isinstance(checkpoint.get("stderr"), str)
-                )
-                migrated = {
-                    "schema_version": 2 if diagnostics_available else 1,
-                    "completed_utc": datetime.now(timezone.utc).isoformat(),
-                    "identity": dict(checkpoint_identity),
-                    "output_fingerprints": current_outputs,
-                    "migrated_from": str(candidate),
-                }
-                if diagnostics_available:
-                    migrated["stdout"] = checkpoint["stdout"]
-                    migrated["stderr"] = checkpoint["stderr"]
-                self._write_json_atomic(checkpoint_path, migrated)
-            return True
-        return False
+            return CheckpointInspection(
+                True, checkpoint_path.stem, candidate, (),
+            ), checkpoint
+        if not rejection_reasons:
+            rejection_reasons.append("checkpoint_not_found")
+        return CheckpointInspection(
+            False, None, None, tuple(dict.fromkeys(rejection_reasons)),
+        ), None
+
+    def inspect_resume_checkpoint(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        stdin: str | None = None,
+        required_inputs: Sequence[Path] = (),
+        expected_outputs: Sequence[Path] = (),
+    ) -> CheckpointInspection:
+        """Inspect resume evidence without acquiring a lease or writing markers."""
+        required = [Path(path) for path in required_inputs]
+        expected = [Path(path) for path in expected_outputs]
+        if any(not path.is_file() for path in required):
+            return CheckpointInspection(
+                False, None, None, ("required_input_missing",),
+            )
+        path, identity = self._command_checkpoint(
+            tuple(str(item) for item in command), Path(cwd), stdin, required, expected,
+        )
+        inspection, _ = self._command_checkpoint_evidence(path, identity, expected)
+        return inspection
 
     def can_resume(
         self,
@@ -651,6 +677,8 @@ class CommandRunner:
         expected_outputs: Iterable[Path] = (),
     ) -> bool:
         """Return whether verified command evidence can reuse current outputs."""
+        if not self.resume:
+            return False
         required = [Path(path) for path in required_inputs]
         expected = [Path(path) for path in expected_outputs]
         if any(not path.is_file() for path in required):
@@ -658,9 +686,8 @@ class CommandRunner:
         path, identity = self._command_checkpoint(
             tuple(str(item) for item in command), Path(cwd), stdin, required, expected,
         )
-        return self._reusable_command_checkpoint(
-            path, identity, expected, migrate=True,
-        )
+        inspection, _ = self._command_checkpoint_evidence(path, identity, expected)
+        return inspection.reusable
 
     @staticmethod
     def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
@@ -1054,17 +1081,20 @@ class CommandRunner:
             checkpoint_path, checkpoint_identity = self._command_checkpoint(
                 argv, cwd, stdin, required_paths, expected_paths,
             )
-            if self._reusable_command_checkpoint(
-                checkpoint_path, checkpoint_identity, expected_paths, migrate=True,
-            ):
-                try:
-                    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, json.JSONDecodeError):
-                    checkpoint = {}
+            inspection, checkpoint = self._command_checkpoint_evidence(
+                checkpoint_path, checkpoint_identity, expected_paths,
+            )
+            if inspection.reusable and checkpoint is not None:
                 current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
                 if (
-                    checkpoint.get("identity") == checkpoint_identity
-                    and checkpoint.get("output_fingerprints") == current_outputs
+                    self._portable_command_identity(checkpoint.get("identity"))
+                    == self._portable_command_identity(checkpoint_identity)
+                    and (
+                        checkpoint.get("output_fingerprints") == current_outputs
+                        or _same_output_content(
+                            checkpoint.get("output_fingerprints"), current_outputs,
+                        )
+                    )
                     and all(
                         not item.get("missing") and int(item.get("size", 0)) > 0
                         for item in current_outputs
