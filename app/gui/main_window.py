@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from .install_wizard import InstallWizard
+from .safe_inputs import WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
 from .restart_support import (
     RESTART_FIELDS, OwnedWorkflowProcess, RestartWorker,
     force_registered_project_process_tree,
@@ -640,12 +641,12 @@ class ProjectPage(QWidget):
         self.component_charge_results: dict[str, ChargeResult] = {}
         self.component_summary = QLabel("尚未识别组分。")
         self.component_summary.setWordWrap(True)
-        self.primary_ligand = QComboBox()
+        self.primary_ligand = WheelSafeComboBox()
         self.primary_ligand.setEnabled(False)
         self.primary_ligand.setToolTip(
             "该配体单独作为 Ligand/Complex、氢键、距离和 MM/GBSA 的分析对象。"
         )
-        self.system_type = QComboBox()
+        self.system_type = WheelSafeComboBox()
         system_type_labels = {
             "protein": "蛋白质", "protein-ligand": "蛋白–配体",
             "protein-protein": "蛋白–蛋白", "DNA": "DNA", "RNA": "RNA",
@@ -656,7 +657,7 @@ class ProjectPage(QWidget):
             self.system_type.addItem(system_type_labels.get(value, value), value)
         self.system_type.setCurrentIndex(self.system_type.findData("protein-ligand"))
 
-        self.ph = QDoubleSpinBox()
+        self.ph = WheelSafeDoubleSpinBox()
         self.ph.setRange(2, 12)
         self.ph.setValue(7.4)
         self.ph.setSingleStep(0.1)
@@ -675,10 +676,10 @@ class ProjectPage(QWidget):
         )
         self.ph.valueChanged.connect(self._parameterization_condition_changed)
 
-        self.buffer_name = QComboBox()
+        self.buffer_name = WheelSafeComboBox()
         for value in BUFFER_NAMES:
             self.buffer_name.addItem(str(buffer_preset(value)["label"]), value)
-        self.buffer_amount = QDoubleSpinBox()
+        self.buffer_amount = WheelSafeDoubleSpinBox()
         self.buffer_amount.setRange(0, 1000)
         self.buffer_amount.setValue(0)
         self.buffer_amount.setSuffix(" mM")
@@ -700,7 +701,7 @@ class ProjectPage(QWidget):
         self.ph.valueChanged.connect(self._update_phosphate_buffer_state)
         self._update_phosphate_buffer_state()
 
-        self.salt_component = QComboBox()
+        self.salt_component = WheelSafeComboBox()
         self.salt_component.addItem("NaCl（氯化钠）", "NaCl")
         self.salt_component.addItem("KCl（氯化钾）", "KCl")
         self.salt_component.addItem("无额外体相盐", None)
@@ -715,41 +716,41 @@ class ProjectPage(QWidget):
             "关闭体相 NaCl/KCl 和附加 NH₄Cl/其他分子盐；自动中和仍按“电荷处理”设置执行。"
         )
         self.no_external_salt.toggled.connect(self._no_external_salt_toggled)
-        self.salt_amount = QDoubleSpinBox()
+        self.salt_amount = WheelSafeDoubleSpinBox()
         self.salt_amount.setRange(0, 5000)
         self.salt_amount.setValue(150)
         self.salt_amount.setSuffix(" mM")
         self.salt_neutralize = QCheckBox("自动中和体系净电荷")
         self.salt_neutralize.setChecked(True)
 
-        self.solution_kind = QComboBox()
+        self.solution_kind = WheelSafeComboBox()
         self.solution_kind.addItem("无附加组分（不改变上方体相盐）", "none")
         self.solution_kind.addItem("多原子分子离子盐（如 NH₄Cl，需审定参数）", "molecular-ion")
         self.solution_kind.addItem("有机共溶剂（审定参数后自动装箱）", "organic-solvent")
-        self.solution_component = QComboBox()
-        self.solution_amount = QDoubleSpinBox()
+        self.solution_component = WheelSafeComboBox()
+        self.solution_amount = WheelSafeDoubleSpinBox()
         self.solution_amount.setDecimals(3)
-        self.solution_unit = QComboBox()
+        self.solution_unit = WheelSafeComboBox()
         for label in ("% v/v", "% w/w", "mol%"):
             self.solution_unit.addItem(label, label)
-        self.solution_molar_mass = QDoubleSpinBox()
+        self.solution_molar_mass = WheelSafeDoubleSpinBox()
         self.solution_molar_mass.setRange(0, 2000)
         self.solution_molar_mass.setDecimals(4)
         self.solution_molar_mass.setSuffix(" g/mol")
-        self.solution_density = QDoubleSpinBox()
+        self.solution_density = WheelSafeDoubleSpinBox()
         self.solution_density.setRange(0, 5.0)
         self.solution_density.setDecimals(4)
         self.solution_density.setSuffix(" g/mL")
-        self.solution_molecular_charge = QSpinBox()
+        self.solution_molecular_charge = WheelSafeSpinBox()
         self.solution_molecular_charge.setRange(-8, 8)
         self.solution_molecular_charge.setValue(1)
-        self.solution_counterion = QComboBox()
+        self.solution_counterion = WheelSafeComboBox()
         self.solution_counterion.setEditable(True)
         self.solution_counterion.addItems(["CL", "BR", "I", "NA", "K", "MG", "CA"])
-        self.solution_counterion_charge = QSpinBox()
+        self.solution_counterion_charge = WheelSafeSpinBox()
         self.solution_counterion_charge.setRange(-8, 8)
         self.solution_counterion_charge.setValue(-1)
-        self.solvent_forcefield_family = QComboBox()
+        self.solvent_forcefield_family = WheelSafeComboBox()
         self.solvent_forcefield_family.addItem("请选择并确认参数来源…", None)
         self.solvent_forcefield_family.addItem("AMBER / GAFF 系", "amber")
         self.solvent_forcefield_family.addItem("CHARMM / CGenFF 系", "charmm")
@@ -769,7 +770,7 @@ class ProjectPage(QWidget):
             (self.solvent_gro, solvent_gro_button),
             (self.solvent_prm, solvent_prm_button),
         )
-        self.solution_parameterization = QComboBox()
+        self.solution_parameterization = WheelSafeComboBox()
         self.solution_parameterization.addItem("导入已审定的 ITP/GRO 参数", "import")
         self.solution_parameterization.addItem("自动 ACPYPE/GAFF2 参数化（AMBER，实验性）", "acpype")
         self.solution_parameterization.currentIndexChanged.connect(
@@ -791,18 +792,18 @@ class ProjectPage(QWidget):
         self.buffer_amount.valueChanged.connect(self._update_solvent_summary)
         self.salt_component.currentIndexChanged.connect(self._update_solvent_summary)
         self.salt_amount.valueChanged.connect(self._update_solvent_summary)
-        self.forcefield = QComboBox()
+        self.forcefield = WheelSafeComboBox()
         self.forcefield.addItems([
             "amber99sb-ildn", "amber14sb", "charmm36-jul2022", "oplsaa", "gromos54a7",
         ])
-        self.water = QComboBox()
+        self.water = WheelSafeComboBox()
         self.forcefield.currentTextChanged.connect(self._forcefield_changed)
         self.forcefield.currentTextChanged.connect(self._parameterization_condition_changed)
         self.water.currentTextChanged.connect(self._update_solvent_summary)
         self.solvent_summary = QLabel()
         self.solvent_summary.setWordWrap(True)
 
-        self.structural_water = QComboBox()
+        self.structural_water = WheelSafeComboBox()
         self.structural_water.addItem("删除输入中的结晶水（默认，报告警告）", "remove")
         self.structural_water.addItem("要求保留结构水（自动预检将阻止并要求人工体系）", "keep")
         self.structural_water.addItem(
@@ -818,22 +819,22 @@ class ProjectPage(QWidget):
         self.heme_panel.environmentCheckRequested.connect(
             self._check_heme_route_capabilities,
         )
-        self.temperature = QDoubleSpinBox()
+        self.temperature = WheelSafeDoubleSpinBox()
         self.temperature.setRange(250, 400)
         self.temperature.setValue(300)
         self.temperature.setSuffix(" K")
-        self.pressure = QDoubleSpinBox()
+        self.pressure = WheelSafeDoubleSpinBox()
         self.pressure.setRange(0.1, 100)
         self.pressure.setValue(1.0)
         self.pressure.setSuffix(" bar")
 
-        self.box_type = QComboBox()
+        self.box_type = WheelSafeComboBox()
         self.box_type.addItem("自动比较并采用推荐盒型", "auto")
         self.box_type.addItem("菱形十二面体 dodecahedron", "dodecahedron")
         self.box_type.addItem("立方体 cubic", "cubic")
         self.box_type.addItem("三斜/长方体 triclinic", "triclinic")
         self.box_type.addItem("截角八面体 octahedron", "octahedron")
-        self.box_distance = QDoubleSpinBox()
+        self.box_distance = WheelSafeDoubleSpinBox()
         self.box_distance.setRange(0.5, 5.0)
         self.box_distance.setDecimals(2)
         self.box_distance.setSingleStep(0.1)
@@ -891,7 +892,7 @@ class ProjectPage(QWidget):
         self.box_distance.valueChanged.connect(self._update_box_recommendation)
         self.output.textChanged.connect(self._schedule_box_preview_update)
 
-        self.timestep = QComboBox()
+        self.timestep = WheelSafeComboBox()
         self.timestep.addItem("2 fs（标准）", 2.0)
         self.timestep.addItem("4 fs（仅 HMR，经审查）", 4.0)
         self.hmr = QCheckBox("启用氢质量重分配，mass-repartition-factor=3")
@@ -901,27 +902,27 @@ class ProjectPage(QWidget):
         )
         self.timestep.currentIndexChanged.connect(self._timestep_changed)
 
-        self.em_steps = QSpinBox()
+        self.em_steps = WheelSafeSpinBox()
         self.em_steps.setRange(100, 10_000_000)
         self.em_steps.setValue(50_000)
         self.em_steps.setSingleStep(10_000)
-        self.em_force_tolerance = QDoubleSpinBox()
+        self.em_force_tolerance = WheelSafeDoubleSpinBox()
         self.em_force_tolerance.setRange(1, 10_000)
         self.em_force_tolerance.setValue(1000)
         self.em_force_tolerance.setSuffix(" kJ mol⁻¹ nm⁻¹")
-        self.nvt_time = QDoubleSpinBox()
+        self.nvt_time = WheelSafeDoubleSpinBox()
         self.nvt_time.setRange(1, 100_000)
         self.nvt_time.setValue(1000)
         self.nvt_time.setSuffix(" ps")
-        self.npt_time = QDoubleSpinBox()
+        self.npt_time = WheelSafeDoubleSpinBox()
         self.npt_time.setRange(1, 1_000_000)
         self.npt_time.setValue(2000)
         self.npt_time.setSuffix(" ps")
-        self.trajectory_interval = QDoubleSpinBox()
+        self.trajectory_interval = WheelSafeDoubleSpinBox()
         self.trajectory_interval.setRange(0.01, 100_000)
         self.trajectory_interval.setValue(10)
         self.trajectory_interval.setSuffix(" ps")
-        self.energy_interval = QDoubleSpinBox()
+        self.energy_interval = WheelSafeDoubleSpinBox()
         self.energy_interval.setRange(0.01, 100_000)
         self.energy_interval.setValue(2)
         self.energy_interval.setSuffix(" ps")
@@ -946,7 +947,7 @@ class ProjectPage(QWidget):
         self.require_stable_npt.setToolTip(
             "默认始终生成候选区间和有效样本数供人工审查；勾选后，若可评估数据不稳定则在生产期前停止。"
         )
-        self.random_seed = QSpinBox()
+        self.random_seed = WheelSafeSpinBox()
         self.random_seed.setRange(-1, 2_147_483_000)
         self.random_seed.setValue(-1)
         self.random_seed.setSpecialValueText("-1（GROMACS 自动；每个重复独立）")
@@ -954,11 +955,11 @@ class ProjectPage(QWidget):
         self.ligand_parameter_configs: dict[str, dict[str, object]] = {}
         self._loading_ligand_parameters = False
         self._loaded_ligand_parameter_id: str | None = None
-        self.ligand_parameter_target = QComboBox()
+        self.ligand_parameter_target = WheelSafeComboBox()
         self.ligand_parameter_target.currentIndexChanged.connect(
             self._ligand_parameter_target_changed
         )
-        self.ligand_method = QComboBox()
+        self.ligand_method = WheelSafeComboBox()
         if os.name == "nt":
             self.ligand_method.addItem("导入已审定的 ITP/GRO 参数（Windows 默认）", "import")
             self.ligand_method.addItem("自动 ACPYPE/GAFF2（需 WSL2/Linux）", "acpype")
@@ -967,12 +968,12 @@ class ProjectPage(QWidget):
             self.ligand_method.addItem("导入已审定的 ITP/GRO 参数", "import")
         self.ligand_method.currentIndexChanged.connect(self._ligand_method_changed)
         self.ligand_charge_override = QCheckBox("手动指定该配体净电荷")
-        self.ligand_charge = QSpinBox()
+        self.ligand_charge = WheelSafeSpinBox()
         self.ligand_charge.setRange(-12, 12)
         self.ligand_charge.setEnabled(False)
         self.ligand_charge_override.toggled.connect(self._ligand_method_changed)
         self.ligand_charge.valueChanged.connect(self._store_current_ligand_parameters)
-        self.ligand_forcefield_family = QComboBox()
+        self.ligand_forcefield_family = WheelSafeComboBox()
         self.ligand_forcefield_family.addItem("请选择并确认参数来源…", None)
         self.ligand_forcefield_family.addItem("AMBER / GAFF 系", "amber")
         self.ligand_forcefield_family.addItem("CHARMM / CGenFF 系", "charmm")
@@ -1035,7 +1036,7 @@ class ProjectPage(QWidget):
         self.smiles_name = QLineEdit("LIG")
         self.smiles_name.setMaximumWidth(64)
         self.smiles_name.setToolTip("配体残基名（字母/数字/下划线，≤20）")
-        self.smiles_charge = QSpinBox()
+        self.smiles_charge = WheelSafeSpinBox()
         self.smiles_charge.setRange(-8, 8)
         self.smiles_charge.setValue(0)
         self.smiles_charge.setToolTip("分子净电荷（来自 SMILES 的形式电荷）")
@@ -1072,29 +1073,29 @@ class ProjectPage(QWidget):
 
         self.qm_enabled = QCheckBox("对一个已选底物执行 xTB QM 单点计算（初始构象）")
         self.qm_enabled.toggled.connect(self._qm_enabled_changed)
-        self.qm_target = QComboBox()
-        self.qm_method = QComboBox()
+        self.qm_target = WheelSafeComboBox()
+        self.qm_method = WheelSafeComboBox()
         self.qm_method.addItem("GFN2-xTB（推荐）", "gfn2")
         self.qm_method.addItem("GFN1-xTB（较快）", "gfn1")
-        self.qm_unpaired = QSpinBox()
+        self.qm_unpaired = WheelSafeSpinBox()
         self.qm_unpaired.setRange(0, 20)
         self.qm_unpaired.setValue(0)
-        self.qm_solvent = QComboBox()
+        self.qm_solvent = WheelSafeComboBox()
         self.qm_solvent.addItem("水溶剂 ALPB", "water")
         self.qm_solvent.addItem("真空/无隐式溶剂", "none")
 
         self._applying_duration_preset = False
-        self.duration_value = QDoubleSpinBox()
+        self.duration_value = WheelSafeDoubleSpinBox()
         self.duration_value.setDecimals(3)
         self.duration_value.setRange(0.002, 1_000_000)
         self.duration_value.setValue(100)
         self.duration_value.setSingleStep(10)
-        self.duration_unit = QComboBox()
+        self.duration_unit = WheelSafeComboBox()
         self.duration_unit.addItem("ps", "ps")
         self.duration_unit.addItem("ns", "ns")
         self.duration_unit.addItem("μs", "us")
         self.duration_unit.setCurrentIndex(1)
-        self.duration_preset = QComboBox()
+        self.duration_preset = WheelSafeComboBox()
         self.duration_preset.addItem("自定义", None)
         for label, value, unit in (
             ("1 ns", 1.0, "ns"), ("10 ns", 10.0, "ns"),
@@ -1114,7 +1115,7 @@ class ProjectPage(QWidget):
         self.duration_value.valueChanged.connect(self._duration_edited)
         self.duration_unit.currentIndexChanged.connect(self._duration_edited)
 
-        self.replicas = QSpinBox()
+        self.replicas = WheelSafeSpinBox()
         self.replicas.setRange(1, 100)
         self.replicas.setValue(3)
         self.combine_replicates = QCheckBox("等权联合分析多个重复")
@@ -1134,7 +1135,7 @@ class ProjectPage(QWidget):
         self.combine_replicates.toggled.connect(
             self.generate_combined_replica_trajectory.setEnabled
         )
-        self.rmsd_reference_mode = QComboBox()
+        self.rmsd_reference_mode = WheelSafeComboBox()
         self.rmsd_reference_mode.addItem("分析区间第一帧（默认推荐）", "first_analyzed_frame")
         self.rmsd_reference_mode.addItem("TPR 参考结构（兼容旧版）", "tpr")
         self.rmsd_reference_mode.setToolTip(
@@ -1164,10 +1165,10 @@ class ProjectPage(QWidget):
         # than falsely presented as hard driver-level caps.
         self._logical_cpus = logical_cpu_count()
         self._total_memory_gib = total_memory_gib()
-        self.cpu_limit_mode = QComboBox()
+        self.cpu_limit_mode = WheelSafeComboBox()
         self.cpu_limit_mode.addItem("按占用率", "percent")
         self.cpu_limit_mode.addItem("按线程数", "threads")
-        self.cpu_limit_value = QSpinBox()
+        self.cpu_limit_value = WheelSafeSpinBox()
         self.cpu_limit_value.setRange(5, 100)
         self.cpu_limit_value.setSuffix(" %")
         initial_cpu_percent = max(
@@ -1176,10 +1177,10 @@ class ProjectPage(QWidget):
         self.cpu_limit_value.setValue(initial_cpu_percent)
         self._last_cpu_limit_mode = "percent"
 
-        self.memory_limit_mode = QComboBox()
+        self.memory_limit_mode = WheelSafeComboBox()
         self.memory_limit_mode.addItem("按占用率", "percent")
         self.memory_limit_mode.addItem("按容量", "gib")
-        self.memory_limit_value = QDoubleSpinBox()
+        self.memory_limit_value = WheelSafeDoubleSpinBox()
         self.memory_limit_value.setRange(10, 95)
         self.memory_limit_value.setDecimals(0)
         self.memory_limit_value.setSuffix(" %")
@@ -1190,7 +1191,7 @@ class ProjectPage(QWidget):
             "强制杀进程可能破坏轨迹，因此 AutoGMX 不会在超过该值时直接终止。"
         )
 
-        self.gpu_target_percent = QSpinBox()
+        self.gpu_target_percent = WheelSafeSpinBox()
         self.gpu_target_percent.setRange(10, 100)
         self.gpu_target_percent.setValue(100)
         self.gpu_target_percent.setSuffix(" %")
@@ -1199,7 +1200,7 @@ class ProjectPage(QWidget):
             "这是任务卸载强度而非显卡驱动的硬占用率：10–39% 为轻度混合，"
             "40–79% 为 CPU/GPU 均衡，80–100% 为 GPU 优先。实际利用率取决于体系规模。"
         )
-        self.gpu_device = QSpinBox()
+        self.gpu_device = WheelSafeSpinBox()
         self.gpu_device.setRange(0, 15)
         self.gpu_device.setValue(0)
         self.gpu_device.setPrefix("GPU ")
@@ -1212,7 +1213,7 @@ class ProjectPage(QWidget):
             "任务放置参数，按日志中的 ns/day 选最快组合。已有生产期 .cpt 时跳过；"
             "组合仅因短时超时而没有排名时采用已成功启动的参数继续。不会改变力场、步长或体系。"
         )
-        self.benchmark_steps = QSpinBox()
+        self.benchmark_steps = WheelSafeSpinBox()
         self.benchmark_steps.setRange(500, 1_000_000)
         self.benchmark_steps.setSingleStep(500)
         self.benchmark_steps.setValue(1000)
@@ -1221,7 +1222,7 @@ class ProjectPage(QWidget):
             "快速模式默认每组 1000 步、最多 8 组；通常耗时几十秒到几分钟。"
             "更大步数结果更稳定，但测速时间更长。"
         )
-        self.benchmark_goal = QComboBox()
+        self.benchmark_goal = WheelSafeComboBox()
         self.benchmark_goal.addItem("单条轨迹最快（按单任务 ns/day）", "single")
         self.benchmark_goal.addItem("多重复总采样最快（测试两个并发）", "throughput")
         self.benchmark_goal.setCurrentIndex(1)
@@ -1229,7 +1230,7 @@ class ProjectPage(QWidget):
             "多重复模式会额外同时短跑两个隔离任务；只有合计 ns/day 比最快单任务"
             "至少高 5% 才并发正式生产。显存占用率不参与评分。"
         )
-        self.max_parallel_replicas = QSpinBox()
+        self.max_parallel_replicas = WheelSafeSpinBox()
         self.max_parallel_replicas.setRange(1, 2)
         self.max_parallel_replicas.setValue(2)
         self.max_parallel_replicas.setPrefix("最多 ")
@@ -1284,10 +1285,10 @@ class ProjectPage(QWidget):
             "可留空自动从已选分析环境或 PATH 查找",
         )
 
-        self.workflow_mode = QComboBox()
+        self.workflow_mode = WheelSafeComboBox()
         self.workflow_mode.addItem("普通模板模式", "template")
         self.workflow_mode.addItem("专家图形化状态机模式", "expert")
-        self.workflow_template = QComboBox()
+        self.workflow_template = WheelSafeComboBox()
         for template in available_workflow_templates():
             self.workflow_template.addItem(template["title"], template["id"])
         standard_index = self.workflow_template.findData("standard_md")
@@ -7995,7 +7996,7 @@ class AnalysisPage(QWidget):
         self.detected.setMaximumHeight(150)
         outer.addWidget(self.detected)
         primary_ligand_row = QFormLayout()
-        self.analysis_primary_ligand = QComboBox()
+        self.analysis_primary_ligand = WheelSafeComboBox()
         self.analysis_primary_ligand.setEnabled(False)
         self.analysis_primary_ligand.setToolTip(
             "只决定传统 Ligand/Complex 分析中的主配体；"
@@ -8016,7 +8017,7 @@ class AnalysisPage(QWidget):
         self.vmd_status.setWordWrap(True)
         self.vmd_status.setObjectName("Subtitle")
         vmd_layout.addWidget(self.vmd_status)
-        self.vmd_frame_step = QSpinBox()
+        self.vmd_frame_step = WheelSafeSpinBox()
         self.vmd_frame_step.setRange(0, 10000)
         self.vmd_frame_step.setValue(0)
         self.vmd_frame_step.setSpecialValueText("自动（推荐）")
@@ -8050,7 +8051,7 @@ class AnalysisPage(QWidget):
         vmd_options.addRow("初始显示", self.vmd_show_solvent_ions)
         vmd_options.addRow("体系类型", self.multimer_mode)
         vmd_options.addRow("", self.vmd_multimer_status)
-        self.vmd_residue_mode = QComboBox()
+        self.vmd_residue_mode = WheelSafeComboBox()
         self.vmd_residue_mode.addItem(
             "高亮选中残基，保留半透明蛋白背景", "context"
         )
@@ -8196,7 +8197,7 @@ class AnalysisPage(QWidget):
             self.big_thesis_checks[key] = check
             big_thesis_layout.addWidget(check, index // 2, index % 2)
         big_thesis_layout.addWidget(QLabel("输出单位"), 2, 0)
-        self.big_thesis_unit = QComboBox()
+        self.big_thesis_unit = WheelSafeComboBox()
         self.big_thesis_unit.addItem("Å", "angstrom")
         self.big_thesis_unit.addItem("nm", "nm")
         self.big_thesis_unit.addItem("Å 和 nm 各一套", "both")
@@ -8210,7 +8211,7 @@ class AnalysisPage(QWidget):
 
         animation_options = QGridLayout()
         animation_options.addWidget(QLabel("动画最大帧数"), 0, 0)
-        self.animation_max_frames = QSpinBox()
+        self.animation_max_frames = WheelSafeSpinBox()
         self.animation_max_frames.setRange(24, 1200)
         self.animation_max_frames.setValue(180)
         self.animation_max_frames.setToolTip(
@@ -8218,7 +8219,7 @@ class AnalysisPage(QWidget):
         )
         animation_options.addWidget(self.animation_max_frames, 0, 1)
         animation_options.addWidget(QLabel("帧率 (fps)"), 0, 2)
-        self.animation_fps = QSpinBox()
+        self.animation_fps = WheelSafeSpinBox()
         self.animation_fps.setRange(5, 60)
         self.animation_fps.setValue(20)
         animation_options.addWidget(self.animation_fps, 0, 3)
@@ -8237,23 +8238,23 @@ class AnalysisPage(QWidget):
         outer.addWidget(ProjectPage._section("4. 时间范围与输出"))
         controls = QGridLayout()
         controls.addWidget(QLabel("起始 (ns)"), 0, 0)
-        self.start_ns = QDoubleSpinBox()
+        self.start_ns = WheelSafeDoubleSpinBox()
         self.start_ns.setRange(0.0, 1_000_000.0)
         self.start_ns.setValue(0.0)
         controls.addWidget(self.start_ns, 0, 1)
         self.use_end = QCheckBox("指定结束 (ns)")
         controls.addWidget(self.use_end, 0, 2)
-        self.end_ns = QDoubleSpinBox()
+        self.end_ns = WheelSafeDoubleSpinBox()
         self.end_ns.setRange(0.0, 1_000_000.0)
         self.end_ns.setEnabled(False)
         self.use_end.toggled.connect(self.end_ns.setEnabled)
         controls.addWidget(self.end_ns, 0, 3)
         controls.addWidget(QLabel("报告语言"), 1, 0)
-        self.report_language = QComboBox()
+        self.report_language = WheelSafeComboBox()
         self.report_language.addItem("中文分析 + 中英双语图注", "zh")
         controls.addWidget(self.report_language, 1, 1, 1, 3)
         controls.addWidget(QLabel("RMSD 参考构象"), 2, 0)
-        self.rmsd_reference_mode = QComboBox()
+        self.rmsd_reference_mode = WheelSafeComboBox()
         self.rmsd_reference_mode.addItem("分析区间第一帧（推荐）", "first_analyzed_frame")
         self.rmsd_reference_mode.addItem("TPR 参考结构", "tpr")
         self.rmsd_reference_mode.setToolTip(
@@ -8267,7 +8268,7 @@ class AnalysisPage(QWidget):
 
         performance_controls = QGridLayout()
         performance_controls.addWidget(QLabel("执行策略"), 0, 0)
-        self.analysis_execution_profile = QComboBox()
+        self.analysis_execution_profile = WheelSafeComboBox()
         self.analysis_execution_profile.addItem(
             "保留全部项目 · 重型分析平衡采样（推荐）", 5000,
         )
@@ -8285,7 +8286,7 @@ class AnalysisPage(QWidget):
         )
         performance_controls.addWidget(self.analysis_execution_profile, 0, 1, 1, 3)
         performance_controls.addWidget(QLabel("重型分析最多帧数"), 1, 0)
-        self.max_analysis_frames = QSpinBox()
+        self.max_analysis_frames = WheelSafeSpinBox()
         self.max_analysis_frames.setRange(0, 1_000_000)
         self.max_analysis_frames.setValue(5000)
         self.max_analysis_frames.setSpecialValueText("全部帧（最慢）")
@@ -8296,7 +8297,7 @@ class AnalysisPage(QWidget):
         )
         performance_controls.addWidget(self.max_analysis_frames, 1, 1)
         performance_controls.addWidget(QLabel("分析 CPU 线程"), 1, 2)
-        self.analysis_cpu_threads = QSpinBox()
+        self.analysis_cpu_threads = WheelSafeSpinBox()
         self.analysis_cpu_threads.setRange(1, max(1, logical_cpu_count()))
         logical_cpus = max(1, logical_cpu_count())
         self.analysis_cpu_threads.setValue(
