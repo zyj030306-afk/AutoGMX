@@ -4,6 +4,12 @@
 
 Windows 默认用法是解压 `AutoGMX-Source-v0.6.06.zip` 后双击 `AutoGMX.bat`；不要求预装 Python。Linux/macOS 使用 `./AutoGMX.sh`。首次运行、中文字体缺失或环境需要修复时会自动打开可视化安装器，也可直接运行 `Start-AutoGMX-Installer.bat`。
 
+## 参数控件的滚轮安全行为
+
+在 Project、Analysis 和相关参数页面中，把鼠标停在下拉框、整数框或小数框上滚动滚轮，不会改变该控件的当前选择或数值；对于带滚动区的页面，预期由页面继续接收滚动。需要修改参数时，仍可使用键盘、直接输入数值、控件自带的增减按钮，或打开下拉列表后选择项目。
+
+此行为的自动化 Qt 检查已经完成；不过，真实 Windows 设备上“忽略控件滚轮后父页面继续滚动”的体验仍须按 `docs/updates/WINDOWS_WHEEL_SAFETY_VALIDATION_CHECKLIST.md` 完成实际鼠标/触控板验证后才能确认。
+
 ## 0.6.06 结构自动修复与输出目录
 
 选择 PDB 后，预检会在项目目录创建副本并修复可安全判定的常见原子记录问题；原始 PDB 不会改动。修复详情见 `01_structure/structure_repair.json` 和 `structure_repair.txt`。重复标识但坐标不同的原子会获得唯一名称，完全重复记录会去重，altLoc 按占有率选择；未知元素、多模型和不能可靠推断的化学问题仍需人工处理。
