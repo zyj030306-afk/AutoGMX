@@ -33,6 +33,7 @@ def send_wheel(widget, *, angle_y=-120, pixel_y=0, modifiers=Qt.KeyboardModifier
 )
 def test_spin_controls_ignore_focused_and_unfocused_wheel_input(control_type, initial, keep_qapplication_alive):
     control = control_type()
+    control.setRange(0, initial * 2)
     control.setValue(initial)
     control.show()
     control.resize(120, 40)
