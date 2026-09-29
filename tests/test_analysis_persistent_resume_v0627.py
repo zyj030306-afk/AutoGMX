@@ -9,7 +9,11 @@ from types import SimpleNamespace
 from analysis.resume import acquire_output_lease, read_frozen_request
 from analysis.standalone import AnalysisInputs
 from app.gui.analysis_resume_worker import AnalysisResumeIOWorker
-from app.gui.main_window import build_single_analysis_request
+from app.gui.analysis_resume_worker import decode_frozen_request
+from app.gui.main_window import _analysis_request_json, build_single_analysis_request
+from analysis.residue_dynamics import ReferenceFrameRequest
+from analysis.residue_selection import ResidueCatalog
+from analysis.residue_workflow import SelectedResidueWorkflowRequest
 
 
 class _Value:
@@ -94,3 +98,37 @@ def test_inspect_worker_is_read_only(tmp_path):
     assert not failures
     assert successes[0].status.value == "corrupt_resume_manifest"
     assert not (output_dir / ".analysis_cache" / "resume" / "writer.lock").exists()
+
+
+def test_selected_residue_fingerprints_round_trip_as_tuples(tmp_path):
+    topology = tmp_path / "topology.tpr"
+    trajectory = tmp_path / "trajectory.xtc"
+    topology.write_bytes(b"tpr")
+    trajectory.write_bytes(b"xtc")
+    fingerprint = (str(topology.resolve()), topology.stat().st_size, "a" * 64)
+    selected = SelectedResidueWorkflowRequest(
+        topology=topology, trajectory=trajectory, coordinates=None,
+        ligand_resnames=(), catalog=ResidueCatalog((), 0, "test"),
+        selected_keys=(), reference=ReferenceFrameRequest(),
+        topology_fingerprint=fingerprint, active_vmd_pid=None,
+        active_vmd_mode=None, active_vmd_signature=None, active_vmd_manifest=None,
+        active_vmd_topology_fingerprint=None, output_dir=tmp_path / "analysis",
+        gmx="gmx", multimer_mode=False, detected_protein_chain_count=None,
+        multimer_detection_source="test", metrics=("rmsd",),
+    )
+    request = {
+        "request": {
+            "inputs_snapshot": _analysis_request_json(AnalysisInputs(topology=topology, trajectory=trajectory)),
+            "selection": [], "start_ns": 0.0, "end_ns": None, "gmx": "gmx",
+            "report_language": "en", "animation_max_frames": 100,
+            "animation_fps": 20, "max_analysis_frames": 0,
+            "analysis_cpu_threads": 1, "generate_complex_only": False,
+            "rmsd_reference_mode": "first_analyzed_frame", "multimer_mode": False,
+            "residue_request": _analysis_request_json(selected),
+            "big_thesis_request": None, "big_thesis_only": False,
+        }
+    }
+    decoded = decode_frozen_request(request)["residue_request"]
+    assert isinstance(decoded.topology_fingerprint, tuple)
+    assert decoded.topology_fingerprint == fingerprint
+    assert decoded.active_vmd_topology_fingerprint is None

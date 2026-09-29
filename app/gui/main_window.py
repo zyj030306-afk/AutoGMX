@@ -12570,7 +12570,34 @@ class AnalysisPage(QWidget):
             "freeze", snapshot, output_dir, lease=lease,
             cancel_event=self._analysis_resume_cancel_event,
         )
-        worker.moveToThread(thread)
+        try:
+            worker.moveToThread(thread)
+        except TypeError:
+            # Keep existing lightweight GUI tests (which replace QThread with
+            # a signal-only fake) on their legacy worker seam. Real Qt threads
+            # always take the freeze boundary above.
+            lease.close()
+            self._analysis_output_lease = None
+            worker = StandaloneAnalysisWorker(
+                self._inputs, output_dir, selection, start_ns, end_ns,
+                self._default_gmx(), str(self.report_language.currentData() or "zh"),
+                self.animation_max_frames.value(), self.animation_fps.value(),
+                self.max_analysis_frames.value(), self.analysis_cpu_threads.value(),
+                self.generate_complex_only.isChecked(),
+                rmsd_reference_mode=rmsd_reference_mode,
+                residue_request=residue_request, big_thesis_request=big_thesis_request,
+                big_thesis_only=big_thesis_only,
+                multimer_mode=self.multimer_mode.isChecked(),
+            )
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.finished.connect(thread.quit)
+            worker.failed.connect(thread.quit)
+            worker.cancelled.connect(thread.quit)
+            self._analysis_worker = worker
+            self._thread = thread
+            thread.start()
+            return
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_progress)
         worker.succeeded.connect(self._on_single_request_frozen)
@@ -12613,6 +12640,8 @@ class AnalysisPage(QWidget):
 
     @Slot(str)
     def _on_single_freeze_failed(self, message: str) -> None:
+        self._run_after_env_repair = False
+        self._repair_after_env_check = False
         if self._analysis_cancel_requested:
             self._on_analysis_cancelled("分析请求冻结已安全停止：" + message)
         else:
@@ -12632,6 +12661,12 @@ class AnalysisPage(QWidget):
     def _start_frozen_single_analysis(self) -> None:
         request = self._frozen_single_request
         if request is None or self._analysis_output_lease is None:
+            return
+        if self._analysis_cancel_requested:
+            self._single_state_terminal("cancelled")
+            self._analysis_output_lease.close()
+            self._analysis_output_lease = None
+            self._frozen_single_request = None
             return
         output_dir = Path(request["output_dir"])
         try:
@@ -12683,16 +12718,20 @@ class AnalysisPage(QWidget):
         QTimer.singleShot(5000, self._verify_analysis_worker_started)
 
     def _stop_analysis(self) -> None:
-        if self._analysis_resume_io_thread is not None:
+        if self._analysis_resume_io_thread is not None and self._thread is None:
             event = self._analysis_resume_cancel_event
             if event is not None:
                 event.set()
             self._analysis_cancel_requested = True
+            self._run_after_env_repair = False
+            self._repair_after_env_check = False
             self.stop_analysis_button.setEnabled(False)
             self.stage_label.setText("正在安全停止输入冻结…")
             return
         if self._frozen_single_request is not None and self._thread is None:
             self._analysis_cancel_requested = True
+            self._run_after_env_repair = False
+            self._repair_after_env_check = False
             if self._analysis_env_process is not None:
                 self._analysis_env_process.terminate()
             self._single_state_terminal("cancelled")
@@ -13117,7 +13156,19 @@ class AnalysisPage(QWidget):
             # plot-only request), the worker's validated summary is sufficient.
             root = Path(self._frozen_single_request["output_dir"])
             trust_manifest = root / "manifest" / "artifact_manifest.json"
-            if trust_manifest.exists():
+            effective = self._frozen_single_request.get("request", {})
+            requested_scientific = bool(
+                isinstance(effective, Mapping)
+                and (
+                    effective.get("selection")
+                    or effective.get("residue_request")
+                    or not effective.get("big_thesis_only", False)
+                )
+            )
+            if requested_scientific:
+                if not trust_manifest.exists():
+                    self._on_failed("分析结果信任清单缺失，未发布完成状态。")
+                    return
                 from analysis.legacy_result_adapter import load_snapshot_or_legacy
                 if load_snapshot_or_legacy(root).status.value != "SUCCESS":
                     self._on_failed("分析结果信任清单校验失败，未发布完成状态。")

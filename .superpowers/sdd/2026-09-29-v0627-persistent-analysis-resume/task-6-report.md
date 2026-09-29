@@ -56,6 +56,31 @@ basetemp commands above.
   after the terminal state transition.
 - Existing standalone, trust, checkpoint, and resume tests pass.
 
+## Fix round 1
+
+- Restored JSON-array topology fingerprints to validated `(path, size, sha256)`
+  tuples for selected-residue requests, preserving the existing workflow
+  compatibility comparison.
+- Completion now fails closed when a scientific request has no authoritative
+  artifact manifest or when its trust publication does not validate.
+- Cancellation clears pending environment-repair callbacks before ownership is
+  released, and the stop handler routes to the scientific worker once the
+  freeze handoff has started.
+- Added a selected-residue serialize/decode regression covering tuple identity
+  and `None` VMD fingerprint handling.
+
+Fix-round command:
+
+`python -m pytest tests\\test_analysis_persistent_resume_v0627.py -q --basetemp=.task6-r1 -p no:cacheprovider`
+
+`4 passed in 2.28s`
+
+Review-round focused suite:
+
+`python -m pytest tests\\test_analysis_persistent_resume_v0627.py tests\\test_analysis_resume_manifest_v0627.py tests\\test_analysis_resume_checkpoint_readonly_v0627.py tests\\test_selected_residue_analysis_gui_v0601.py::test_main_run_splits_gui_only_flag_from_standard_worker_selection -q --basetemp=.task6-r1-suite -p no:cacheprovider`
+
+`40 passed in 5.70s`
+
 ## Concerns
 
 - The full Qt interaction path was not exercised in a visible desktop session.

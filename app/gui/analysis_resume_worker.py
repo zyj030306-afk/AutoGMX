@@ -114,11 +114,13 @@ def _decode_residue_request(value):
         ligand_resnames=tuple(value.get("ligand_resnames", ())), catalog=catalog,
         selected_keys=tuple(value.get("selected_keys", ())),
         reference=ReferenceFrameRequest(str(reference.get("mode", "first")), reference.get("value")),
-        topology_fingerprint=value.get("topology_fingerprint"),
+        topology_fingerprint=_fingerprint_tuple(value.get("topology_fingerprint")),
         active_vmd_pid=value.get("active_vmd_pid"), active_vmd_mode=value.get("active_vmd_mode"),
         active_vmd_signature=value.get("active_vmd_signature"),
         active_vmd_manifest=Path(value["active_vmd_manifest"]) if value.get("active_vmd_manifest") else None,
-        active_vmd_topology_fingerprint=value.get("active_vmd_topology_fingerprint"),
+        active_vmd_topology_fingerprint=_fingerprint_tuple(
+            value.get("active_vmd_topology_fingerprint")
+        ),
         output_dir=Path(value["output_dir"]), gmx=str(value.get("gmx", "gmx")),
         multimer_mode=bool(value.get("multimer_mode", False)),
         detected_protein_chain_count=value.get("detected_protein_chain_count"),
@@ -156,6 +158,18 @@ def _identity_json(identity: InputIdentity) -> dict[str, object]:
         "size_bytes": identity.size_bytes,
         "sha256": identity.sha256,
     }
+
+
+def _fingerprint_tuple(value):
+    if value is None:
+        return None
+    if isinstance(value, list):
+        if len(value) != 3:
+            raise ValueError("topology fingerprint must contain path, size, and SHA-256")
+        return (str(value[0]), int(value[1]), str(value[2]))
+    if isinstance(value, tuple):
+        return value
+    raise ValueError("topology fingerprint must be a tuple or JSON array")
 
 
 class AnalysisResumeIOWorker(QObject):
