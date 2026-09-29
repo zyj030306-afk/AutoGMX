@@ -42,6 +42,7 @@ from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker
 from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
+from .analysis_resume_dialog import AnalysisResumeDialog
 from .residue_focus import (
     ResidueFocusDraft,
     ResidueFocusPanel,
@@ -8440,6 +8441,8 @@ class AnalysisPage(QWidget):
         self.run_button = QPushButton("开始分析")
         self.run_button.setObjectName("Primary")
         self.run_button.clicked.connect(self._run)
+        self.resume_analysis_button = QPushButton("续分析…")
+        self.resume_analysis_button.clicked.connect(self._preview_existing_analysis)
         self.stop_analysis_button = QPushButton("安全停止并保留断点")
         self.stop_analysis_button.setObjectName("Danger")
         self.stop_analysis_button.setEnabled(False)
@@ -8493,6 +8496,7 @@ class AnalysisPage(QWidget):
         )
         run_buttons = (
             self.run_button,
+            self.resume_analysis_button,
             self.stop_analysis_button,
             self.open_analysis_report_button,
             self.open_current_dataset_report_button,
@@ -12413,6 +12417,24 @@ class AnalysisPage(QWidget):
             if callable(setter):
                 setter()
 
+    def _preview_existing_analysis(self) -> None:
+        if self._thread is not None or self._analysis_resume_io_thread is not None or self._batch_active:
+            QMessageBox.information(self, "分析进行中", "请等待当前分析完成或安全停止后再检查。")
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择分析输出目录或批量分析根目录")
+        if not directory:
+            return
+        dialog = AnalysisResumeDialog(Path(directory), self)
+        dialog.actionRequested.connect(self._on_resume_preview_action)
+        dialog.start_inspection()
+        dialog.exec()
+
+    @Slot(str, object, object)
+    def _on_resume_preview_action(self, action, inspection, relocations) -> None:
+        # Task 8 owns explicit confirmation, lease acquisition, revalidation,
+        # control loading/locking and launch. Never route this to _run().
+        QMessageBox.information(self, "续分析预览", "请求已通过预览。执行确认尚未启用；未修改科学参数或启动分析。")
+
     def _run(self) -> None:
         if self._residue_dynamics_thread is not None:
             QMessageBox.information(
@@ -13311,8 +13333,8 @@ class AnalysisPage(QWidget):
         lease = self._analysis_output_lease
         if request is None or lease is None:
             return
-        from analysis.resume import inspect_resume
-        state = inspect_resume(request["output_dir"]).state
+        from analysis.resume import read_resume_state
+        state = read_resume_state(request["output_dir"])
         if not isinstance(state, Mapping):
             return
         current = str(state.get("state", ""))

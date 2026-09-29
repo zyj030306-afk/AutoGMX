@@ -1230,6 +1230,8 @@ def _load_complete_analysis_cache(
     output_dir: Path,
     signature: str,
     signature_payload: Mapping[str, Any],
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any] | None:
     manifest_path = output_dir / ".analysis_cache" / "analysis_manifest.json"
     summary_path = output_dir / "analysis_summary.json"
@@ -1252,6 +1254,8 @@ def _load_complete_analysis_cache(
         previous_root = Path(str(summary.get("output_root") or output_dir)).expanduser()
         current_root = Path(output_dir).expanduser().resolve()
         relocated = previous_root.resolve() != current_root
+        if read_only and relocated:
+            return None
 
         def rebase_path(raw: Any) -> Path:
             recorded_path = Path(str(raw)).expanduser()

@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from analysis.resume import (
     AnalysisOutputLease,
     InputIdentity,
+    ResumeCancelled,
     canonical_request_digest,
     freeze_input_records,
     initial_resume_state,
@@ -178,6 +179,7 @@ class AnalysisResumeIOWorker(QObject):
     progress = Signal(str, float)
     succeeded = Signal(object)
     failed = Signal(str)
+    cancelled = Signal(str)
     finished = Signal()
 
     def __init__(
@@ -255,6 +257,11 @@ class AnalysisResumeIOWorker(QObject):
             else:
                 result = self._freeze()
             self.succeeded.emit(result)
+        except ResumeCancelled as exc:
+            if self.operation == "inspect":
+                self.cancelled.emit(str(exc))
+            else:
+                self.failed.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:

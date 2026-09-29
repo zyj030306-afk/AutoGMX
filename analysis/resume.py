@@ -1,9 +1,4 @@
-"""Durable, Qt-free request metadata for interrupted analysis runs.
-
-This module intentionally records execution requests without interpreting
-scientific results or command checkpoints.  Later resume stages build on this
-small, fail-closed persistence boundary.
-"""
+"""Durable, Qt-free requests and read-only evidence inspection for analysis."""
 
 from __future__ import annotations
 
@@ -109,6 +104,7 @@ class ResumeInspection:
     verified_checkpoint_ids: tuple[str, ...]
     pending_work: tuple[str, ...]
     message: str
+    checkpoint_evidence: tuple[str, ...] = ()
 
 
 _INPUT_CHUNK_BYTES = 1024 * 1024
@@ -759,6 +755,13 @@ def _require_active_lease(
         )
 
 
+def read_resume_state(output_dir):
+    """Read validated execution metadata only, without hashing scientific inputs."""
+    root = _trusted_output_dir(output_dir)
+    request = read_frozen_request(root)
+    return _validate_state(json.loads(_metadata_path(root, _STATE_FILENAME).read_text(encoding="utf-8")), request)
+
+
 def _write_resume_state_locked(root: Path, request: Mapping[str, object], state: object) -> None:
     state = _validate_state(state, request)
     path = _metadata_path(root, _STATE_FILENAME)
@@ -837,23 +840,239 @@ def _inspection(status: ResumeStatus, message: str, *, request=None, state=None)
 
 
 def inspect_resume(output_dir, *, proposed_relocations=None, progress=None, cancel_event=None) -> ResumeInspection:
-    """Inspect only persisted resume metadata; never write or acquire a lock."""
-    del proposed_relocations, progress, cancel_event  # consumed by later input-inspection stages
+    """Read-only preview. State percentages/owner metadata are never authority."""
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ResumeCancelled("检查已取消；未修改分析目录。")
+
+    check_cancel()
     try:
+        root = _trusted_output_dir(output_dir)
         request = read_frozen_request(output_dir)
+    except FileNotFoundError:
+        legacy = (root / "analysis_summary.json").is_file() or (root / ".analysis_cache").is_dir()
+        return _inspection(ResumeStatus.LEGACY_INSUFFICIENT_INFORMATION if legacy else ResumeStatus.CORRUPT_RESUME_MANIFEST,
+                           "缺少不可变 request.json；请从原始输入复制为新分析，不能推断旧参数。")
     except (FileNotFoundError, OSError, TypeError, ValueError) as exc:
         status = ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY if "Symlink or reparse" in str(exc) or "Output directory" in str(exc) else ResumeStatus.CORRUPT_RESUME_MANIFEST
         return _inspection(status, str(exc))
     if request["analysis_generation"] != ANALYSIS_IMPLEMENTATION_GENERATION:
         return _inspection(ResumeStatus.SCIENTIFIC_MISMATCH, "Analysis implementation generation differs", request=request)
-    root = _trusted_output_dir(output_dir)
-    path = _metadata_path(root, _STATE_FILENAME)
-    if not path.exists():
-        return _inspection(ResumeStatus.RESUMABLE_EXACT, "Frozen request is valid", request=request)
     try:
+        path = _metadata_path(root, _STATE_FILENAME)
         state = _validate_state(json.loads(path.read_text(encoding="utf-8")), request)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
         return _inspection(ResumeStatus.CORRUPT_RESUME_MANIFEST, str(exc), request=request)
+    try:
+        records = _inspection_input_records(request)
+        checks = inspect_input_records(
+            records, proposed_relocations=proposed_relocations, cancel_event=cancel_event,
+            progress=lambda path, done, total: progress(
+                f"校验输入：{path.name}", 100.0 * done / max(1, total)
+            ) if progress else None,
+        )
+    except ResumeInputRaceError as exc:
+        return _inspection(ResumeStatus.INPUT_CHANGED, f"输入在校验期间发生变化：{exc}；请停止修改后重新检查。", request=request, state=state)
+    except (OSError, TypeError, ValueError) as exc:
+        return _inspection(ResumeStatus.CORRUPT_RESUME_MANIFEST, f"输入身份无效：{exc}", request=request, state=state)
+    if any(item.status == _INPUT_CHANGED for item in checks):
+        return ResumeInspection(ResumeStatus.INPUT_CHANGED, request, state, checks, (), (),
+                                "输入大小或 SHA-256 不匹配；不能以同名文件替代。请恢复原始内容。")
+    if any(item.status == _INPUT_MISSING for item in checks):
+        return ResumeInspection(ResumeStatus.INPUT_MISSING, request, state, checks, (), (),
+                                "请选择缺失输入的新位置；只有大小和 SHA-256 完全一致才可继续。")
+    check_cancel()
+    try:
+        pending = _reconstruct_preview_plan(request)
+        evidence = _inspect_checkpoint_evidence(root, check_cancel, progress)
+        completed = _inspect_complete_cache(root, request, records)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        return ResumeInspection(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, request, state,
+                                checks, (), (), f"无法验证输出：{exc}；请修复证据或选择新的空输出目录。")
+    check_cancel()
+    if completed:
+        return ResumeInspection(ResumeStatus.COMPLETED, request, state, checks, (), (),
+                                "完整缓存与产物信任验证通过。只能打开结果、重新运行或复制为新分析。", evidence)
     if state["state"] == "completed":
-        return _inspection(ResumeStatus.COMPLETED, "Analysis is already completed", request=request, state=state)
-    return _inspection(ResumeStatus.RESUMABLE_EXACT, "Frozen request is valid", request=request, state=state)
+        return ResumeInspection(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, request, state,
+                                checks, (), pending, "保存状态为 completed，但完整缓存/产物未通过验证；不能声明完成。", evidence)
+    status = (ResumeStatus.RESUMABLE_RELOCATED_INPUTS if any(
+        item.status == _INPUT_RELOCATED for item in checks
+    ) else ResumeStatus.RESUMABLE_EXACT)
+    return ResumeInspection(status, request, state, checks, (), pending,
+                            "输入验证通过。检查点证据独立列出；当前计划尚未逐条匹配精确命令，已验证操作保守计为 0。"
+                            "确认后仍须获取输出锁并重新校验；所有者元数据不代表进程存活。", evidence)
+
+
+def _inspection_input_records(request):
+    records = []
+    for raw in request["inputs"]:
+        if not isinstance(raw, dict) or set(raw) != {"role", "original_path", "resolved_path", "size_bytes", "sha256"}:
+            raise ValueError("输入身份记录结构不受支持")
+        for key in ("role", "original_path", "resolved_path"):
+            _nonblank(raw[key], key)
+        if type(raw["size_bytes"]) is not int or raw["size_bytes"] < 0:
+            raise ValueError("输入大小无效")
+        _digest(raw["sha256"], "input.sha256")
+        if not Path(raw["original_path"]).is_absolute() or not Path(raw["resolved_path"]).is_absolute():
+            raise ValueError("输入路径必须为绝对路径")
+        records.append(InputIdentity(**raw))
+    values = request["request"]
+    snapshot = values.get("inputs_snapshot")
+    if request["mode"] != "single" or not isinstance(snapshot, dict):
+        raise ValueError("缺少可重建的输入快照；批量请求需逐项冻结后检查")
+    expected = {(role, str(path)) for role in ("topology", "trajectory", "coordinates", "energy", "index")
+                if (path := snapshot.get(role)) is not None}
+    support = snapshot.get("support_files") or {}
+    if not isinstance(support, dict):
+        raise ValueError("支持文件快照无效")
+    for role, paths in support.items():
+        if not isinstance(paths, list):
+            raise ValueError("支持文件路径必须是数组")
+        expected.update((f"support:{role}", str(path)) for path in paths)
+    actual = {(item.role, item.original_path) for item in records}
+    if not records or actual != expected or not snapshot.get("topology") or not snapshot.get("trajectory"):
+        raise ValueError("输入快照与冻结身份清单不一致或缺失")
+    return tuple(records)
+
+
+def _reconstruct_preview_plan(request):
+    from analysis.standalone import AnalysisInputs, estimate_analysis_operation_plan
+    values = request["request"]
+    snapshot = values["inputs_snapshot"]
+    inputs = AnalysisInputs(**{key: Path(snapshot[key]) if snapshot.get(key) else None
+                              for key in ("topology", "trajectory", "coordinates", "energy", "index")},
+                            ligand_resnames=list(snapshot.get("ligand_resnames", ())))
+    selection = values.get("selection")
+    if not isinstance(selection, list) or not all(isinstance(item, str) for item in selection):
+        raise ValueError("缺少可重建的分析项目")
+    plan = [] if values.get("big_thesis_only") else estimate_analysis_operation_plan(
+        inputs, selection, generate_complex_only=bool(values.get("generate_complex_only")),
+        multimer_mode=bool(values.get("multimer_mode")),
+    )
+    if values.get("residue_request"):
+        plan.append("selected_residue_workflow")
+    if values.get("big_thesis_request"):
+        plan.append("big_thesis_plotting")
+    return tuple([*plan, "postprocess"])
+
+
+def _inspect_checkpoint_evidence(root, check_cancel, progress):
+    from workflow.runner import CommandRunner
+    # The constructor creates log directories: use the already-existing root,
+    # resume=False so it never creates checkpoint directories.
+    directory = root / ".analysis_cache" / "commands"
+    _no_links(directory)
+    runner = CommandRunner(root, resume=False, checkpoint_dir=directory)
+    evidence = []
+    for marker in sorted(directory.glob("*.json")):
+        check_cancel()
+        _no_links(marker)
+        if progress:
+            progress(f"校验检查点：{marker.name}", 0.0)
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        identity = payload["identity"]
+        command = identity["command"]
+        if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
+            raise ValueError(f"无效命令证据：{marker.name}")
+        inputs = [Path(item["path"]) for item in identity["inputs"]]
+        outputs = [Path(item) for item in identity["outputs"]]
+        cwd = Path(identity["cwd"])
+        for path in [cwd, *inputs, *outputs]:
+            _no_links(path)
+        if not cwd.resolve().is_relative_to(root) or any(not path.resolve().is_relative_to(root) for path in outputs):
+            raise ValueError(f"检查点输出不属于当前目录：{marker.name}")
+        result = runner.inspect_resume_checkpoint(command, cwd=cwd, stdin=identity.get("stdin"),
+                                                  required_inputs=inputs, expected_outputs=outputs)
+        if not result.reusable:
+            raise ValueError(f"检查点未通过验证：{marker.name}: {', '.join(result.rejection_reasons)}")
+        evidence.append(marker.stem)
+    return tuple(evidence)
+
+
+def _inspect_complete_cache(root, request, records):
+    """Use the complete-cache validator only on an unrelocated trusted bundle.
+
+    Its relocation compatibility branch writes metadata; never enter that branch.
+    Auxiliary selected-residue/Big Thesis completeness is not proved by this cache.
+    """
+    from analysis.standalone import _load_complete_analysis_cache
+    from analysis.legacy_result_adapter import load_snapshot_or_legacy
+    from analysis.result_model import AnalysisStatus
+    values = request["request"]
+    cache = root / ".analysis_cache" / "analysis_manifest.json"
+    _no_links(cache)
+    trust_paths = (root / "manifest/artifact_manifest.json", root / "manifest/run_manifest.json",
+                   root / "results/analysis_results.json", root / "analysis_results.json")
+    if any(path.exists() for path in trust_paths):
+        loaded = load_snapshot_or_legacy(root)
+        if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+            raise ValueError("产物信任验证失败")
+    if not cache.exists():
+        return False
+    for path in root.rglob("*"):
+        _no_links(path)
+    manifest = json.loads(cache.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("缓存清单必须为 JSON 对象")
+    payload = manifest["signature_payload"]
+    summary = json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(summary, dict):
+        raise ValueError("缓存签名或摘要结构无效")
+    if Path(summary.get("output_root", "")).resolve() != root:
+        raise ValueError("缓存输出根目录不匹配，预览不能迁移缓存")
+    if values.get("residue_request") or values.get("big_thesis_request"):
+        return False
+    snapshot = values["inputs_snapshot"]
+    cached_inputs = summary.get("inputs", {})
+    if not isinstance(cached_inputs, dict):
+        raise ValueError("缓存输入结构无效")
+    for key in ("ligand_resnames", "primary_ligand_resname"):
+        if snapshot.get(key) != cached_inputs.get(key):
+            raise ValueError(f"缓存配体定义与冻结请求不一致：{key}")
+    mappings = {"selection": "selected_analyses", "report_language": "language"}
+    for key in ("selection", "start_ns", "end_ns", "max_analysis_frames", "rmsd_reference_mode",
+                "multimer_mode", "generate_complex_only", "animation_max_frames", "animation_fps", "report_language"):
+        if values.get(key) != payload.get(mappings.get(key, key)):
+            raise ValueError(f"缓存与冻结请求参数不一致：{key}")
+    definition = payload.get("analysis_definition", {})
+    if not isinstance(definition, dict):
+        raise ValueError("缓存科学定义结构无效")
+    if definition.get("analysis_implementation_generation") != request["analysis_generation"]:
+        raise ValueError("缓存科学实现版本不一致")
+    expected = {(item.role, item.size_bytes, item.sha256) for item in records if not item.role.startswith("support:")}
+    recorded = {(item["role"], item["size"], item["sha256"]) for item in payload["inputs"]}
+    if expected != recorded:
+        raise ValueError("缓存输入身份与冻结请求不一致")
+    loaded = load_snapshot_or_legacy(root)
+    if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+        raise ValueError("产物信任验证失败")
+    if _load_complete_analysis_cache(root, manifest["signature"], payload, read_only=True) is None:
+        raise ValueError("完整缓存验证失败")
+    return True
+
+
+def copy_resume_request_as_new(inspection: ResumeInspection, output_dir) -> dict[str, object]:
+    """Explicit copy action, never part of inspection; source files stay immutable."""
+    if inspection.request is None or inspection.status not in {
+        ResumeStatus.COMPLETED, ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+    }:
+        raise ValueError("只有通过检查的请求可以复制")
+    target = _trusted_output_dir(output_dir)
+    source = Path(inspection.request["output_dir"]).resolve()
+    if target == source or target.is_relative_to(source) or any(target.iterdir()):
+        raise ValueError("复制为新分析必须选择不同的空输出目录")
+    request = json.loads(_canonical_bytes(dict(inspection.request)))
+    request["output_dir"] = str(target)
+    request["created_at"] = _utc_now()
+    # Only output-owned paths are rebased. Input locations remain unchanged.
+    for key in ("residue_request", "big_thesis_request"):
+        auxiliary = request["request"].get(key)
+        if isinstance(auxiliary, dict):
+            for field in ("output_dir", "standard_root", "selected_residue_root"):
+                value = auxiliary.get(field)
+                if value and Path(value).is_relative_to(source):
+                    auxiliary[field] = str(target / Path(value).relative_to(source))
+    request["request_digest"] = canonical_request_digest(request)
+    write_frozen_request(target, request)
+    return request

@@ -1,0 +1,219 @@
+"""Read-only directory inspection UI; execution confirmation belongs to the caller."""
+
+from pathlib import Path
+import threading
+
+from PySide6.QtCore import QThread, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QVBoxLayout,
+)
+
+from analysis.resume import ResumeInspection, ResumeStatus, copy_resume_request_as_new
+from .analysis_resume_worker import AnalysisResumeIOWorker
+from .safe_inputs import WheelSafeComboBox
+
+
+STATUS_LABELS = {
+    ResumeStatus.RESUMABLE_EXACT: "可以安全续分析",
+    ResumeStatus.RESUMABLE_RELOCATED_INPUTS: "可以安全续分析",
+    ResumeStatus.INPUT_MISSING: "需要重新定位输入",
+    ResumeStatus.INPUT_CHANGED: "输入已改变，不能续分析",
+    ResumeStatus.LEGACY_RECOVERY_POSSIBLE: "旧版本分析可迁移恢复",
+    ResumeStatus.LEGACY_INSUFFICIENT_INFORMATION: "旧版本信息不足，无法安全恢复",
+    ResumeStatus.COMPLETED: "分析已经完成",
+    ResumeStatus.SCIENTIFIC_MISMATCH: "科学定义不一致，不能续分析",
+    ResumeStatus.CORRUPT_RESUME_MANIFEST: "恢复清单无效，不能续分析",
+    ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY: "输出证据不可信，不能续分析",
+    ResumeStatus.ACTIVE_OUTPUT_LOCK: "ACTIVE_OUTPUT_LOCK：输出目录正在被占用",
+    ResumeStatus.AMBIGUOUS_OUTPUT_OWNER: "输出所有权无法确认",
+}
+
+
+class AnalysisResumeDialog(QDialog):
+    """Own a short-lived I/O thread and transient relocation proposals.
+
+    actionRequested is a proposal only: consumers must acquire a lease and
+    revalidate before loading controls or starting the existing analysis worker.
+    """
+
+    actionRequested = Signal(str, object, object)
+
+    def __init__(self, output_dir: Path, parent=None):
+        super().__init__(parent)
+        self.output_dir = Path(output_dir)
+        self.inspection = None
+        self.proposed_relocations = {}
+        self._thread = None
+        self._worker = None
+        self._cancel_event = None
+        self._dismiss_pending = False
+        self.setWindowTitle("续分析预览（只读）")
+        self.resize(820, 620)
+        layout = QVBoxLayout(self)
+        self.status_label = QLabel("等待检查")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+        self.details = QPlainTextEdit(readOnly=True)
+        layout.addWidget(self.details)
+        self.progress = QProgressBar()
+        layout.addWidget(self.progress)
+        relink = QHBoxLayout()
+        self.input_role = WheelSafeComboBox()
+        self.relink_button = QPushButton("重新定位输入…")
+        self.relink_button.clicked.connect(self._pick_relocation)
+        relink.addWidget(self.input_role)
+        relink.addWidget(self.relink_button)
+        layout.addLayout(relink)
+        row = QHBoxLayout()
+        self.confirm_button = QPushButton("请求继续分析")
+        self.confirm_button.clicked.connect(lambda: self._propose_action("resume"))
+        self.open_results_button = QPushButton("打开结果")
+        self.open_results_button.clicked.connect(self._open_results)
+        self.rerun_button = QPushButton("重新运行…")
+        self.rerun_button.clicked.connect(lambda: self._propose_action("rerun"))
+        self.copy_button = QPushButton("复制为新分析…")
+        self.copy_button.clicked.connect(self._copy_as_new)
+        self.cancel_button = QPushButton("关闭 / 取消检查")
+        self.cancel_button.clicked.connect(self.reject)
+        for button in (self.confirm_button, self.open_results_button, self.rerun_button,
+                       self.copy_button, self.cancel_button):
+            row.addWidget(button)
+        layout.addLayout(row)
+        self._set_busy(True)
+
+    def _set_busy(self, busy):
+        for button in (self.confirm_button, self.open_results_button, self.rerun_button,
+                       self.copy_button, self.relink_button):
+            button.setEnabled(False)
+        self.input_role.setEnabled(not busy)
+        if busy:
+            self.progress.setRange(0, 0)
+
+    def start_inspection(self):
+        if self._thread is not None:
+            return
+        self.inspection = None
+        self._set_busy(True)
+        self.status_label.setText("正在检查输入与检查点（不会修改目录）…")
+        self._cancel_event = threading.Event()
+        thread = QThread(self)
+        worker = AnalysisResumeIOWorker("inspect", None, self.output_dir,
+                                        proposed_relocations=dict(self.proposed_relocations),
+                                        cancel_event=self._cancel_event)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_progress)
+        worker.succeeded.connect(self.render_inspection)
+        worker.failed.connect(self._on_failed)
+        worker.cancelled.connect(self._on_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._inspection_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._thread, self._worker = thread, worker
+        thread.start()
+
+    @Slot(str, float)
+    def _on_progress(self, message, percent):
+        self.progress.setRange(0, 100)
+        self.progress.setValue(int(percent))
+        self.progress.setFormat(message + " %p%")
+
+    @Slot(str)
+    def _on_failed(self, message):
+        self._set_busy(False)
+        self.status_label.setText("检查未通过：" + message)
+
+    @Slot()
+    def _inspection_finished(self):
+        self._thread = self._worker = self._cancel_event = None
+        if self._dismiss_pending:
+            super().reject()
+
+    @Slot(object)
+    def render_inspection(self, result: ResumeInspection):
+        self.inspection = result
+        self._set_busy(False)
+        self.status_label.setText(STATUS_LABELS[result.status] + "\n" + result.message)
+        request = result.request or {}
+        lines = [f"输出目录：{self.output_dir}", f"状态：{result.status.value}",
+                 f"模式：{request.get('mode', '未知')}",
+                 f"请求来源：{request.get('software', {})} · {request.get('created_at', '未知')}",
+                 f"请求摘要：{request.get('request_digest', '未知')}",
+                 f"已验证操作：{len(result.verified_checkpoint_ids)}；重建计划待验证/执行操作（估算）：{len(result.pending_work)}",
+                 f"独立验证的检查点证据：{len(result.checkpoint_evidence)}（不等同于已完成操作）",
+                 "输入身份："]
+        self.input_role.clear()
+        for item in result.input_checks:
+            lines.append(f"{item.role}: {item.status} · {item.matched_path or '缺失'}\n"
+                         f"  SHA-256 预期 {item.expected_sha256} / 实际 {item.actual_sha256 or '未知'}")
+            if item.status in {"missing", "changed", "relocated"}:
+                self.input_role.addItem(item.role, item.role)
+        lines += ["检查点证据：", *result.checkpoint_evidence, "待处理计划：", *result.pending_work]
+        self.details.setPlainText("\n".join(lines))
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self.progress.setFormat("检查结束（不是分析进度）")
+        self.relink_button.setEnabled(self.input_role.count() > 0)
+        self.confirm_button.setEnabled(result.status in {
+            ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+            ResumeStatus.LEGACY_RECOVERY_POSSIBLE,
+        })
+        completed = result.status is ResumeStatus.COMPLETED
+        self.confirm_button.setVisible(not completed)
+        for button in (self.open_results_button, self.rerun_button, self.copy_button):
+            button.setVisible(completed)
+            button.setEnabled(completed)
+
+    def _pick_relocation(self):
+        role = self.input_role.currentData()
+        if not role:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择与原始内容完全相同的输入")
+        if path:
+            self.propose_relocation(role, Path(path))
+
+    def propose_relocation(self, role, path):
+        if self._thread is not None:
+            return
+        self.proposed_relocations[str(role)] = Path(path)
+        self.start_inspection()
+
+    def _propose_action(self, action):
+        if self.inspection is None or self._thread is not None:
+            return
+        if action == "resume" and not self.confirm_button.isEnabled():
+            return
+        self.actionRequested.emit(action, self.inspection, dict(self.proposed_relocations))
+
+    def _open_results(self):
+        if self.inspection and self.inspection.status is ResumeStatus.COMPLETED:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir)))
+
+    def _copy_as_new(self):
+        target = QFileDialog.getExistingDirectory(self, "选择不同的空输出目录")
+        if not target:
+            return
+        try:
+            request = copy_resume_request_as_new(self.inspection, Path(target))
+        except (OSError, TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "无法复制", str(exc))
+            return
+        QMessageBox.information(self, "已复制请求", f"已创建新的不可变请求，未启动分析。\n{request['output_dir']}")
+
+    def reject(self):
+        if self._thread is not None:
+            self._dismiss_pending = True
+            self._cancel_event.set()
+            self.status_label.setText("正在取消检查；未修改分析目录…")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._thread is not None:
+            event.ignore()
+            self.reject()
+        else:
+            super().closeEvent(event)
