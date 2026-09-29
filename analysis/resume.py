@@ -891,8 +891,18 @@ def transition_resume_state(
 
 def confirm_resume_state(
     output_dir: str | Path, *, request_digest: str, lease: AnalysisOutputLease,
+    proof: ResumeInspection,
 ) -> dict[str, object]:
     """Publish the cancelled→running edge only after confirmed resume prep."""
+    if not isinstance(proof, ResumeInspection) or proof.status not in {
+        ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+    }:
+        raise ValueError("confirmed resume requires a successful revalidation proof")
+    if proof.request is None or proof.request.get("request_digest") != request_digest:
+        raise ValueError("resume proof does not match request digest")
+    current = read_resume_state(output_dir)
+    if proof.state is None or proof.state.get("request_digest") != current["request_digest"]:
+        raise ValueError("resume proof state is stale")
     return transition_resume_state(
         output_dir, "running", request_digest=request_digest, lease=lease,
         _confirmation_token=_CONFIRMED_RESUME_TOKEN,

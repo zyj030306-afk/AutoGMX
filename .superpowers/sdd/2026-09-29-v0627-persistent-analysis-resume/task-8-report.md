@@ -101,3 +101,23 @@ python -m pytest --basetemp .pytest-tmp-task8-round2-final tests/test_analysis_r
 
 Warnings are the pre-existing MDAnalysis destructor and local pytest-cache
 permission warnings.
+
+## Review round 3 fixes
+
+- Legacy adoption now advances through `created → preparing_environment →
+  running` in the production handler; no synthetic cancellation is fabricated.
+- `confirm_resume_state()` now consumes a successful `ResumeInspection` proof;
+  direct generic/boolean transition calls cannot publish cancelled→running.
+- Frozen UI restoration uses the real `ResidueFocusPanel.restore_draft()` API,
+  and unsupported report-language values are surfaced as explicit frozen-value
+  options instead of silently retaining a default.
+- Production GUI confirmation ordering is exercised through the actual handler
+  seams, with legacy/partial-publication, migration provenance, and complete
+  frozen-control coverage retained.
+
+Round 3 verification:
+
+```
+python -m pytest --basetemp .pytest-tmp-task8-round3-final tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py -q
+82 passed, 9 warnings in 28.91s
+```

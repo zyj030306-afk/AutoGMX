@@ -12462,6 +12462,10 @@ class AnalysisPage(QWidget):
             self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
             if is_legacy:
                 request = adopt_legacy_resume_under_lease(output_dir, inspection, lease=lease)
+                transition_resume_state(
+                    output_dir, "preparing_environment",
+                    request_digest=request["request_digest"], lease=lease,
+                )
                 current = revalidate_confirmed_resume(
                     output_dir, inspect_resume(output_dir),
                     proposed_relocations=relocations, lease=lease,
@@ -12482,7 +12486,9 @@ class AnalysisPage(QWidget):
             )
             clear_stop_request(output_dir, "analysis")
             self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
-            confirm_resume_state(output_dir, request_digest=digest, lease=lease)
+            confirm_resume_state(
+                output_dir, request_digest=digest, lease=lease, proof=current,
+            )
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
             self._analysis_output_lease = lease
             self._frozen_single_request = read_frozen_request(output_dir)
@@ -13550,6 +13556,9 @@ class AnalysisPage(QWidget):
             index_setter = getattr(control, "setCurrentIndex", None)
             if callable(finder) and callable(index_setter):
                 index = finder(value)
+                if index < 0 and callable(getattr(control, "addItem", None)):
+                    control.addItem(f"未识别：{value}（按冻结请求运行）", str(value))
+                    index = finder(value)
                 if index >= 0:
                     index_setter(index)
             else:
@@ -13557,9 +13566,22 @@ class AnalysisPage(QWidget):
                 if callable(setter):
                     setter(str(value))
         residue_panel = getattr(self, "residue_focus_panel", None)
-        restore = getattr(residue_panel, "restore_frozen_request", None)
-        if callable(restore) and values.get("residue_request") is not None:
-            restore(values["residue_request"])
+        if values.get("residue_request") is not None:
+            from .residue_focus import ResidueFocusDraft
+            raw = values["residue_request"]
+            if not isinstance(raw, Mapping):
+                raise ValueError("frozen residue presentation state is invalid")
+            restore = getattr(residue_panel, "restore_draft", None)
+            if callable(restore):
+                draft = ResidueFocusDraft(
+                    table_checked_keys=tuple(raw.get("selected_keys", ())),
+                    manual_expression="",
+                    reference_mode=str((raw.get("reference") or {}).get("mode", "first")),
+                    reference_frame=1,
+                    reference_time_ns=0.0,
+                    analyze_interactions=bool(raw.get("analyze_interactions", False)),
+                )
+                restore(draft)
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)

@@ -33,7 +33,8 @@ def _fixture(tmp_path: Path):
         resume.write_resume_state(root, resume.initial_resume_state(request), lease=lease)
         resume.transition_resume_state(root, "preparing_environment",
                                        request_digest=request["request_digest"], lease=lease)
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                    proof=resume.inspect_resume(root))
         resume.transition_resume_state(root, "cancelled",
                                        request_digest=request["request_digest"], lease=lease)
     return root, request, topology
@@ -51,7 +52,8 @@ def test_confirmed_resume_persists_only_state_and_increments_count(tmp_path):
         resume.persist_confirmed_resume(
             root, checked, proposed_relocations={}, lease=lease,
         )
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                    proof=checked)
     assert (root / "request.json").read_bytes() == before
     assert resume.read_frozen_request(root)["request_digest"] == request["request_digest"]
     state = resume.read_resume_state(root)
@@ -82,7 +84,8 @@ def test_resume_state_rejects_unconfirmed_cancelled_to_running(tmp_path):
             resume.transition_resume_state(root, "running",
                                            request_digest=request["request_digest"], lease=lease,
                                            confirmed_resume=True)
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                    proof=resume.inspect_resume(root))
     assert resume.read_resume_state(root)["state"] == "running"
 
 
@@ -102,7 +105,8 @@ def test_confirmed_order_is_exactly_the_required_eight_events(tmp_path):
         events.append("relocations_persisted")
         clear_stop_request(root, "analysis")
         events.append("stop_cleared")
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                    proof=checked)
         events.append("state_running")
         events.append("existing_worker_started")
     assert events == [
@@ -123,7 +127,8 @@ def test_two_confirmed_resumes_preserve_request_bytes_and_digest(tmp_path):
             resume.persist_confirmed_resume(
                 root, checked, proposed_relocations={}, lease=lease,
             )
-            resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+            resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                        proof=checked)
             resume.transition_resume_state(
                 root, "cancelled", request_digest=request["request_digest"], lease=lease,
             )
@@ -147,7 +152,8 @@ def test_relocation_is_pruned_when_original_path_is_valid_again(tmp_path):
         resume.persist_confirmed_resume(
             root, checked, proposed_relocations={key: moved}, lease=lease,
         )
-        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=request["request_digest"], lease=lease,
+                                    proof=checked)
         resume.transition_resume_state(
             root, "cancelled", request_digest=request["request_digest"], lease=lease,
         )
@@ -192,7 +198,8 @@ def test_legacy_adoption_requires_fresh_complete_builder_and_preserves_provenanc
         )
         resume.transition_resume_state(root, "preparing_environment",
                                        request_digest=adopted["request_digest"], lease=lease)
-        resume.confirm_resume_state(root, request_digest=adopted["request_digest"], lease=lease)
+        resume.confirm_resume_state(root, request_digest=adopted["request_digest"], lease=lease,
+                                    proof=resume.inspect_resume(root))
     assert builder_calls == [(None, True, None)]
     assert resume.read_resume_state(root)["migration_provenance"]["source_version"] == "0.6.26"
 
@@ -231,7 +238,7 @@ def test_frozen_presentation_controls_are_restored_before_lock():
         def findData(self, value): self.values.append(("find", value)); return 2
         def setCurrentIndex(self, value): self.values.append(("index", value))
     panel = SimpleNamespace(calls=[])
-    panel.restore_frozen_request = lambda value: panel.calls.append(value)
+    panel.restore_draft = lambda value: panel.calls.append(value)
     page = SimpleNamespace(
         start_ns=Value(), end_ns=Value(), max_analysis_frames=Value(),
         analysis_cpu_threads=Value(), animation_max_frames=Value(), animation_fps=Value(),
@@ -250,7 +257,7 @@ def test_frozen_presentation_controls_are_restored_before_lock():
     assert page.use_end.values == [True]
     assert page.report_language.values[-1] == ("index", 2)
     assert page.rmsd_reference_mode.values[-1] == ("index", 2)
-    assert page.residue_focus_panel.calls == [{"selected_keys": ["A:1"]}]
+    assert page.residue_focus_panel.calls[0].table_checked_keys == ("A:1",)
 
 
 def test_gui_confirmed_handler_exercises_production_order(monkeypatch, tmp_path):
