@@ -196,7 +196,8 @@ class AnalysisResumeIOWorker(QObject):
             raise ValueError("analysis resume I/O operation must be freeze or inspect")
         self.operation = operation
         self.request_snapshot = dict(request_snapshot or {})
-        self.output_dir = Path(output_dir).expanduser().resolve()
+        # Keep lexical ancestors for inspect_resume's symlink/reparse checks.
+        self.output_dir = Path(output_dir).expanduser().absolute()
         self.lease = lease
         self.proposed_relocations = proposed_relocations
         self.cancel_event = cancel_event or threading.Event()

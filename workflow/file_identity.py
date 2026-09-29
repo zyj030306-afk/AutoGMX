@@ -18,6 +18,29 @@ from threading import RLock
 from typing import Any, Callable, Iterable, Iterator
 
 
+_VALIDATION_CALLBACKS: ContextVar[tuple | None] = ContextVar("file_validation_callbacks", default=None)
+
+
+@contextmanager
+def file_validation_scope(cancel_check, progress=None):
+    """Thread/context-local cooperative hooks for read-only evidence validation."""
+    token = _VALIDATION_CALLBACKS.set((cancel_check, progress))
+    try:
+        yield
+    finally:
+        _VALIDATION_CALLBACKS.reset(token)
+
+
+def _validation_checkpoint(path, done=0, total=0):
+    callbacks = _VALIDATION_CALLBACKS.get()
+    if callbacks is not None:
+        cancel, progress = callbacks
+        cancel()
+        if progress is not None:
+            progress(Path(path), done, total)
+        cancel()
+
+
 def _windows_change_time_ns(path: Path) -> int | None:
     """Read NTFS ChangeTime, which differs from Python's Windows st_ctime.
 
@@ -98,6 +121,7 @@ class StrongFileIdentityRegistry:
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> str:
         resolved = Path(path).resolve()
+        _validation_checkpoint(resolved)
         with self._lock:
             self.requests += 1
             before = _stamp(resolved)
@@ -110,6 +134,7 @@ class StrongFileIdentityRegistry:
             count = 0
             with resolved.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    _validation_checkpoint(resolved, count, before[3])
                     if callable(cancel_check):
                         cancel_check()
                     digest.update(block)
@@ -117,6 +142,7 @@ class StrongFileIdentityRegistry:
                     if callable(progress_callback):
                         progress_callback(count, before[3])
             self.actual_full_reads += 1
+            _validation_checkpoint(resolved, count, before[3])
             self.bytes_read += count
             if _stamp(resolved) != before:
                 raise OSError(f"File changed during exact SHA-256 read: {resolved}")
@@ -200,6 +226,7 @@ def _fingerprint_one(
 ) -> tuple[dict[str, Any], int]:
     """Return the existing checkpoint record and physical bytes read."""
     resolved = Path(path).resolve()
+    _validation_checkpoint(resolved)
     if not resolved.is_file():
         return {"path": str(resolved), "missing": True}, 0
     info = resolved.stat()
@@ -208,6 +235,7 @@ def _fingerprint_one(
     if info.st_size <= full_hash_limit:
         with resolved.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
+                _validation_checkpoint(resolved, count, info.st_size)
                 digest.update(block)
                 count += len(block)
         strategy = "full"
@@ -218,12 +246,14 @@ def _fingerprint_one(
         )
         with resolved.open("rb") as stream:
             for offset in offsets:
+                _validation_checkpoint(resolved, count, info.st_size)
                 stream.seek(offset)
                 block = stream.read(sample_size)
                 digest.update(offset.to_bytes(8, "little", signed=False))
                 digest.update(block)
                 count += len(block)
         strategy = "sampled"
+    _validation_checkpoint(resolved, count, info.st_size)
     return {
         "path": str(resolved), "size": info.st_size,
         "mtime_ns": info.st_mtime_ns, "sha256": digest.hexdigest(),

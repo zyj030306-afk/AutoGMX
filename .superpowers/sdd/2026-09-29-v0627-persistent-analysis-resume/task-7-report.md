@@ -43,3 +43,34 @@ python -m compileall -q ...              # passed
 - The current standalone planner reconstructs operation labels, not every exact historical argv. Therefore preview conservatively reports zero verified operations and lists the reconstructed plan as pending; Task 8 must perform exact under-lock revalidation before launch.
 - GUI visual inspection was not performed in a real desktop session; automated Qt tests use the offscreen platform. Manual validation should click `续分析…`, select a directory (never JSON), try missing/changed/relinked inputs, dismiss during hashing, and verify all directory bytes/entries remain unchanged.
 
+## Fix round 1 — Important findings
+
+1. **Relocated input plus genuine checkpoint:** input checks now carry an exact, transient original-resolved-path → matched-path mapping into checkpoint inspection. A checkpoint whose path identity cannot safely match after relocation stays unverified/pending. Its outputs are independently fingerprint-validated first, so relocation cannot hide tampered outputs. No command, marker, request, or state is rewritten. Regression creates a genuine subprocess command checkpoint with a required input, moves the input, accepts the exact replacement, checks pending status and byte equality, then proves tampered output still blocks.
+2. **Cooperative evidence cancellation:** a context-local `file_validation_scope` carries cancellation/progress through the existing exact SHA-256 and bounded-fingerprint implementations used by artifact trust, complete-cache, and command-checkpoint validation. Callbacks run between hash chunks (1 MiB for the relevant callers), before/after reads, and during output-tree checking; `ResumeCancelled` escapes validator error conversions. Dialog close requests cancellation and waits asynchronously for normal worker/thread shutdown. Tests cancel while the real checkpoint and real artifact validators have read output bytes, confirm cleanup and no inspection success, and compare source bytes/entries. The hooks are inactive outside the inspection context and reset in `finally`.
+3. **Linked output roots/ancestors:** the I/O worker keeps the lexical absolute output path, instead of resolving it before `_no_links`. Real worker and dialog tests reject a linked root and a linked ancestor, using directory symlinks or Windows junctions where symlink privilege is unavailable. Both return `UNTRUSTED_OUTPUT_DIRECTORY` and preserve the real output tree.
+4. **Individual support-file relinking:** proposals now use a stable JSON key containing role + original path. The dialog displays both for each input and stores independent candidates. Single-valued legacy role keys remain compatible, but an ambiguous role-only proposal is ignored. Regression relinks two missing files sharing `support:include`, verifies the first does not satisfy the second, then accepts both independently without changing source metadata.
+
+### Fix-round test commands and output
+
+```text
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_gui_wheel_safe_inputs_v0627.py tests/test_gui_wheel_safe_constructor_policy_v0627.py tests/test_analysis_trust_standalone_v0614.py -q -p no:cacheprovider --basetemp=.task7-fix1-02
+141 passed, 2 xfailed, 59 warnings in 176.71s (0:02:56)
+
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_analysis_resume_gui_v0627.py -q -p no:cacheprovider --basetemp=.task7-fix1-01
+23 passed, 2 warnings in 35.13s
+
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_analysis_v14_reuse.py -k 'exact_scientific_hash or exact_hash_registry or bounded_fingerprint' -q -p no:cacheprovider --basetemp=.task7-fix1-hashes
+4 passed, 21 deselected in 2.83s
+
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest tests/test_analysis_resume_gui_v0627.py -q -p no:cacheprovider --basetemp=.task7-fix1-03
+23 passed, 2 warnings in 27.94s
+
+git diff --check
+Exit 0; only Git LF→CRLF informational warnings.
+
+python -m compileall -q analysis/resume.py app/gui/analysis_resume_dialog.py app/gui/analysis_resume_worker.py workflow/file_identity.py tests/test_analysis_resume_gui_v0627.py
+Exit 0; no output.
+```
+
+The final targeted rerun includes the additional relocated-output tamper guard added during self-review. No Task 8 launch path or lease acquisition was added. Existing limitations above remain; cancellation is cooperative and cannot interrupt a single blocked OS read. Desktop visual validation remains unperformed. Existing synthetic MDAnalysis cleanup warnings remain unrelated to these fixes.
+

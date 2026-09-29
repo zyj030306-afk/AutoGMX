@@ -242,7 +242,7 @@ def test_page_directory_picker_does_not_change_scientific_controls(app, tmp_path
     page.close()
 
 
-def test_only_real_trusted_complete_cache_classifies_completed(tmp_path, monkeypatch):
+def trusted_frozen(tmp_path, monkeypatch):
     from test_analysis_trust_standalone_v0614 import _run, _project
     from app.gui.main_window import _analysis_request_json
     _run(tmp_path, monkeypatch)
@@ -270,6 +270,11 @@ def test_only_real_trusted_complete_cache_classifies_completed(tmp_path, monkeyp
     request["request_digest"] = resume.canonical_request_digest(request)
     resume.write_frozen_request(root, request)
     (root / "state.json").write_text(json.dumps(resume.initial_resume_state(request)), encoding="utf-8")
+    return root
+
+
+def test_only_real_trusted_complete_cache_classifies_completed(tmp_path, monkeypatch):
+    root = trusted_frozen(tmp_path, monkeypatch)
     before = snapshot(root)
     assert resume.inspect_resume(root).status is ResumeStatus.COMPLETED
     assert snapshot(root) == before
@@ -293,3 +298,118 @@ def test_cache_readonly_mode_never_rebases_or_writes(tmp_path, monkeypatch):
     monkeypatch.setattr("analysis.standalone.atomic_write_json", lambda *args: pytest.fail("cache write"))
     assert _load_complete_analysis_cache(tmp_path, "s", payload, read_only=True) is None
     assert snapshot(tmp_path) == before
+
+
+def test_genuine_checkpoint_with_exact_relocated_input_remains_pending(tmp_path):
+    root, request, topology, _ = frozen(tmp_path)
+    output = root / "result.txt"
+    runner = CommandRunner(root, resume=True, checkpoint_dir=root / ".analysis_cache/commands")
+    runner.run([sys.executable, "-c", "from pathlib import Path; Path('result.txt').write_text('valid')"],
+               cwd=root, required_inputs=[topology], expected_outputs=[output])
+    moved = tmp_path / "relocated.tpr"
+    topology.rename(moved)
+    before = snapshot(root)
+    key = resume.input_relocation_key(resume.InputIdentity(**request["inputs"][0]))
+    result = resume.inspect_resume(root, proposed_relocations={key: moved})
+    assert result.status is ResumeStatus.RESUMABLE_RELOCATED_INPUTS
+    assert not result.checkpoint_evidence
+    assert result.pending_work
+    assert snapshot(root) == before
+    output.write_bytes(b"tampered")
+    assert resume.inspect_resume(root, proposed_relocations={key: moved}).status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+
+
+def test_two_missing_support_files_have_independent_proposals(app, tmp_path):
+    root, request, _, _ = frozen(tmp_path)
+    support = [tmp_path / "one.itp", tmp_path / "two.itp"]
+    for index, path in enumerate(support):
+        path.write_bytes(f"support-{index}".encode())
+    records = resume.freeze_input_records({"support:include": support})
+    request["inputs"].extend(asdict(item) for item in records)
+    request["request"]["inputs_snapshot"]["support_files"] = {"include": list(map(str, support))}
+    request["request_digest"] = resume.canonical_request_digest(request)
+    # Fixture publication: production requests remain immutable.
+    (root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    (root / "state.json").write_text(json.dumps(resume.initial_resume_state(request)), encoding="utf-8")
+    moved = []
+    for path in support:
+        destination = path.with_suffix(".moved")
+        path.rename(destination)
+        moved.append(destination)
+    before = snapshot(root)
+    dialog = AnalysisResumeDialog(root)
+    dialog.start_inspection()
+    drain(app, dialog)
+    assert dialog.input_role.count() == 2
+    keys = [dialog.input_role.itemData(index) for index in range(2)]
+    assert keys[0] != keys[1]
+    assert str(support[0]) in dialog.input_role.itemText(0)
+    dialog.propose_relocation(keys[0], moved[0])
+    drain(app, dialog)
+    assert dialog.inspection.status is ResumeStatus.INPUT_MISSING
+    dialog.propose_relocation(keys[1], moved[1])
+    drain(app, dialog)
+    assert dialog.inspection.status is ResumeStatus.RESUMABLE_RELOCATED_INPUTS
+    assert len(dialog.proposed_relocations) == 2
+    assert snapshot(root) == before
+    ambiguous = resume.inspect_resume(root, proposed_relocations={"support:include": moved[0]})
+    assert ambiguous.status is ResumeStatus.INPUT_MISSING
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_worker_and_dialog_reject_linked_output_paths(app, tmp_path, ancestor):
+    root, _, _, _ = frozen(tmp_path)
+    link = tmp_path / "linked"
+    target = tmp_path if ancestor else root
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        # Directory junction creation needs no symlink privilege on Windows.
+        if sys.platform != "win32":
+            pytest.skip("directory links unavailable")
+        import subprocess
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        f"New-Item -ItemType Junction -Path '{str(link).replace(chr(39), chr(39)*2)}' -Target '{str(target).replace(chr(39), chr(39)*2)}'"],
+                       check=True, capture_output=True)
+    selected = link / "output" if ancestor else link
+    before = snapshot(root)
+    worker = AnalysisResumeIOWorker("inspect", None, selected)
+    results = []
+    worker.succeeded.connect(results.append)
+    worker.run()
+    assert results[0].status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+    dialog = AnalysisResumeDialog(selected)
+    dialog.start_inspection()
+    drain(app, dialog)
+    assert dialog.inspection.status is ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY
+    assert not dialog.confirm_button.isEnabled()
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize("evidence", ["checkpoint", "artifact"])
+def test_cancel_during_real_output_hash_joins_readonly_worker(app, tmp_path, monkeypatch, evidence):
+    if evidence == "artifact":
+        root = trusted_frozen(tmp_path, monkeypatch)
+    else:
+        root, _, _, _ = frozen(tmp_path)
+        runner = CommandRunner(root, resume=True, checkpoint_dir=root / ".analysis_cache/commands")
+        runner.run([sys.executable, "-c", "from pathlib import Path; Path('result.txt').write_bytes(b'a'*3000000)"],
+                   cwd=root, expected_outputs=[root / "result.txt"])
+    before = snapshot(root)
+    hashing = threading.Event()
+    real_progress = AnalysisResumeIOWorker.report_progress
+    def progress(worker, message, percent):
+        if message.startswith("校验输出证据：") and percent > 0:
+            hashing.set()  # Existing validator has actually read file bytes.
+            assert worker.cancel_event.wait(5)
+        real_progress(worker, message, percent)
+    monkeypatch.setattr(AnalysisResumeIOWorker, "report_progress", progress)
+    monkeypatch.setattr(CommandRunner, "run", lambda *a, **k: pytest.fail("inspection ran a command"))
+    dialog = AnalysisResumeDialog(root)
+    dialog.start_inspection()
+    assert hashing.wait(5)
+    dialog.reject()
+    drain(app, dialog)
+    assert dialog.inspection is None
+    assert dialog._cancel_event is None
+    assert snapshot(root) == before

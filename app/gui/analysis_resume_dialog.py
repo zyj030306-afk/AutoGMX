@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QVBoxLayout,
 )
 
-from analysis.resume import ResumeInspection, ResumeStatus, copy_resume_request_as_new
+from analysis.resume import InputIdentity, ResumeInspection, ResumeStatus, copy_resume_request_as_new, input_relocation_key
 from .analysis_resume_worker import AnalysisResumeIOWorker
 from .safe_inputs import WheelSafeComboBox
 
@@ -146,11 +146,13 @@ class AnalysisResumeDialog(QDialog):
                  f"独立验证的检查点证据：{len(result.checkpoint_evidence)}（不等同于已完成操作）",
                  "输入身份："]
         self.input_role.clear()
-        for item in result.input_checks:
-            lines.append(f"{item.role}: {item.status} · {item.matched_path or '缺失'}\n"
+        records = (request.get("inputs") or [])
+        for index, item in enumerate(result.input_checks):
+            record = InputIdentity(**records[index])
+            lines.append(f"{item.role}: {item.status} · 原始位置 {record.original_path} · 当前 {item.matched_path or '缺失'}\n"
                          f"  SHA-256 预期 {item.expected_sha256} / 实际 {item.actual_sha256 or '未知'}")
             if item.status in {"missing", "changed", "relocated"}:
-                self.input_role.addItem(item.role, item.role)
+                self.input_role.addItem(f"{item.role} · {record.original_path}", input_relocation_key(record))
         lines += ["检查点证据：", *result.checkpoint_evidence, "待处理计划：", *result.pending_work]
         self.details.setPlainText("\n".join(lines))
         self.progress.setRange(0, 100)

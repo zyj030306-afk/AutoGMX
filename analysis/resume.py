@@ -274,6 +274,7 @@ def inspect_input_records(
     relocations = proposed_relocations or {}
     cached: dict[str, _CachedInput] = {}
     checks: list[InputCheck] = []
+    role_counts = {record.role: sum(item.role == record.role for item in records) for record in records}
     for record in records:
         original = Path(record.original_path)
         try:
@@ -282,7 +283,11 @@ def inspect_input_records(
                 cancel_event=cancel_event, progress=progress, cached=cached,
             ))
         except FileNotFoundError:
-            proposed = relocations.get(record.role)
+            proposed = relocations.get(input_relocation_key(record))
+            # Compatibility for single-valued roles; ambiguous role aliases
+            # never apply one candidate to multiple support files.
+            if proposed is None and role_counts[record.role] == 1:
+                proposed = relocations.get(record.role)
             if proposed is None:
                 checks.append(InputCheck(record.role, _INPUT_MISSING, record.sha256, None, None))
                 continue
@@ -294,6 +299,11 @@ def inspect_input_records(
             except FileNotFoundError:
                 checks.append(InputCheck(record.role, _INPUT_MISSING, record.sha256, None, None))
     return tuple(checks)
+
+
+def input_relocation_key(record: InputIdentity) -> str:
+    """Stable per-record key, independent of UI ordering and candidate location."""
+    return json.dumps([record.role, record.original_path], ensure_ascii=False)
 
 
 def _json_value(value: object) -> None:
@@ -884,8 +894,15 @@ def inspect_resume(output_dir, *, proposed_relocations=None, progress=None, canc
     check_cancel()
     try:
         pending = _reconstruct_preview_plan(request)
-        evidence = _inspect_checkpoint_evidence(root, check_cancel, progress)
-        completed = _inspect_complete_cache(root, request, records)
+        from workflow.file_identity import file_validation_scope
+        relocations = {Path(record.resolved_path): check.matched_path
+                       for record, check in zip(records, checks, strict=True)
+                       if check.status == _INPUT_RELOCATED}
+        with file_validation_scope(check_cancel, lambda path, done, total: progress(
+            f"校验输出证据：{path.name}", 100.0 * done / max(1, total)
+        ) if progress else None):
+            evidence = _inspect_checkpoint_evidence(root, check_cancel, progress, relocations)
+            completed = _inspect_complete_cache(root, request, records, check_cancel)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return ResumeInspection(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, request, state,
                                 checks, (), (), f"无法验证输出：{exc}；请修复证据或选择新的空输出目录。")
@@ -957,7 +974,7 @@ def _reconstruct_preview_plan(request):
     return tuple([*plan, "postprocess"])
 
 
-def _inspect_checkpoint_evidence(root, check_cancel, progress):
+def _inspect_checkpoint_evidence(root, check_cancel, progress, relocations=None):
     from workflow.runner import CommandRunner
     # The constructor creates log directories: use the already-existing root,
     # resume=False so it never creates checkpoint directories.
@@ -976,21 +993,34 @@ def _inspect_checkpoint_evidence(root, check_cancel, progress):
         if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
             raise ValueError(f"无效命令证据：{marker.name}")
         inputs = [Path(item["path"]) for item in identity["inputs"]]
+        relocated_inputs = [(relocations or {}).get(path, path) for path in inputs]
         outputs = [Path(item) for item in identity["outputs"]]
         cwd = Path(identity["cwd"])
-        for path in [cwd, *inputs, *outputs]:
+        for path in [cwd, *relocated_inputs, *outputs]:
             _no_links(path)
         if not cwd.resolve().is_relative_to(root) or any(not path.resolve().is_relative_to(root) for path in outputs):
             raise ValueError(f"检查点输出不属于当前目录：{marker.name}")
+        if relocated_inputs != inputs:
+            from workflow.checkpoint import _same_output_content
+            current_outputs = runner.bounded_fingerprint_registry.fingerprints(outputs)
+            if not outputs or any(item.get("missing") or not item.get("size") for item in current_outputs) or not _same_output_content(
+                payload.get("output_fingerprints"), current_outputs
+            ):
+                raise ValueError(f"重新定位输入的检查点输出未通过验证：{marker.name}")
         result = runner.inspect_resume_checkpoint(command, cwd=cwd, stdin=identity.get("stdin"),
-                                                  required_inputs=inputs, expected_outputs=outputs)
+                                                  required_inputs=relocated_inputs, expected_outputs=outputs)
         if not result.reusable:
+            if relocated_inputs != inputs:
+                # Paths participate in checkpoint identity. Exact input-byte
+                # relocation does not authorize rewriting that identity or argv;
+                # keep this evidence unverified and its work pending.
+                continue
             raise ValueError(f"检查点未通过验证：{marker.name}: {', '.join(result.rejection_reasons)}")
         evidence.append(marker.stem)
     return tuple(evidence)
 
 
-def _inspect_complete_cache(root, request, records):
+def _inspect_complete_cache(root, request, records, check_cancel=lambda: None):
     """Use the complete-cache validator only on an unrelocated trusted bundle.
 
     Its relocation compatibility branch writes metadata; never enter that branch.
@@ -1011,6 +1041,7 @@ def _inspect_complete_cache(root, request, records):
     if not cache.exists():
         return False
     for path in root.rglob("*"):
+        check_cancel()
         _no_links(path)
     manifest = json.loads(cache.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
