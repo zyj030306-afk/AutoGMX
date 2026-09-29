@@ -64,6 +64,7 @@ class CommandResult:
     stdout: str
     stderr: str
     cwd: Path
+    diagnostics_available: bool = True
 
 
 @dataclass(frozen=True)
@@ -595,12 +596,13 @@ class CommandRunner:
         """Validate exact or older-version command evidence and migrate it."""
         if not self.resume or not expected_paths:
             return False
-        candidates = [checkpoint_path]
-        if migrate:
-            candidates.extend(
-                path for path in self.command_checkpoints.glob("*.json")
-                if path != checkpoint_path
-            )
+        def candidates():
+            yield checkpoint_path
+            if migrate:
+                yield from (
+                    path for path in self.command_checkpoints.glob("*.json")
+                    if path != checkpoint_path
+                )
         current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
         if any(
             item.get("missing") or int(item.get("size", 0)) <= 0
@@ -608,7 +610,7 @@ class CommandRunner:
         ):
             return False
         portable_current = self._portable_command_identity(checkpoint_identity)
-        for candidate in candidates:
+        for candidate in candidates():
             if not candidate.is_file():
                 continue
             try:
@@ -621,13 +623,21 @@ class CommandRunner:
             if recorded != current_outputs and not _same_output_content(recorded, current_outputs):
                 continue
             if candidate != checkpoint_path or checkpoint.get("identity") != checkpoint_identity:
-                self._write_json_atomic(checkpoint_path, {
-                    "schema_version": 1,
+                diagnostics_available = (
+                    isinstance(checkpoint.get("stdout"), str)
+                    and isinstance(checkpoint.get("stderr"), str)
+                )
+                migrated = {
+                    "schema_version": 2 if diagnostics_available else 1,
                     "completed_utc": datetime.now(timezone.utc).isoformat(),
                     "identity": dict(checkpoint_identity),
                     "output_fingerprints": current_outputs,
                     "migrated_from": str(candidate),
-                })
+                }
+                if diagnostics_available:
+                    migrated["stdout"] = checkpoint["stdout"]
+                    migrated["stderr"] = checkpoint["stderr"]
+                self._write_json_atomic(checkpoint_path, migrated)
             return True
         return False
 
@@ -1061,8 +1071,18 @@ class CommandRunner:
                     )
                 ):
                     self.command_checkpoint_hits += 1
+                    diagnostics_available = (
+                        isinstance(checkpoint.get("stdout"), str)
+                        and isinstance(checkpoint.get("stderr"), str)
+                    )
+                    original_stdout = checkpoint["stdout"] if diagnostics_available else ""
+                    original_stderr = checkpoint["stderr"] if diagnostics_available else ""
+                    resume_notice = "[AutoGMX] 已从命令断点复用已验证输出。"
+                    if not diagnostics_available:
+                        resume_notice += "\n[AutoGMX] COMMAND_DIAGNOSTICS_UNAVAILABLE"
                     result = CommandResult(
-                        argv, 0, "[AutoGMX] 已从命令断点复用已验证输出。", "", cwd,
+                        argv, 0, f"{resume_notice}\n{original_stdout}", original_stderr, cwd,
+                        diagnostics_available=diagnostics_available,
                     )
                     record = {
                         "timestamp_utc": stamp,
@@ -1071,7 +1091,8 @@ class CommandRunner:
                         "stdin": stdin,
                         "returncode": 0,
                         "stdout": result.stdout,
-                        "stderr": "",
+                        "stderr": result.stderr,
+                        "checkpoint_diagnostics_available": diagnostics_available,
                         "timed_out": False,
                         "cancelled": False,
                         "resumed": True,
@@ -1196,9 +1217,11 @@ class CommandRunner:
             and result.returncode == 0
         ):
             self._write_json_atomic(checkpoint_path, {
-                "schema_version": 1,
+                "schema_version": 2,
                 "completed_utc": datetime.now(timezone.utc).isoformat(),
                 "identity": checkpoint_identity,
                 "output_fingerprints": self.bounded_fingerprint_registry.fingerprints(expected_paths),
+                "stdout": result.stdout,
+                "stderr": result.stderr,
             })
         return result

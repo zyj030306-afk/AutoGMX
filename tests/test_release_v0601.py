@@ -82,9 +82,4 @@ def test_v0601_features_remain_packaged_after_release() -> None:
         "tests/test_analysis_batch_v0601.py",
         "tests/test_residue_focus_draft_v0601.py",
     }
-    archive_paths = {
-        path.relative_to(ROOT).as_posix()
-        for path in ROOT.rglob("*")
-        if path.is_file()
-    }
-    assert required.issubset(archive_paths)
+    assert all((ROOT / relative).is_file() for relative in required)

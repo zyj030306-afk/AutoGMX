@@ -169,6 +169,9 @@ def test_source_archive_uses_active_release_identity(tmp_path: Path, monkeypatch
         "docs/updates/REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md",
         "docs/updates/RELEASE_NOTES_v0.6.25.md",
         "docs/updates/v0.6.25.md",
+        "docs/updates/ANALYSIS_CLOSURE_V15_REPORT.md",
+        "docs/updates/RELEASE_NOTES_v0.6.26.md",
+        "docs/updates/v0.6.26.md",
         f"docs/updates/v{current}.md",
     } <= paths
 

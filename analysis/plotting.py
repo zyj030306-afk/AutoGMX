@@ -70,7 +70,8 @@ class ParsedXVGRegistry:
         path = Path(path)
         self.requests += 1
         before = _stamp(path)
-        cached = self._entries.get(before)
+        cacheable = before[-1] is not None
+        cached = self._entries.get(before) if cacheable else None
         if cached is not None:
             self.cache_hits += 1
             return copy.deepcopy(cached)
@@ -80,7 +81,8 @@ class ParsedXVGRegistry:
         self.actual_parses += 1
         if _stamp(path) != before:
             raise OSError(f"XVG changed while parsing: {path}")
-        self._entries[before] = copy.deepcopy(parsed)
+        if cacheable:
+            self._entries[before] = copy.deepcopy(parsed)
         return parsed
 
 

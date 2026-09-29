@@ -119,7 +119,7 @@ def test_analysis_defaults_match_backend_and_scientific_identity(monkeypatch) ->
         assert not page.multimer_mode.isChecked()
         assert not page.generate_complex_only.isChecked()
         assert page.rmsd_reference_mode.currentData() == "first_analyzed_frame"
-        assert ANALYSIS_IMPLEMENTATION_GENERATION == "v0.6.25-analysis-sampling-reuse-v14"
+        assert ANALYSIS_IMPLEMENTATION_GENERATION == "v0.6.26-analysis-closure-v15"
     finally:
         page.deleteLater()
 

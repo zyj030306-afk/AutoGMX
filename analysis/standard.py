@@ -131,6 +131,9 @@ def _run_optional(
     if diagnostics is not None:
         diagnostics["stdout"] = str(getattr(result, "stdout", "") or "")
         diagnostics["stderr"] = str(getattr(result, "stderr", "") or "")
+        diagnostics["diagnostics_available"] = (
+            "true" if getattr(result, "diagnostics_available", True) else "false"
+        )
         diagnostics["resolved_command"] = json.dumps(
             resolved.to_dict(), ensure_ascii=False, sort_keys=True,
         )
@@ -1687,6 +1690,8 @@ def run_standard_analyses(
                 parameters["command_attempts"] = list(command_attempts)
                 parameters["actual_command"] = dict(primary_command)
                 policy = primary_command.get("metric_pbc_policy") if primary_command else None
+                role = str(parameters.get("trajectory_role") or
+                           (trace.get("trajectory_policy") or {}).get("metric_trajectory_role") or "")
                 if isinstance(policy, Mapping):
                     metric_policy = dict(policy)
                     role = str(metric_policy.get("trajectory_role") or "")
@@ -1695,17 +1700,6 @@ def run_standard_analyses(
                     parameters["minimum_image_pbc"] = (
                         metric_policy.get("minimum_image_policy") == "enabled"
                     )
-                    argv = [str(item) for item in primary_command.get("argv", ())]
-                    if "-f" in argv and argv.index("-f") + 1 < len(argv):
-                        trajectory_path = Path(argv[argv.index("-f") + 1])
-                        parameters["trajectory_path"] = str(trajectory_path)
-                        role_evidence = options.get("trajectory_role_evidence") or {}
-                        role_record = (
-                            role_evidence.get(role) if isinstance(role_evidence, Mapping) else None
-                        )
-                        parameters["trajectory_sha256"] = _command_trajectory_sha256(
-                            trajectory_path, role_record,
-                        )
                     if role == "geometry":
                         # A geometry observable consumes the canonical
                         # PBC-reconstructed trajectory directly.  Its
@@ -1803,6 +1797,21 @@ def run_standard_analyses(
                             sampling_policy=dict(options.get("geometry_analysis_sampling") or {}),
                             trajectory_sha256=parameters.get("trajectory_sha256"),
                         ).to_dict()
+                argv = [str(item) for item in primary_command.get("argv", ())]
+                if "-f" in argv and argv.index("-f") + 1 < len(argv):
+                    trajectory_path = Path(argv[argv.index("-f") + 1])
+                    role_evidence = options.get("trajectory_role_evidence") or {}
+                    role_record = (
+                        role_evidence.get(role) if isinstance(role_evidence, Mapping) else None
+                    )
+                    parameters["trajectory_path"] = str(trajectory_path)
+                    parameters["trajectory_sha256"] = _command_trajectory_sha256(
+                        trajectory_path, role_record,
+                    )
+                    trajectory_policy = dict(trace.get("trajectory_policy") or {})
+                    trajectory_policy["metric_trajectory_path"] = str(trajectory_path)
+                    trajectory_policy["metric_trajectory_sha256"] = parameters["trajectory_sha256"]
+                    trace["trajectory_policy"] = trajectory_policy
                 trace["parameters"] = parameters
             return trace
 
@@ -1810,6 +1819,7 @@ def run_standard_analyses(
             if analysis == "sasa":
                 reused = reuse_prevalidated_sasa_geometry(
                     value, prevalidated_sasa_geometry,
+                    runtime_context=validation_runtime,
                 )
                 if reused is not None:
                     return reused
@@ -3344,6 +3354,7 @@ def run_standard_analyses(
             isolated_groups,
             validate_component_whole_batch(
                 isolated_evidence, telemetry=component_whole_counters,
+                runtime_context=validation_runtime,
             ),
             strict=True,
         ))
@@ -3536,6 +3547,7 @@ def run_standard_analyses(
                 )
                 prevalidated_sasa_geometry = make_sasa_prevalidated_geometry(
                     provenance, geometry_validation,
+                    runtime_context=validation_runtime,
                 )
                 if geometry_validation.status is not AnalysisStatus.SUCCESS:
                     membership = {
@@ -3571,18 +3583,29 @@ def run_standard_analyses(
                 r"van\s+der\s+waals|could\s+not\s+find.*radius|radius.*(?:guess|missing|unknown)|guessed.*radius",
                 warning_text, flags=re.IGNORECASE,
             ))
+            diagnostics_unavailable = diagnostics.get("diagnostics_available") == "false"
             if ok:
                 produced.append(out)
                 if vdW_warning:
                     warnings.append(
                         f"{label}: SASA_RESULT_SUSPECT; GROMACS reported missing or guessed Van der Waals radii"
                     )
+                elif diagnostics_unavailable:
+                    warnings.append(
+                        f"{label}: SASA_COMMAND_DIAGNOSTICS_UNAVAILABLE; reused command lacks its original diagnostics"
+                    )
                 validation = {
-                    "status": "SUSPECT" if vdW_warning else "PASS",
-                    "code": "SASA_RESULT_SUSPECT" if vdW_warning else None,
+                    "status": "SUSPECT" if vdW_warning or diagnostics_unavailable else "PASS",
+                    "code": (
+                        "SASA_RESULT_SUSPECT" if vdW_warning else
+                        "SASA_COMMAND_DIAGNOSTICS_UNAVAILABLE" if diagnostics_unavailable else None
+                    ),
                     "message": (
                         "GROMACS stderr contains a Van der Waals radius warning"
-                        if vdW_warning else "surface/output selections and SASA artifact are valid"
+                        if vdW_warning else
+                        "Original GROMACS command diagnostics are unavailable after legacy checkpoint reuse"
+                        if diagnostics_unavailable else
+                        "surface/output selections and SASA artifact are valid"
                     ),
                 }
                 provenance["scientific_validation"] = validation
@@ -3885,11 +3908,7 @@ def run_standard_analyses(
     pca_mwa_flag: list[str] = []
     pca_mass_weighted = bool(options.get("pca_mass_weighting", False))
     pca_diagnostics: dict[str, Any] = {}
-    if options.get("pca", True):
-        # Scientific ownership: least-squares fit of each analysed frame onto the effective reference is performed by AutoGMX preprocessing, not twice.
-        pca = root / "pca"
-        pca.mkdir(parents=True, exist_ok=True)
-        eigenval, eigenvec, pc12 = pca / "eigenval.xvg", pca / "eigenvec.trr", pca / "pc1_pc2.xvg"
+    if options.get("pca", True) or options.get("dccm", True):
         pca_fit_flag_raw = features.get("pca_fit_flag") or []
         pca_fit_flag = [str(item) for item in pca_fit_flag_raw] if isinstance(
             pca_fit_flag_raw, (list, tuple)
@@ -3926,6 +3945,11 @@ def run_standard_analyses(
             "actual_command_policy": "recorded below in command_parameters",
             "sampling": dict(options.get("heavy_analysis_sampling") or {}),
         }
+    if options.get("pca", True):
+        # Scientific ownership: least-squares fit of each analysed frame onto the effective reference is performed by AutoGMX preprocessing, not twice.
+        pca = root / "pca"
+        pca.mkdir(parents=True, exist_ok=True)
+        eigenval, eigenvec, pc12 = pca / "eigenval.xvg", pca / "eigenvec.trr", pca / "pc1_pc2.xvg"
         covar_command = [
             gmx, "covar", "-s", str(tpr), "-f", str(heavy_trajectory), "-n", str(index),
             "-o", str(eigenval), "-v", str(eigenvec), *pca_fit_flag, *pca_mwa_flag,
@@ -4454,8 +4478,7 @@ def run_standard_analyses(
                     "effective PBC-clean trajectory; no cluster-specific PBC toggle"
                 ),
                 "actual_frame_count": (
-                    (options.get("heavy_analysis_sampling") or {}).get("actual_frame_count")
-                    or (options.get("heavy_analysis_sampling") or {}).get("estimated_output_frames")
+                    ((options.get("heavy_analysis_sampling") or {}).get("actual_sampling") or {}).get("frame_count")
                 ),
                 "actual_command": {
                     "subcommand": "cluster",

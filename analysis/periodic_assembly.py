@@ -806,7 +806,7 @@ def validate_sasa_component_topology(
             try:
                 graph: dict[int, set[int]] = {int(atom.index): set() for atom in atoms}
                 selected = set(graph)
-                for bond in universe.bonds:
+                for bond in atoms.bonds:
                     left, right = (int(atom.index) for atom in bond.atoms)
                     if left in selected and right in selected:
                         graph[left].add(right)
@@ -975,6 +975,7 @@ def _write_periodic_assembly_trajectory_impl(
     target_indices = [to_zero(spec["atom_indices"]) for spec in targets]
     if any(not indices.size for indices in [*anchor_indices, *target_indices]):
         raise ValueError("periodic assembly contains an empty component")
+    assembled_anchor_indices = np.concatenate(anchor_indices)
 
     state: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     frame_evidence: list[dict[str, Any]] = []
@@ -1008,7 +1009,8 @@ def _write_periodic_assembly_trajectory_impl(
     try:
         with TRRWriter(str(temp_output), n_atoms=n_atoms, convert_units=True) as writer:
             for frame, timestep in enumerate(universe.trajectory):
-                coordinates = np.asarray(universe.atoms.positions, dtype=np.float64).copy()
+                original = np.asarray(universe.atoms.positions, dtype=np.float64)
+                coordinates = original.copy()
                 velocities = (
                     np.asarray(timestep.velocities, dtype=np.float64).copy()
                     if temporal and timestep.has_velocities else None
@@ -1060,11 +1062,14 @@ def _write_periodic_assembly_trajectory_impl(
                         ),
                     }
 
-                assembled_anchor_indices = np.concatenate(anchor_indices)
                 assembled_anchor_center = coordinates[assembled_anchor_indices].mean(axis=0, dtype=np.float64)
+                assembled_anchor_velocity = (
+                    center(velocities, assembled_anchor_indices)
+                    if velocities is not None else None
+                )
                 for spec, indices in zip(targets, target_indices, strict=True):
                     component_id = str(spec["component_id"])
-                    raw_center = center(np.asarray(universe.atoms.positions, dtype=np.float64), indices)
+                    raw_center = center(original, indices)
                     current_relative = raw_center - assembled_anchor_center
                     if temporal:
                         imaged_relative, lattice, raw_step, image_step, tie = continuous_image(
@@ -1077,7 +1082,7 @@ def _write_periodic_assembly_trajectory_impl(
                     if tie:
                         ambiguous.append({"frame": frame, "component_id": component_id, "role": spec.get("role")})
                     translation = assembled_anchor_center + imaged_relative - raw_center
-                    translated = np.asarray(universe.atoms.positions, dtype=np.float64)[indices] + translation
+                    translated = original[indices] + translation
                     coordinates[indices] = translated
                     if np.any(lattice):
                         if frame == 0:
@@ -1096,12 +1101,11 @@ def _write_periodic_assembly_trajectory_impl(
                         **({
                             "relative_center_velocity_angstrom_per_ps": (
                                 center(velocities, indices)
-                                - center(velocities, assembled_anchor_indices)
+                                - assembled_anchor_velocity
                             ).tolist(),
                         } if velocities is not None else {}),
                     }
 
-                original = np.asarray(universe.atoms.positions, dtype=np.float64)
                 for spec, indices in zip(all_specs, [*anchor_indices, *target_indices], strict=True):
                     delta = coordinates[indices] - original[indices]
                     residual = delta - delta[:1]

@@ -83,15 +83,13 @@ def test_source_builder_declares_v0603_top_level_evidence() -> None:
 
 
 def test_v0603_required_evidence_exists_and_is_packaged() -> None:
-    materialized = {
-        path.relative_to(ROOT).as_posix()
-        for path in ROOT.rglob("*")
-        if path.is_file()
-    }
     source_paths = {
         path.relative_to(ROOT).as_posix() for path in ARCHIVES.source_paths()
     }
-    missing_on_disk = REQUIRED_V0603_PATHS - materialized
+    missing_on_disk = {
+        relative for relative in REQUIRED_V0603_PATHS
+        if not (ROOT / relative).is_file()
+    }
     missing_from_source_archive = REQUIRED_V0603_PATHS - source_paths
 
     assert not missing_on_disk and not missing_from_source_archive, (

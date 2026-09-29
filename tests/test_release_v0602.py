@@ -42,16 +42,11 @@ ARCHIVES = _load_archive_builder()
 
 
 def test_v0602_historical_multimer_evidence_exists_and_is_packaged() -> None:
-    materialized = {
-        path.relative_to(ROOT).as_posix()
-        for path in ROOT.rglob("*")
-        if path.is_file()
-    }
     source_paths = {
         path.relative_to(ROOT).as_posix() for path in ARCHIVES.source_paths()
     }
 
-    assert REQUIRED_V0602_PATHS.issubset(materialized)
+    assert all((ROOT / relative).is_file() for relative in REQUIRED_V0602_PATHS)
     assert REQUIRED_V0602_PATHS.issubset(source_paths)
 
 

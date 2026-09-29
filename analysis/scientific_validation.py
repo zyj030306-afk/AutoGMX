@@ -801,8 +801,14 @@ class ComponentWholeValidator:
     periodic split.
     """
 
-    def validate(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
+    def validate(
+        self, evidence: Mapping[str, Any] | None, *, runtime_context: Any = None,
+    ) -> ScientificValidationResult:
         from pathlib import Path
+        from workflow.errors import WorkflowCancelled
+
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
 
         parameters = _mapping(_mapping(evidence).get("parameters")) or _mapping(evidence)
         selection = str(parameters.get("selection") or parameters.get("output_selection") or "")
@@ -830,6 +836,8 @@ class ComponentWholeValidator:
             topology_path, anchor_components=(),
             components=({"component_id": selection, "role": "isolated_component", "atom_indices": actual},),
         )
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
         if topology.get("status") != "VALID":
             return _invalid(
                 "COMPONENT_NOT_WHOLE",
@@ -842,6 +850,8 @@ class ComponentWholeValidator:
 
             universe = mda.Universe(str(topology_path), str(trajectory_path))
             try:
+                if runtime_context is not None:
+                    runtime_context.report("验证孤立组分完整性", 0, 0, force=True)
                 indices = np.asarray(actual, dtype=np.int64) - 1
                 if np.any(indices < 0) or np.any(indices >= universe.atoms.n_atoms):
                     return _invalid("COMPONENT_MEMBERSHIP_INVALID", "Component NDX membership is outside the topology atom range")
@@ -855,7 +865,7 @@ class ComponentWholeValidator:
                 missing_residue_atoms = sorted(residue_members - selected)
                 bonded_outside: set[int] = set()
                 try:
-                    for bond in universe.bonds:
+                    for bond in selected_atoms.bonds:
                         left, right = (int(atom.index) for atom in bond.atoms)
                         if left in selected and right not in selected:
                             bonded_outside.add(right)
@@ -874,7 +884,12 @@ class ComponentWholeValidator:
                 ambiguous_frames: set[int] = set()
                 for timestep in universe.trajectory:
                     frames += 1
-                    coordinates = np.asarray(universe.atoms.positions, dtype=np.float64)[indices]
+                    if runtime_context is not None and (
+                        frames == 1 or frames % runtime_context.cancel_poll_frames == 0
+                    ):
+                        runtime_context.check_cancelled()
+                        runtime_context.report("验证孤立组分完整性", frames, 0)
+                    coordinates = np.asarray(selected_atoms.positions, dtype=np.float64)
                     if not np.all(np.isfinite(coordinates)):
                         return _invalid("COMPONENT_COORDINATES_NONFINITE", "Selected component has non-finite geometry coordinates", frame=frames - 1)
                     if len(indices) > 1:
@@ -892,6 +907,9 @@ class ComponentWholeValidator:
                                 return _invalid("COMPONENT_NOT_WHOLE", "Selected component is split across periodic images on GeometryAnalysisTrajectory", frame=frames - 1)
                             if tie or not np.allclose(delta, nearest, rtol=0.0, atol=tolerance):
                                 ambiguous_frames.add(frames - 1)
+                if runtime_context is not None:
+                    runtime_context.check_cancelled()
+                    runtime_context.report("验证孤立组分完整性", frames, frames, force=True)
                 if frames < 1:
                     return _invalid("COMPONENT_WHOLE_UNVERIFIABLE", "GeometryAnalysisTrajectory has no frames")
                 if ambiguous_frames:
@@ -901,6 +919,8 @@ class ComponentWholeValidator:
                     )
             finally:
                 universe.trajectory.close()
+        except WorkflowCancelled:
+            raise
         except Exception as exc:
             return _invalid("COMPONENT_WHOLE_UNVERIFIABLE", "Component-whole geometry evidence could not be verified", error=str(exc))
         return _pass(
@@ -915,10 +935,11 @@ class ComponentWholeValidator:
 
 def validate_component_whole_batch(
     evidence_rows: Sequence[Mapping[str, Any]],
-    *, telemetry: dict[str, int] | None = None,
+    *, telemetry: dict[str, int] | None = None, runtime_context: Any = None,
 ) -> list[ScientificValidationResult]:
     """Validate independent components in one compatible Geometry pass."""
     from pathlib import Path
+    from workflow.errors import WorkflowCancelled
     from workflow.system_builder import read_index_atom_groups
     from .periodic_assembly import (
         COMPONENT_WHOLE_POLICY_VERSION, _minimum_image,
@@ -926,12 +947,14 @@ def validate_component_whole_batch(
     )
 
     rows = list(evidence_rows)
+    if runtime_context is not None:
+        runtime_context.check_cancelled()
     if telemetry is not None:
         telemetry["component_whole_requested_components"] = (
             telemetry.get("component_whole_requested_components", 0) + len(rows)
         )
     if len(rows) < 2:
-        return [ComponentWholeValidator().validate(item) for item in rows]
+        return [ComponentWholeValidator().validate(item, runtime_context=runtime_context) for item in rows]
     parameters = [_mapping(item.get("parameters")) or item for item in rows]
     locations = [
         tuple(str(Path(str(item.get(key) or "")).resolve()) for key in (
@@ -940,7 +963,7 @@ def validate_component_whole_batch(
         for item in parameters
     ]
     if len(set(locations)) != 1:
-        return [ComponentWholeValidator().validate(item) for item in rows]
+        return [ComponentWholeValidator().validate(item, runtime_context=runtime_context) for item in rows]
     index_path, topology_path, trajectory_path = map(Path, locations[0])
     results: list[ScientificValidationResult | None] = [None] * len(rows)
     states: list[dict[str, Any] | None] = [None] * len(rows)
@@ -974,7 +997,11 @@ def validate_component_whole_batch(
                 telemetry.get("component_whole_geometry_passes", 0) + 1
             )
         try:
+            if runtime_context is not None:
+                runtime_context.report("验证孤立组分完整性", 0, 0, force=True)
             for position, item in enumerate(parameters):
+                if runtime_context is not None:
+                    runtime_context.check_cancelled()
                 if results[position] is not None:
                     continue
                 selection = str(item.get("selection") or item.get("output_selection") or "")
@@ -1010,15 +1037,16 @@ def validate_component_whole_batch(
                     )
                     continue
                 selected = {int(value) for value in indices}
+                selected_atoms = universe.atoms[indices]
                 residue_members = {
                     int(atom.index)
-                    for residue in universe.atoms[indices].residues
+                    for residue in selected_atoms.residues
                     for atom in residue.atoms
                 }
                 missing_residue_atoms = sorted(residue_members - selected)
                 bonded_outside: set[int] = set()
                 try:
-                    for bond in universe.bonds:
+                    for bond in selected_atoms.bonds:
                         left, right = (int(atom.index) for atom in bond.atoms)
                         if left in selected and right not in selected:
                             bonded_outside.add(right)
@@ -1038,25 +1066,28 @@ def validate_component_whole_batch(
                     continue
                 states[position] = dict(
                     selection=selection, actual=actual, topology=topology,
-                    indices=indices, ambiguous_frames=set(),
+                    atom_group=selected_atoms, ambiguous_frames=set(),
                 )
             frames = 0
             for timestep in universe.trajectory:
                 frames += 1
-                all_coordinates = np.asarray(universe.atoms.positions, dtype=np.float64)
+                if runtime_context is not None and (
+                    frames == 1 or frames % runtime_context.cancel_poll_frames == 0
+                ):
+                    runtime_context.check_cancelled()
+                    runtime_context.report("验证孤立组分完整性", frames, 0)
                 cell = None
                 for position, state in enumerate(states):
                     if state is None or results[position] is not None:
                         continue
-                    indices = state["indices"]
-                    coordinates = all_coordinates[indices]
+                    coordinates = np.asarray(state["atom_group"].positions, dtype=np.float64)
                     if not np.all(np.isfinite(coordinates)):
                         results[position] = _invalid(
                             "COMPONENT_COORDINATES_NONFINITE",
                             "Selected component has non-finite geometry coordinates", frame=frames - 1,
                         )
                         continue
-                    if len(indices) <= 1:
+                    if len(coordinates) <= 1:
                         continue
                     if cell is None:
                         cell = np.asarray(timestep.triclinic_dimensions, dtype=np.float64)
@@ -1085,6 +1116,12 @@ def validate_component_whole_batch(
                             break
                         if tie or not np.allclose(delta, nearest, rtol=0.0, atol=tolerance):
                             state["ambiguous_frames"].add(frames - 1)
+                if all(state is None or results[position] is not None
+                       for position, state in enumerate(states)):
+                    break
+            if runtime_context is not None:
+                runtime_context.check_cancelled()
+                runtime_context.report("验证孤立组分完整性", frames, frames, force=True)
             for position, state in enumerate(states):
                 if state is None or results[position] is not None:
                     continue
@@ -1110,6 +1147,8 @@ def validate_component_whole_batch(
                     )
         finally:
             universe.trajectory.close()
+    except WorkflowCancelled:
+        raise
     except Exception as exc:
         for position, result in enumerate(results):
             if result is None:
@@ -1300,12 +1339,17 @@ class SASASurfaceGeometryValidator:
             if memo is not None else compute_common()
         )
 
-    def validate_binding(self, evidence: Mapping[str, Any] | None) -> ScientificValidationResult:
-        return self.validate(evidence, binding_only=True)
+    def validate_binding(
+        self, evidence: Mapping[str, Any] | None, *, runtime_context: Any = None,
+    ) -> ScientificValidationResult:
+        return self.validate(
+            evidence, binding_only=True, runtime_context=runtime_context,
+        )
 
 
 def make_sasa_prevalidated_geometry(
     evidence: Mapping[str, Any], result: ScientificValidationResult,
+    *, runtime_context: Any = None,
 ) -> SASAPrevalidatedGeometry | None:
     """Bind a completed SASA verdict to this spatial and output definition."""
     parameters = _mapping(evidence.get("parameters"))
@@ -1315,17 +1359,32 @@ def make_sasa_prevalidated_geometry(
     if not digest or not isinstance(indices, Sequence) or isinstance(indices, (str, bytes)):
         return None
     try:
-        key = SASASpatialValidationMemo._spatial_key(spatial)
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+            runtime_context.report("校验 SASA 空间身份", 0, 1, force=True)
+        key = SASASpatialValidationMemo._spatial_key(
+            spatial,
+            cancel_check=(runtime_context.check_cancelled if runtime_context is not None else None),
+            hash_progress=(
+                lambda current, total: runtime_context.report(
+                    "校验文件 SHA-256", current, total,
+                ) if runtime_context is not None else None
+            ),
+        )
         membership = tuple(int(index) for index in indices)
     except (OSError, TypeError, ValueError):
         return None
     if key is None:
         return None
+    if runtime_context is not None:
+        runtime_context.check_cancelled()
+        runtime_context.report("校验 SASA 空间身份", 1, 1, force=True)
     return SASAPrevalidatedGeometry(key, digest, membership, copy.deepcopy(result))
 
 
 def reuse_prevalidated_sasa_geometry(
     evidence: Mapping[str, Any], token: SASAPrevalidatedGeometry | None,
+    *, runtime_context: Any = None,
 ) -> ScientificValidationResult | None:
     """Return a prior verdict only after fresh cheap identity/binding checks."""
     if token is None:
@@ -1333,7 +1392,18 @@ def reuse_prevalidated_sasa_geometry(
     parameters = _mapping(evidence.get("parameters"))
     spatial = _mapping(parameters.get("sasa_spatial_definition"))
     try:
-        key = SASASpatialValidationMemo._spatial_key(spatial)
+        if runtime_context is not None:
+            runtime_context.check_cancelled()
+            runtime_context.report("校验 SASA 空间身份", 0, 1, force=True)
+        key = SASASpatialValidationMemo._spatial_key(
+            spatial,
+            cancel_check=(runtime_context.check_cancelled if runtime_context is not None else None),
+            hash_progress=(
+                lambda current, total: runtime_context.report(
+                    "校验文件 SHA-256", current, total,
+                ) if runtime_context is not None else None
+            ),
+        )
         membership = tuple(int(index) for index in parameters.get("output_atom_indices", ()))
     except (OSError, TypeError, ValueError):
         return None
@@ -1343,7 +1413,12 @@ def reuse_prevalidated_sasa_geometry(
         or membership != token.output_membership
     ):
         return None
-    binding = SASASurfaceGeometryValidator().validate_binding(evidence)
+    if runtime_context is not None:
+        runtime_context.check_cancelled()
+        runtime_context.report("校验 SASA 空间身份", 1, 1, force=True)
+    binding = SASASurfaceGeometryValidator().validate_binding(
+        evidence, runtime_context=runtime_context,
+    )
     return copy.deepcopy(token.result) if binding.status is AnalysisStatus.SUCCESS else binding
 
 

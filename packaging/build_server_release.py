@@ -86,6 +86,11 @@ ROOT_FILES = (
     "docs/updates/2026-09-28-sasa-validation-v14-3-implementation-plan.md",
     "docs/updates/RELEASE_NOTES_v0.6.25.md",
     "docs/updates/v0.6.25.md",
+    "docs/updates/2026-09-29-v0.6.26-analysis-closure-design.md",
+    "docs/updates/2026-09-29-v0.6.26-analysis-closure-plan.md",
+    "docs/updates/ANALYSIS_CLOSURE_V15_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.26.md",
+    "docs/updates/v0.6.26.md",
 )
 IGNORED_PARTS = {
     "runtime", "dist", "__pycache__", ".pytest_cache", ".git",

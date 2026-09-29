@@ -31,7 +31,7 @@ class SASAValidationRuntimeContext:
         if not callable(callback):
             return
         now = time.monotonic()
-        if not force and current < total and now - self._last_emit < self.min_emit_seconds:
+        if not force and (total <= 0 or current < total) and now - self._last_emit < self.min_emit_seconds:
             return
         event = (str(stage), int(current), int(total))
         if event == self._last_event:

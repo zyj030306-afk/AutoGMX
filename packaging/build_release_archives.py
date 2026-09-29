@@ -175,6 +175,13 @@ SOURCE_FILES = (
     "docs/updates/2026-09-28-sasa-validation-v14-3-implementation-plan.md",
     "docs/updates/RELEASE_NOTES_v0.6.25.md",
     "docs/updates/v0.6.25.md",
+    # v0.6.26 analysis closure, source-level validation and recovery evidence.
+    "docs/updates/2026-09-29-v0.6.26-analysis-closure-design.md",
+    "docs/updates/2026-09-29-v0.6.26-analysis-closure-plan.md",
+    "docs/updates/ANALYSIS_CLOSURE_V15_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.26.md",
+    "docs/updates/v0.6.26.md",
+    "tests/test_analysis_v15_closure.py",
     "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V6_REPORT.md",
     "CONTINUE_MODIFICATION_PROMPT_V0533.md", "pyproject.toml", "README.md", "requirements-build.txt",
     "requirements.txt", "version.py", "run-autogmx.ps1", "run-autogmx.sh", "visual_installer.py",

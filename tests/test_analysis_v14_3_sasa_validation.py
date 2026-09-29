@@ -192,6 +192,9 @@ def test_analysis_progress_runner_keeps_command_denominator_for_validation() -> 
     assert events[-1][1:] == (37, 54)
     assert "37/54" in events[-1][0]
     assert "4250/18342" in events[-1][0]
+    wrapped.report_scientific_validation("验证孤立组分完整性", 16, 0)
+    assert events[-1][1:] == (37, 54)
+    assert "已检查 16 帧" in events[-1][0]
     wrapped.report_scientific_validation(
         "核对轨迹文件 SHA-256", 4 * 1024 ** 3, 8 * 1024 ** 3,
     )

@@ -1685,13 +1685,15 @@ class AnalysisProgressRunner:
         """Report SASA validation as a substage without changing command counts."""
         denominator = max(self.estimated_total, self.completed)
         current = max(0, int(current))
-        total = max(1, int(total))
+        total = int(total)
         if "SHA-256" in stage:
             unit = 1024 ** 3 if total >= 1024 ** 3 else 1024 ** 2 if total >= 1024 ** 2 else 1
             progress_text = (
                 f"{current / unit:.1f}/{total / unit:.1f} {'GiB' if unit == 1024 ** 3 else 'MiB'}"
                 if unit > 1 else f"{current}/{total} 字节"
             )
+        elif total <= 0:
+            progress_text = f"已检查 {current} 帧"
         else:
             progress_text = f"{current}/{total} 帧"
         message = (

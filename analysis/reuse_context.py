@@ -16,7 +16,8 @@ from workflow.system_builder import current_index_registry
 def collect_reuse_counters(runner: object, standard: Mapping[str, Any]) -> dict[str, Any]:
     """Return physical counters only when their instrumented owner exists."""
     exact = current_strong_file_identity()
-    bounded = getattr(runner, "bounded_fingerprint_registry", None)
+    command_runner = getattr(runner, "runner", runner)
+    bounded = getattr(command_runner, "bounded_fingerprint_registry", None)
     spatial = current_sasa_spatial_memo()
     index = current_index_registry()
     xvg = current_xvg_registry()
@@ -66,9 +67,9 @@ def collect_reuse_counters(runner: object, standard: Mapping[str, Any]) -> dict[
         "fel_surface_requests": getattr(fel, "requests", None),
         "fel_surface_actual_computations": getattr(fel, "actual_computations", None),
         "fel_surface_cache_hits": getattr(fel, "cache_hits", None),
-        "command_invocations": getattr(runner, "command_invocations", None),
-        "external_command_launches": getattr(runner, "external_command_launches", None),
-        "command_checkpoint_hits": getattr(runner, "command_checkpoint_hits", None),
+        "command_invocations": getattr(command_runner, "command_invocations", None),
+        "external_command_launches": getattr(command_runner, "external_command_launches", None),
+        "command_checkpoint_hits": getattr(command_runner, "command_checkpoint_hits", None),
         "complete_analysis_cache_hit": bool(standard.get("complete_analysis_cache_hit", False)),
     }
 

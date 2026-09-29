@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import ast
+import os
 import sys
 from pathlib import Path
 
@@ -213,6 +214,41 @@ def test_cli_and_environment_policy_are_single_sourced_to_private_312() -> None:
         assert parser.parse_args([command]).command == command
 
 
+def _release_python_sources(root: Path):
+    """Walk source, pruning ignored test/build workspaces before descent."""
+    excluded = {
+        "build", "dist", ".build-venv-exe", ".test-venv", ".audit-venv", "vendor",
+        "tests", ".git", "__pycache__", ".pytest_cache",
+        ".autogmx_preview_sessions",
+    }
+    scratch_prefixes = (
+        ".pytest", "pytest-tmp-", ".test-", ".task", ".tmp", ".review",
+        ".t9", "task", "tmp", "fresh-extract-", "linux-v", "release-v",
+        "v0622-anchor-review-",
+    )
+    for directory, children, filenames in os.walk(root):
+        relative = Path(directory).relative_to(root)
+        children[:] = [
+            name for name in children
+            if name not in excluded
+            and not (not relative.parts and (name == "x" or name.startswith(scratch_prefixes)))
+            and not (relative.parts == ("runtime",) and name == "install")
+        ]
+        for name in filenames:
+            if name.endswith((".py", ".pyw")):
+                yield Path(directory) / name
+
+
+def test_source_scan_skips_ignored_workspaces_but_keeps_active_source(tmp_path: Path) -> None:
+    active = tmp_path / "analysis" / "active.py"
+    ignored = tmp_path / ".pytest-old" / "stale.py"
+    active.parent.mkdir()
+    ignored.parent.mkdir()
+    active.write_text("pass\n", encoding="utf-8")
+    ignored.write_text("import imp\n", encoding="utf-8")
+    assert list(_release_python_sources(tmp_path)) == [active]
+
+
 def test_source_avoids_removed_stdlib_and_shell_install_patterns() -> None:
     root = Path(__file__).resolve().parents[1]
     banned = (
@@ -221,12 +257,8 @@ def test_source_avoids_removed_stdlib_and_shell_install_patterns() -> None:
         'subprocess.run("pip ', "subprocess.run('pip ",
     )
     offenders: list[str] = []
-    for path in [*root.rglob("*.py"), *root.rglob("*.pyw")]:
+    for path in _release_python_sources(root):
         relative = path.relative_to(root)
-        if set(relative.parts) & {
-            "build", "dist", ".build-venv-exe", ".test-venv", "vendor", "tests",
-        }:
-            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for token in banned:
             if token in text:

@@ -238,7 +238,7 @@ def test_canonical_generation_and_sasa_policy_are_shared_by_planning_and_cache(t
     from analysis.plan import planned_metric_definitions
     from analysis.standalone import AnalysisInputs, _analysis_cache_signature
 
-    assert ANALYSIS_IMPLEMENTATION_GENERATION == "v0.6.25-analysis-sampling-reuse-v14"
+    assert ANALYSIS_IMPLEMENTATION_GENERATION == "v0.6.26-analysis-closure-v15"
     assert pipeline.ANALYSIS_IMPLEMENTATION_GENERATION is ANALYSIS_IMPLEMENTATION_GENERATION
     assert standalone.ANALYSIS_IMPLEMENTATION_GENERATION is ANALYSIS_IMPLEMENTATION_GENERATION
     assert SASA_IMAGE_POLICY == SASA_IMAGE_POLICY_ID == "PER_FRAME_NEAREST_IMAGE_ASSEMBLY"

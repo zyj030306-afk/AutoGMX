@@ -1,27 +1,26 @@
 # AutoGMX 更新与验证记录
 
-这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计和专项修复报告。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)；设计与实施计划留在 `docs/superpowers/`。
+这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 当前版本：0.6.25
+## 当前版本：0.6.26
 
 | 用途 | 文件 |
 | --- | --- |
-| 版本发布记录 | [v0.6.25](v0.6.25.md) |
-| 详细更新说明 | [RELEASE_NOTES_v0.6.25](RELEASE_NOTES_v0.6.25.md) |
-| 科学中间结果复用结论 | [V14 报告](ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md) |
-| 性能与重复工作证据 | [V14 性能报告](PERFORMANCE_REUSE_V14_REPORT.md) |
-| 修复前基线 | [V14 审计](ANALYSIS_REUSE_V14_PRE_REPAIR_AUDIT.md) |
-| 尚需人工执行的真实 GROMACS/HPC 验证 | [V14 验证清单](REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md) |
-| SASA V14.3 验证复用修复 | [修复前审计](SASA_VALIDATION_V14_PRE_REPAIR_AUDIT.md) · [源码报告](SASA_VALIDATION_REUSE_V14_REPORT.md) · [性能证据](SASA_VALIDATION_PERFORMANCE_REPORT.md) · [真实运行清单](REAL_SASA_RUNTIME_VALIDATION_CHECKLIST.md) |
+| 版本发布记录 | [v0.6.26](v0.6.26.md) |
+| 详细更新说明 | [RELEASE_NOTES_v0.6.26](RELEASE_NOTES_v0.6.26.md) |
+| 源码与归档验证、剩余真实运行门禁 | [V15 验证报告](ANALYSIS_CLOSURE_V15_REPORT.md) |
+| 设计与实施计划 | [设计](2026-09-29-v0.6.26-analysis-closure-design.md) · [计划](2026-09-29-v0.6.26-analysis-closure-plan.md) |
+| 真实 GROMACS/HPC 操作清单 | [V14 清单](REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md) · [SASA 清单](REAL_SASA_RUNTIME_VALIDATION_CHECKLIST.md) |
 
-v0.6.25 的源码与归档门禁以 [V14 报告](ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md) 的最终实测记录为准；真实 GROMACS 2020.3/现代版本、约 8 GB XTC 和目标 HPC 性能仍为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码或归档测试替代。
+v0.6.26 的源码与归档门禁以 [V15 报告](ANALYSIS_CLOSURE_V15_REPORT.md) 的最终实测记录为准；真实 GROMACS 2020.3/现代版本、约 8 GB XTC 和目标 HPC 性能仍为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码或归档测试替代。
 
 ## 历史版本
 
-发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.25 的记录见上方，历史验证结论不随版本递增而改写。
+发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.26 的记录见上方，历史验证结论不随版本递增而改写。
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.6.25](v0.6.25.md) | 重型抽帧物化与科学中间结果复用；[V14 报告](ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md) · [性能报告](PERFORMANCE_REUSE_V14_REPORT.md) · [SASA V14.3 报告](SASA_VALIDATION_REUSE_V14_REPORT.md) |
 | [0.6.24](v0.6.24.md) | GUI Contract V13；[当时的完整验证记录](GUI_CONTRACT_V13_REPORT.md) |
 | [0.6.23](v0.6.23.md) | Analysis V12：科学身份、来源、SASA 与比较可信度 |
 | [0.6.22](v0.6.22.md) | Analysis V11：SASA 空间组装与配体成像 |
