@@ -12,8 +12,10 @@ from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
+import tempfile
 
 from analysis.artifact_manifest import atomic_write_json
 from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
@@ -204,11 +206,26 @@ def write_frozen_request(output_dir, request) -> None:
     request = _validate_request(request, output_dir=root)
     path = _metadata_path(root, _REQUEST_FILENAME)
     payload = _canonical_bytes(request)
-    if path.exists():
-        if not path.is_file() or path.read_bytes() != payload:
-            raise ValueError("Existing frozen request conflicts with this output directory")
-        return
-    atomic_write_json(path, request)
+    # Write a complete same-directory staging file with the shared atomic JSON
+    # writer, then publish it with an exclusive hard-link creation.  ``link``
+    # is atomic: competing writers get FileExistsError and cannot replace the
+    # established immutable request.  Readers therefore see no request or a
+    # complete canonical JSON file, never a streamed partial file.
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{_REQUEST_FILENAME}.", suffix=".tmp", dir=root,
+    )
+    os.close(descriptor)
+    staging = Path(temporary)
+    try:
+        atomic_write_json(staging, request)
+        try:
+            os.link(staging, path)
+        except FileExistsError:
+            _no_links(path)
+            if not path.is_file() or path.read_bytes() != payload:
+                raise ValueError("Existing frozen request conflicts with this output directory")
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def read_frozen_request(output_dir):

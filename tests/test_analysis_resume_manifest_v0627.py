@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,42 @@ def test_frozen_request_is_immutable_and_state_is_atomic(tmp_path):
     changed["request_digest"] = canonical_request_digest(changed)
     with pytest.raises(ValueError, match="conflicts"):
         write_frozen_request(tmp_path, changed)
+
+
+def test_conflicting_writer_cannot_overwrite_a_racing_frozen_request(tmp_path, monkeypatch):
+    request = request_fixture(tmp_path)
+    conflicting = request_fixture(tmp_path)
+    conflicting["request"] = {"max_analysis_frames": 2500}
+    conflicting["request_digest"] = canonical_request_digest(conflicting)
+    existing_bytes = json.dumps(
+        conflicting, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    real_link = os.link
+
+    def create_competing_request(source, destination, *args, **kwargs):
+        Path(destination).write_bytes(existing_bytes)
+        return real_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr("analysis.resume.os.link", create_competing_request)
+    with pytest.raises(ValueError, match="conflicts"):
+        write_frozen_request(tmp_path, request)
+    assert (tmp_path / "request.json").read_bytes() == existing_bytes
+
+
+def test_identical_writer_recovers_after_an_exclusive_create_race(tmp_path, monkeypatch):
+    request = request_fixture(tmp_path)
+    expected = json.dumps(
+        request, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    real_link = os.link
+
+    def create_identical_request(source, destination, *args, **kwargs):
+        Path(destination).write_bytes(expected)
+        return real_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr("analysis.resume.os.link", create_identical_request)
+    write_frozen_request(tmp_path, request)
+    assert (tmp_path / "request.json").read_bytes() == expected
 
 
 def test_state_digest_must_match_the_frozen_request(tmp_path):
