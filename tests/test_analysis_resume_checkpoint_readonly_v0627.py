@@ -87,3 +87,22 @@ def test_incomplete_output_reruns_and_new_command_publishes_checkpoint(tmp_path:
     assert output.read_text(encoding="utf-8") == "1"
     assert set(runner.command_checkpoints.glob("*.json")) == initial_markers
     assert next(iter(initial_markers)).read_bytes()
+
+
+def test_valid_json_non_object_checkpoint_is_rejected_and_rerun(tmp_path: Path) -> None:
+    output = tmp_path / "count.txt"
+    command = _counter_command("count.txt")
+    runner = CommandRunner(tmp_path / "logs", resume=True)
+    runner.run(command, cwd=tmp_path, expected_outputs=[output])
+    marker = next(runner.command_checkpoints.glob("*.json"))
+    marker.write_text("[]", encoding="utf-8")
+
+    inspection = runner.inspect_resume_checkpoint(
+        command, cwd=tmp_path, expected_outputs=[output],
+    )
+    assert not inspection.reusable
+    assert inspection.rejection_reasons == ("checkpoint_not_an_object",)
+
+    runner.run(command, cwd=tmp_path, expected_outputs=[output])
+    assert output.read_text(encoding="utf-8") == "2"
+    assert isinstance(json.loads(marker.read_text(encoding="utf-8")), dict)

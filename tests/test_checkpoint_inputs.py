@@ -86,6 +86,9 @@ def test_config_hash_migrates_only_with_exact_stage_inputs_and_outputs(
     assert migration["previous_config_hash"] == old_hash
     assert migration["current_config_hash"] == new_store.config_hash
     assert "stage-input" in migration["basis"]
+    assert new_store.is_complete("restrained_em", [output], inputs=[source])
+    repeated = json.loads(new_store.marker("restrained_em").read_text(encoding="utf-8"))
+    assert len(repeated["metadata"]["config_hash_migrations"]) == 1
 
 
 def test_config_hash_migration_rejects_changed_or_unrecorded_stage_inputs(

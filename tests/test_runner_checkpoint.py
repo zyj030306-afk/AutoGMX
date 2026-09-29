@@ -90,6 +90,24 @@ class RunnerCheckpointTests(unittest.TestCase):
             output.unlink()
             self.assertFalse(store.is_complete("step", [output]))
 
+    def test_resume_reuses_unchanged_command_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "count.txt"
+            command = [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; p=Path('count.txt'); "
+                "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')",
+            ]
+            runner = CommandRunner(root / "logs", resume=True)
+            runner.run(command, cwd=root, expected_outputs=[output])
+            resumed = runner.run(command, cwd=root, expected_outputs=[output])
+
+            self.assertEqual(output.read_text(encoding="utf-8"), "1")
+            self.assertTrue(resumed.diagnostics_available)
+            self.assertEqual(runner.command_checkpoint_hits, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

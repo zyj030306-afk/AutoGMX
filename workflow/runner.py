@@ -629,6 +629,9 @@ class CommandRunner:
             except (OSError, ValueError, json.JSONDecodeError):
                 rejection_reasons.append("checkpoint_unreadable")
                 continue
+            if not isinstance(checkpoint, Mapping):
+                rejection_reasons.append("checkpoint_not_an_object")
+                continue
             if self._portable_command_identity(checkpoint.get("identity")) != portable_current:
                 rejection_reasons.append("checkpoint_identity_mismatch")
                 continue
