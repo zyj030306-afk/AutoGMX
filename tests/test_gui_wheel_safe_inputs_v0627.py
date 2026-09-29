@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt, qVersion
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
@@ -98,6 +98,45 @@ def test_combo_control_ignores_wheel_input_without_selection_signals(keep_qappli
             assert text_spy.count() == 0
 
 
+WHEEL_EDGE_CASES = (
+    {"angle_y": 0}, {"angle_y": 1}, {"angle_y": -1},
+    {"angle_y": 0, "pixel_y": 1}, {"angle_y": 0, "pixel_y": -1},
+)
+
+
+def _edge_case_control(control_type, initial):
+    control = control_type()
+    if isinstance(control, QComboBox):
+        control.addItems(["zero", "one", "two", "three"])
+        control.setCurrentIndex(initial)
+    else:
+        control.setRange(0, initial * 2)
+        control.setValue(initial)
+    control.resize(120, 40)
+    control.show()
+    return control
+
+
+@pytest.mark.parametrize(
+    ("control_type", "initial", "signal_name"),
+    [
+        (WheelSafeSpinBox, 5000, "valueChanged"),
+        (WheelSafeDoubleSpinBox, 300.0, "valueChanged"),
+        (WheelSafeComboBox, 2, "currentIndexChanged"),
+    ],
+)
+def test_safe_controls_ignore_enabled_zero_small_and_pixel_wheel_input(
+    control_type, initial, signal_name, keep_qapplication_alive,
+):
+    control = _edge_case_control(control_type, initial)
+    spy = QSignalSpy(getattr(control, signal_name))
+    for case in WHEEL_EDGE_CASES:
+        event = send_wheel(control, **case)
+        assert event.isAccepted() is False
+        assert (control.currentIndex() if isinstance(control, QComboBox) else control.value()) == initial
+        assert spy.count() == 0
+
+
 @pytest.mark.parametrize(
     ("control_type", "initial", "signal_name"),
     [
@@ -109,21 +148,10 @@ def test_combo_control_ignores_wheel_input_without_selection_signals(keep_qappli
 def test_safe_controls_ignore_disabled_zero_small_and_pixel_wheel_input(
     control_type, initial, signal_name, keep_qapplication_alive,
 ):
-    control = control_type()
-    if isinstance(control, QComboBox):
-        control.addItems(["zero", "one", "two", "three"])
-        control.setCurrentIndex(initial)
-    else:
-        control.setRange(0, initial * 2)
-        control.setValue(initial)
-    control.resize(120, 40)
-    control.show()
+    control = _edge_case_control(control_type, initial)
     spy = QSignalSpy(getattr(control, signal_name))
     control.setEnabled(False)
-    for case in (
-        {"angle_y": 0}, {"angle_y": 1}, {"angle_y": -1},
-        {"angle_y": 0, "pixel_y": 1}, {"angle_y": 0, "pixel_y": -1},
-    ):
+    for case in WHEEL_EDGE_CASES:
         send_wheel(control, **case)
     assert (control.currentIndex() if isinstance(control, QComboBox) else control.value()) == initial
     assert spy.count() == 0
@@ -193,8 +221,8 @@ def test_ignored_wheel_is_expected_to_propagate_to_parent_scroll_area(keep_qappl
     keep_qapplication_alive.processEvents()
     assert spin.value() == 50
     assert event.isAccepted() is False
-    if scroll.verticalScrollBar().value() == before:
-        pytest.xfail("PySide6 offscreen does not propagate ignored child wheel events to QScrollArea")
+    if QApplication.platformName() == "offscreen" and qVersion() == "6.11.2":
+        pytest.xfail("Qt 6.11.2 offscreen does not propagate ignored child wheel events to QScrollArea")
     assert scroll.verticalScrollBar().value() != before
 
 
@@ -221,9 +249,9 @@ def test_analysis_frame_cap_wheel_keeps_balanced_profile_and_reproduction_scroll
     assert page.max_analysis_frames.value() == 5000
     assert page.analysis_execution_profile.currentData() == 5000
     assert event.isAccepted() is False
-    if scroll.verticalScrollBar().value() == before:
+    if QApplication.platformName() == "offscreen" and qVersion() == "6.11.2":
         page.deleteLater()
-        pytest.xfail("PySide6 offscreen does not propagate ignored child wheel events to QScrollArea")
+        pytest.xfail("Qt 6.11.2 offscreen does not propagate ignored child wheel events to QScrollArea")
     assert scroll.verticalScrollBar().value() != before
     page.deleteLater()
 
