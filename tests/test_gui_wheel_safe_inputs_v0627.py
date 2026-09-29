@@ -371,5 +371,3 @@ def test_safe_controls_survive_restart_hydration_with_native_types(keep_qapplica
     assert displayed["timestep"] == 2.0
     assert displayed["em_steps"] == 1234
     assert displayed["temperature"] == 310.5
-
-

@@ -34,10 +34,6 @@ Windows results are reviewed.
 - [ ] On the Project page, test representative combo, integer, and double
   controls in the parameter form. Values/selections stay unchanged while the
   parameter page scrolls.
-- [ ] Set `max_analysis_frames=5000` with
-  `analysis_execution_profile=平衡`. Perform rapid wheel input over the frame
-  control; both the numeric value and selected profile remain unchanged while
-  the page scrolls.
 - [ ] Set `temperature=300 K`. Perform **20 consecutive wheel steps** over the
   temperature control; it remains `300 K` and the enclosing page scrolls.
 - [ ] Verify deliberate editing remains available: keyboard adjustment/direct
@@ -49,6 +45,10 @@ Windows results are reviewed.
 - [ ] On the Analysis page, test representative combo, integer, and double
   controls. Their values/selections remain unchanged while the Analysis page
   scrolls.
+- [ ] Set `max_analysis_frames=5000` with
+  `analysis_execution_profile=平衡`. Perform rapid wheel input over the frame
+  control; both the numeric value and selected profile remain unchanged while
+  the page scrolls.
 - [ ] Set the RMSD reference-mode combo to a known selection. Wheel over the
   closed combo while the page scrolls; the RMSD reference-mode selection is
   unchanged.
