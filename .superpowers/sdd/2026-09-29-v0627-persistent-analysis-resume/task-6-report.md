@@ -101,6 +101,17 @@ Round-2 commands:
 
 `1 passed in 1.16s`
 
+## Fix round 3
+
+Added deterministic behavioral coverage for disk-only reconstruction of both
+selected-residue and Big Thesis requests, freeze-before-environment ordering,
+terminal lease release/state persistence, and numerical checkpoint reuse with
+explicit downstream artifact regeneration.
+
+`python -m pytest tests\\test_analysis_persistent_resume_v0627.py -q --basetemp=.task6-r3b -p no:cacheprovider`
+
+`7 passed in 1.52s`
+
 ## Concerns
 
 - The full Qt interaction path was not exercised in a visible desktop session.

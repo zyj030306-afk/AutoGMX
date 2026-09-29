@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +16,8 @@ from app.gui.main_window import _analysis_request_json, build_single_analysis_re
 from analysis.residue_dynamics import ReferenceFrameRequest
 from analysis.residue_selection import ResidueCatalog
 from analysis.residue_workflow import SelectedResidueWorkflowRequest
+from analysis.big_thesis_plotting import BigThesisPlotRequest
+from workflow.runner import CommandRunner
 
 
 class _Value:
@@ -132,3 +136,69 @@ def test_selected_residue_fingerprints_round_trip_as_tuples(tmp_path):
     assert isinstance(decoded.topology_fingerprint, tuple)
     assert decoded.topology_fingerprint == fingerprint
     assert decoded.active_vmd_topology_fingerprint is None
+
+
+def test_disk_only_reconstruction_preserves_residue_and_big_thesis_requests(tmp_path):
+    topology = tmp_path / "topology.tpr"; trajectory = tmp_path / "trajectory.xtc"
+    topology.write_bytes(b"tpr"); trajectory.write_bytes(b"xtc")
+    output = tmp_path / "analysis"; output.mkdir()
+    fingerprint = (str(topology.resolve()), topology.stat().st_size, "a" * 64)
+    selected = SelectedResidueWorkflowRequest(
+        topology=topology, trajectory=trajectory, coordinates=None,
+        ligand_resnames=(), catalog=ResidueCatalog((), 0, "test"), selected_keys=(),
+        reference=ReferenceFrameRequest(), topology_fingerprint=fingerprint,
+        active_vmd_pid=None, active_vmd_mode=None, active_vmd_signature=None,
+        active_vmd_manifest=None, active_vmd_topology_fingerprint=None,
+        output_dir=output, gmx="gmx", multimer_mode=False,
+        detected_protein_chain_count=None, multimer_detection_source="test",
+        metrics=("rmsd",),
+    )
+    big = BigThesisPlotRequest(
+        output_dir=output, standard_root=output / "analysis",
+        selected_residue_root=output / "selected_residues", plot_standard_rmsd=True,
+        unit_mode="both",
+    )
+    base = _page(tmp_path)
+    snapshot = build_single_analysis_request(base)
+    snapshot["request"]["residue_request"] = _analysis_request_json(selected)
+    snapshot["request"]["big_thesis_request"] = _analysis_request_json(big)
+    with acquire_output_lease(output, None) as lease:
+        worker = AnalysisResumeIOWorker("freeze", snapshot, output, lease=lease)
+        worker.run()
+    decoded = decode_frozen_request(read_frozen_request(output))
+    assert decoded["residue_request"].topology_fingerprint == fingerprint
+    assert isinstance(decoded["residue_request"].topology_fingerprint, tuple)
+    assert isinstance(decoded["big_thesis_request"], BigThesisPlotRequest)
+    assert decoded["big_thesis_request"].unit_mode == "both"
+
+
+def test_freeze_persists_before_running_and_releases_terminal_lease(tmp_path):
+    page = _page(tmp_path); output = Path(build_single_analysis_request(page)["output_dir"]); output.mkdir()
+    events = []
+    snapshot = build_single_analysis_request(page)
+    with acquire_output_lease(output, None) as lease:
+        worker = AnalysisResumeIOWorker("freeze", snapshot, output, lease=lease)
+        worker.succeeded.connect(lambda _request: events.append("frozen"))
+        worker.run(); events.append("environment")
+        request = read_frozen_request(output)
+        assert json.loads((output / "state.json").read_text())["state"] == "created"
+        assert (output / "request.json").is_file()
+        assert events == ["frozen", "environment"]
+    owner = json.loads((output / ".analysis_cache" / "resume" / "owner.json").read_text())
+    assert owner["state"] == "released"
+
+
+def test_checkpoint_reuse_allows_explicit_downstream_regeneration(tmp_path):
+    numeric = tmp_path / "numeric.xvg"; png = tmp_path / "plot.png"; csv = tmp_path / "plot.csv"; report = tmp_path / "report.html"
+    command = [sys.executable, "-c", f"from pathlib import Path; p=Path({str(numeric)!r}); p.write_text((p.read_text() if p.exists() else '')+'n', encoding='utf-8')"]
+    runner = CommandRunner(tmp_path / "logs", resume=True)
+    runner.run(command, cwd=tmp_path, expected_outputs=[numeric])
+    numeric_before = numeric.read_text()
+    png.write_bytes(b"png"); csv.write_text("x\n", encoding="utf-8"); report.write_text("ok", encoding="utf-8")
+    png.unlink(); csv.unlink(); report.unlink()
+    inspection = runner.inspect_resume_checkpoint(command, cwd=tmp_path, expected_outputs=[numeric])
+    assert inspection.reusable
+    resumed = runner.run(command, cwd=tmp_path, expected_outputs=[numeric])
+    assert numeric.read_text() == numeric_before
+    png.write_bytes(b"regenerated"); csv.write_text("x\n", encoding="utf-8"); report.write_text("regenerated", encoding="utf-8")
+    assert png.is_file() and csv.is_file() and report.is_file()
