@@ -7,7 +7,7 @@ small, fail-closed persistence boundary.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 
 from analysis.artifact_manifest import atomic_write_json
 from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
@@ -46,7 +47,24 @@ class ResumeStatus(str, Enum):
 
 
 class ResumeCancelled(RuntimeError):
-    """Raised by future cancellable input inspection work."""
+    """Raised when cancellable input identity work is stopped."""
+
+
+class ResumeInputRaceError(RuntimeError):
+    """Raised when an input is replaced or modified while it is hashed."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        super().__init__(self.path)
+
+
+@dataclass(frozen=True)
+class InputIdentity:
+    role: str
+    original_path: str
+    resolved_path: str
+    size_bytes: int
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +85,151 @@ class ResumeInspection:
     verified_checkpoint_ids: tuple[str, ...]
     pending_work: tuple[str, ...]
     message: str
+
+
+_INPUT_CHUNK_BYTES = 1024 * 1024
+_INPUT_EXACT = "exact"
+_INPUT_MISSING = "missing"
+_INPUT_CHANGED = "changed"
+_INPUT_RELOCATED = "relocated"
+
+
+def _input_stat_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    """Return enough stable metadata to detect a replaced input file."""
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
+
+
+def hash_input(
+    role: str,
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[Path, int, int], None] | None = None,
+) -> InputIdentity:
+    """Freeze one regular input file's exact byte identity.
+
+    The caller receives no identity if the file changes during hashing.  This
+    intentionally validates links before both observations so a replacement
+    with a link/reparse point also fails closed.
+    """
+    path = Path(path)
+    _no_links(path)
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"Input must be a regular file: {path}")
+    initial_size = before.st_size
+    digest = hashlib.sha256()
+    bytes_read = 0
+    try:
+        with path.open("rb") as source:
+            while True:
+                # Check before the next read, so cancellation never consumes
+                # another bounded chunk after a callback asks us to stop.
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ResumeCancelled("input identity hashing cancelled")
+                chunk = source.read(_INPUT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                bytes_read += len(chunk)
+                if progress is not None:
+                    progress(path, bytes_read, initial_size)
+    except FileNotFoundError as exc:
+        raise ResumeInputRaceError(path) from exc
+    except OSError as exc:
+        raise ValueError(f"Unable to read input file: {path}") from exc
+    try:
+        _no_links(path)
+        after = path.stat()
+    except FileNotFoundError as exc:
+        raise ResumeInputRaceError(path) from exc
+    if bytes_read != initial_size or _input_stat_identity(after) != _input_stat_identity(before):
+        raise ResumeInputRaceError(path)
+    return InputIdentity(role, str(path), str(path.resolve()), bytes_read, digest.hexdigest())
+
+
+def freeze_input_records(
+    role_paths: Mapping[str, Sequence[Path]],
+    *,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[Path, int, int], None] | None = None,
+) -> tuple[InputIdentity, ...]:
+    """Freeze every role/path pair, hashing each resolved file only once."""
+    cached: dict[str, InputIdentity] = {}
+    records: list[InputIdentity] = []
+    for role, paths in role_paths.items():
+        for raw_path in paths:
+            path = Path(raw_path)
+            _no_links(path)
+            resolved_path = str(path.resolve())
+            identity = cached.get(resolved_path)
+            if identity is None:
+                identity = hash_input(role, path, cancel_event=cancel_event, progress=progress)
+                cached[resolved_path] = identity
+            records.append(InputIdentity(
+                role, str(path), identity.resolved_path, identity.size_bytes, identity.sha256,
+            ))
+    return tuple(records)
+
+
+def _check_input_identity(
+    record: InputIdentity,
+    path: Path,
+    *,
+    relocated: bool,
+    cancel_event: threading.Event | None,
+    progress: Callable[[Path, int, int], None] | None,
+    cached: dict[str, InputIdentity],
+) -> InputCheck:
+    path = Path(path)
+    resolved_path = str(path.resolve())
+    actual = cached.get(resolved_path)
+    if actual is None:
+        actual = hash_input(record.role, path, cancel_event=cancel_event, progress=progress)
+        cached[resolved_path] = actual
+    if actual.size_bytes == record.size_bytes and actual.sha256 == record.sha256:
+        return InputCheck(
+            record.role, _INPUT_RELOCATED if relocated else _INPUT_EXACT,
+            record.sha256, actual.sha256, Path(actual.resolved_path),
+        )
+    return InputCheck(record.role, _INPUT_CHANGED, record.sha256, actual.sha256, Path(actual.resolved_path))
+
+
+def inspect_input_records(
+    records: Sequence[InputIdentity],
+    *,
+    proposed_relocations: Mapping[str, Path] | None = None,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[[Path, int, int], None] | None = None,
+) -> tuple[InputCheck, ...]:
+    """Read-only comparison of frozen input identities with current files.
+
+    A proposed path is considered only when the frozen original is absent;
+    it is never persisted or substituted into the frozen request.
+    """
+    relocations = proposed_relocations or {}
+    cached: dict[str, InputIdentity] = {}
+    checks: list[InputCheck] = []
+    for record in records:
+        original = Path(record.original_path)
+        try:
+            checks.append(_check_input_identity(
+                record, original, relocated=False,
+                cancel_event=cancel_event, progress=progress, cached=cached,
+            ))
+        except FileNotFoundError:
+            proposed = relocations.get(record.role)
+            if proposed is None:
+                checks.append(InputCheck(record.role, _INPUT_MISSING, record.sha256, None, None))
+                continue
+            try:
+                checks.append(_check_input_identity(
+                    record, Path(proposed), relocated=True,
+                    cancel_event=cancel_event, progress=progress, cached=cached,
+                ))
+            except FileNotFoundError:
+                checks.append(InputCheck(record.role, _INPUT_MISSING, record.sha256, None, None))
+    return tuple(checks)
 
 
 def _json_value(value: object) -> None:

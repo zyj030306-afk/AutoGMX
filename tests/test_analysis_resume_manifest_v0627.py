@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 
 import pytest
 
 from analysis.resume import (
+    InputIdentity,
+    ResumeCancelled,
+    ResumeInputRaceError,
     ResumeStatus,
     canonical_request_digest,
+    freeze_input_records,
+    hash_input,
     initial_resume_state,
+    inspect_input_records,
     inspect_resume,
     read_frozen_request,
     write_frozen_request,
@@ -141,3 +149,91 @@ def test_generation_mismatch_is_scientific_mismatch(tmp_path):
     request["request_digest"] = canonical_request_digest(request)
     write_frozen_request(tmp_path, request)
     assert inspect_resume(tmp_path).status is ResumeStatus.SCIENTIFIC_MISMATCH
+
+
+def test_freeze_input_records_hashes_shared_file_once_and_records_exact_identity(tmp_path, monkeypatch):
+    source = tmp_path / "trajectory.xtc"
+    source.write_bytes(b"exact input bytes")
+    calls = 0
+    real_hash_input = hash_input
+
+    def count_hashes(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_hash_input(*args, **kwargs)
+
+    monkeypatch.setattr("analysis.resume.hash_input", count_hashes)
+    records = freeze_input_records({"trajectory": [source], "backup": [source]})
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert calls == 1
+    assert records == (
+        InputIdentity("trajectory", str(source), str(source.resolve()), source.stat().st_size, expected),
+        InputIdentity("backup", str(source), str(source.resolve()), source.stat().st_size, expected),
+    )
+    calls = 0
+    checks = inspect_input_records(records)
+    assert calls == 1
+    assert [check.status for check in checks] == ["exact", "exact"]
+
+
+def test_inspect_input_records_reports_missing_changed_and_relocation_without_writes(tmp_path):
+    source = tmp_path / "original" / "system.tpr"
+    source.parent.mkdir()
+    source.write_bytes(b"frozen bytes")
+    record = freeze_input_records({"topology": [source]})[0]
+    source.unlink()
+    before = sorted(tmp_path.rglob("*"))
+    missing = inspect_input_records((record,))
+    assert missing[0].status == "missing"
+    assert missing[0].actual_sha256 is None and missing[0].matched_path is None
+    assert sorted(tmp_path.rglob("*")) == before
+
+    source.write_bytes(b"wrong replacement")
+    changed = inspect_input_records((record,))
+    assert changed[0].status == "changed"
+    assert changed[0].matched_path == source.resolve()
+
+    source.unlink()
+    wrong_same_name = tmp_path / "relocated" / "system.tpr"
+    wrong_same_name.parent.mkdir()
+    wrong_same_name.write_bytes(b"wrong replacement")
+    wrong = inspect_input_records((record,), proposed_relocations={"topology": wrong_same_name})
+    assert wrong[0].status == "changed"
+
+    replacement = tmp_path / "elsewhere" / "renamed.tpr"
+    replacement.parent.mkdir()
+    replacement.write_bytes(b"frozen bytes")
+    relocated = inspect_input_records((record,), proposed_relocations={"topology": replacement})
+    assert relocated[0].status == "relocated"
+    assert relocated[0].matched_path == replacement.resolve()
+    assert record.original_path == str(source)
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_hash_input_reports_progress_and_honors_chunk_boundary_cancellation(tmp_path):
+    source = tmp_path / "large.xtc"
+    source.write_bytes(b"a" * (1024 * 1024) + b"b" * 23)
+    progress: list[tuple[Path, int, int]] = []
+    identity = hash_input("trajectory", source, progress=lambda *args: progress.append(args))
+    assert [item[1:] for item in progress] == [(1024 * 1024, source.stat().st_size), (source.stat().st_size, source.stat().st_size)]
+    assert identity.size_bytes == source.stat().st_size
+
+    cancelled = threading.Event()
+
+    def stop_after_first_chunk(path, bytes_read, total):
+        if bytes_read == 1024 * 1024:
+            cancelled.set()
+
+    with pytest.raises(ResumeCancelled, match="hashing cancelled"):
+        hash_input("trajectory", source, cancel_event=cancelled, progress=stop_after_first_chunk)
+
+
+def test_hash_input_rejects_racing_input_content(tmp_path):
+    source = tmp_path / "race.xtc"
+    source.write_bytes(b"a" * 16)
+
+    def replace_after_read(path, bytes_read, total):
+        source.write_bytes(b"b" * 16)
+
+    with pytest.raises(ResumeInputRaceError):
+        hash_input("trajectory", source, progress=replace_after_read)
