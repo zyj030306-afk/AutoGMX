@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+from dataclasses import fields, is_dataclass, replace
 import json
-import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from analysis.resume import acquire_output_lease, read_frozen_request
+import pytest
+from PySide6.QtCore import QObject, Signal, Slot
+
+from analysis.resume import (
+    acquire_output_lease,
+    read_frozen_request,
+    transition_resume_state,
+)
 from analysis.standalone import AnalysisInputs
 from app.gui.analysis_resume_worker import AnalysisResumeIOWorker
 from app.gui.analysis_resume_worker import decode_frozen_request
 from app.gui.main_window import _analysis_request_json, build_single_analysis_request
 from analysis.residue_dynamics import ReferenceFrameRequest
-from analysis.residue_selection import ResidueCatalog
+from analysis.residue_selection import DihedralDefinition, ResidueCatalog
 from analysis.residue_workflow import SelectedResidueWorkflowRequest
 from analysis.big_thesis_plotting import BigThesisPlotRequest
 from workflow.runner import CommandRunner
+from selected_residue_v0601_helpers import make_analysis_page, make_catalog, make_workflow_request
+from test_analysis_trust_standalone_v0614 import _patch_coordinator, _project, _run
 
 
 class _Value:
@@ -138,67 +148,342 @@ def test_selected_residue_fingerprints_round_trip_as_tuples(tmp_path):
     assert decoded.active_vmd_topology_fingerprint is None
 
 
-def test_disk_only_reconstruction_preserves_residue_and_big_thesis_requests(tmp_path):
-    topology = tmp_path / "topology.tpr"; trajectory = tmp_path / "trajectory.xtc"
-    topology.write_bytes(b"tpr"); trajectory.write_bytes(b"xtc")
-    output = tmp_path / "analysis"; output.mkdir()
-    fingerprint = (str(topology.resolve()), topology.stat().st_size, "a" * 64)
-    selected = SelectedResidueWorkflowRequest(
-        topology=topology, trajectory=trajectory, coordinates=None,
-        ligand_resnames=(), catalog=ResidueCatalog((), 0, "test"), selected_keys=(),
-        reference=ReferenceFrameRequest(), topology_fingerprint=fingerprint,
-        active_vmd_pid=None, active_vmd_mode=None, active_vmd_signature=None,
-        active_vmd_manifest=None, active_vmd_topology_fingerprint=None,
-        output_dir=output, gmx="gmx", multimer_mode=False,
-        detected_protein_chain_count=None, multimer_detection_source="test",
-        metrics=("rmsd",),
+def _rich_page(tmp_path, end_enabled):
+    page = _page(tmp_path)
+    for role, name in (("coordinates", "system.gro"), ("energy", "energy.edr"), ("index", "index.ndx")):
+        path = tmp_path / name
+        path.write_bytes(role.encode())
+        setattr(page._inputs, role, path)
+    support = tmp_path / "forcefield.itp"
+    support.write_bytes(b"support")
+    page._inputs.ligand_resnames = ["L01", "L02"]
+    page._inputs.primary_ligand_resname = "L02"
+    page._inputs.support_files = {"topology": [support]}
+    page._inputs.candidates = {"trajectory": [page._inputs.trajectory]}
+    page._inputs.selected_roots = [str(tmp_path)]
+    page._inputs.scan_summary = {"scanned_directories": 7, "nested": {"complete": True}}
+    page._inputs.project_status = "ready"
+    page._inputs.warnings = ["fixture warning"]
+    page.use_end = _Value(end_enabled)
+    page._aggregate_fingerprint = "multimer-sha256"
+    catalog = make_catalog()
+    catalog = replace(catalog, entries=(
+        replace(catalog.entries[0], dihedrals=(DihedralDefinition("phi", (0, 1, 2, 3)),)),
+        replace(catalog.entries[1], atom_masses=(14.0, 12.0, None)),
+    ), warning="catalog warning")
+    page._frozen_residue_request = make_workflow_request(
+        tmp_path, topology=page._inputs.topology, trajectory=page._inputs.trajectory,
+        catalog=catalog,
+        coordinates=page._inputs.coordinates, ligand_resnames=("L01", "L02"),
+        reference=ReferenceFrameRequest("time_ns", 2.5),
+        topology_fingerprint=(str(page._inputs.topology), 3, "a" * 64),
+        active_vmd_pid=4321, active_vmd_mode="full", active_vmd_signature="vmd-signature",
+        active_vmd_manifest=tmp_path / "vmd.json",
+        active_vmd_topology_fingerprint=(str(page._inputs.topology), 3, "b" * 64),
+        output_dir=tmp_path / "analysis", gmx="gmx-custom", multimer_mode=True,
+        detected_protein_chain_count=2, multimer_detection_source="protein_segments",
+        metrics=("rmsd", "rmsf"), start_ns=1.5,
+        end_ns=4.0 if end_enabled else None, max_analysis_frames=500,
+        analyze_interactions=True,
     )
-    big = BigThesisPlotRequest(
-        output_dir=output, standard_root=output / "analysis",
-        selected_residue_root=output / "selected_residues", plot_standard_rmsd=True,
-        unit_mode="both",
+    page._frozen_big_thesis_request = BigThesisPlotRequest(
+        tmp_path / "analysis", tmp_path / "analysis/analysis",
+        tmp_path / "analysis/selected_residues", True, True, True, True, "both", 12345,
     )
-    base = _page(tmp_path)
-    snapshot = build_single_analysis_request(base)
-    snapshot["request"]["residue_request"] = _analysis_request_json(selected)
-    snapshot["request"]["big_thesis_request"] = _analysis_request_json(big)
-    with acquire_output_lease(output, None) as lease:
-        worker = AnalysisResumeIOWorker("freeze", snapshot, output, lease=lease)
-        worker.run()
-    decoded = decode_frozen_request(read_frozen_request(output))
-    assert decoded["residue_request"].topology_fingerprint == fingerprint
-    assert isinstance(decoded["residue_request"].topology_fingerprint, tuple)
-    assert isinstance(decoded["big_thesis_request"], BigThesisPlotRequest)
-    assert decoded["big_thesis_request"].unit_mode == "both"
+    return page
 
 
-def test_freeze_persists_before_running_and_releases_terminal_lease(tmp_path):
-    page = _page(tmp_path); output = Path(build_single_analysis_request(page)["output_dir"]); output.mkdir()
-    events = []
+def _assert_typed_equal(actual, expected):
+    """Check all nested dataclass fields and their Python types."""
+    assert type(actual) is type(expected)
+    if is_dataclass(expected):
+        for field in fields(expected):
+            _assert_typed_equal(getattr(actual, field.name), getattr(expected, field.name))
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_typed_equal(actual[key], expected[key])
+    elif isinstance(expected, (tuple, list)):
+        assert len(actual) == len(expected)
+        for left, right in zip(actual, expected):
+            _assert_typed_equal(left, right)
+    else:
+        assert actual == expected
+
+
+@pytest.mark.parametrize("end_enabled", [True, False])
+def test_disk_only_reconstruction_preserves_every_effective_field(
+    tmp_path, monkeypatch, keep_qapplication_alive, end_enabled,
+):
+    from app.gui import main_window as gui
+
+    page = _rich_page(tmp_path, end_enabled)
     snapshot = build_single_analysis_request(page)
+    output = tmp_path / "analysis"
+    output.mkdir()
     with acquire_output_lease(output, None) as lease:
         worker = AnalysisResumeIOWorker("freeze", snapshot, output, lease=lease)
-        worker.succeeded.connect(lambda _request: events.append("frozen"))
-        worker.run(); events.append("environment")
-        request = read_frozen_request(output)
-        assert json.loads((output / "state.json").read_text())["state"] == "created"
-        assert (output / "request.json").is_file()
-        assert events == ["frozen", "environment"]
-    owner = json.loads((output / ".analysis_cache" / "resume" / "owner.json").read_text())
-    assert owner["state"] == "released"
+        failures = []
+        worker.failed.connect(failures.append)
+        worker.run()
+        assert not failures
+    # No original page, worker, snapshot, or domain request remains available.
+    del page, snapshot, worker, lease
+    disk = read_frozen_request(output)
+    decoded = decode_frozen_request(disk)
+    # Independently construct expected values; never reuse pre-freeze objects.
+    expected = _rich_page(tmp_path, end_enabled)
+    _assert_typed_equal(decoded["inputs"], expected._inputs)
+    _assert_typed_equal(decoded["residue_request"], expected._frozen_residue_request)
+    _assert_typed_equal(decoded["big_thesis_request"], expected._frozen_big_thesis_request)
+    controls = {
+        "selection": ["rmsd"], "start_ns": 1.5, "end_ns": 4.0 if end_enabled else None,
+        "gmx": "gmx-custom", "language": "en", "animation_max_frames": 100,
+        "animation_fps": 24, "max_analysis_frames": 500, "analysis_cpu_threads": 3,
+        "generate_complex_only": True, "rmsd_reference_mode": "tpr", "multimer_mode": True,
+        "aggregate_fingerprint": "multimer-sha256", "big_thesis_only": False,
+    }
+    assert set(decoded) == set(controls) | {"inputs", "residue_request", "big_thesis_request"}
+    for key, value in controls.items():
+        _assert_typed_equal(decoded[key], value)
+    # Presentation choices are persisted, not scientific-worker kwargs.
+    assert disk["request"] == {
+        **{("report_language" if key == "language" else key): value for key, value in controls.items()},
+        "inputs_snapshot": _analysis_request_json(expected._inputs),
+        "residue_request": _analysis_request_json(expected._frozen_residue_request),
+        "big_thesis_request": _analysis_request_json(expected._frozen_big_thesis_request),
+        "selected_flags": ["rmsd", "trajectory_animation"], "end_enabled": end_enabled,
+        "sampling_mode": "balanced", "animation_enabled": True,
+    }
+    # A brand-new page has different controls and no original input objects.
+    # Its actual startup method must re-read the immutable disk request.
+    fresh = make_analysis_page(monkeypatch)
+    fresh.start_ns.setValue(99.0)
+    fresh.use_end.setChecked(not end_enabled)
+    fresh.animation_fps.setValue(7)
+    fresh.analysis_cpu_threads.setValue(1)
+    fresh._inputs = None
+    fresh._frozen_single_request = {"output_dir": str(output), "request_digest": disk["request_digest"]}
+    fresh._analysis_output_lease = acquire_output_lease(output, disk["request_digest"])
+    fresh._output_dir = output
+    transition_resume_state(output, "preparing_environment", request_digest=disk["request_digest"], lease=fresh._analysis_output_lease)
+    captured = []
+
+    def capture_worker(*args, **kwargs):
+        captured.append((args, kwargs))
+        return _ScientificProbe(lambda: None)
+
+    monkeypatch.setattr(gui, "StandaloneAnalysisWorker", capture_worker)
+    try:
+        fresh._start_frozen_single_analysis()
+        _wait_until(keep_qapplication_alive, lambda: fresh._thread is None)
+        assert len(captured) == 1
+        args, kwargs = captured[0]
+        _assert_typed_equal(args, (
+            decoded["inputs"], output, decoded["selection"], 1.5,
+            4.0 if end_enabled else None, "gmx-custom", "en", 100, 24, 500, 3, True,
+        ))
+        _assert_typed_equal(kwargs, {key: decoded[key] for key in (
+            "rmsd_reference_mode", "residue_request", "big_thesis_request",
+            "big_thesis_only", "multimer_mode", "aggregate_fingerprint",
+        )})
+    finally:
+        fresh.deleteLater()
 
 
-def test_checkpoint_reuse_allows_explicit_downstream_regeneration(tmp_path):
-    numeric = tmp_path / "numeric.xvg"; png = tmp_path / "plot.png"; csv = tmp_path / "plot.csv"; report = tmp_path / "report.html"
-    command = [sys.executable, "-c", f"from pathlib import Path; p=Path({str(numeric)!r}); p.write_text((p.read_text() if p.exists() else '')+'n', encoding='utf-8')"]
-    runner = CommandRunner(tmp_path / "logs", resume=True)
-    runner.run(command, cwd=tmp_path, expected_outputs=[numeric])
-    numeric_before = numeric.read_text()
-    png.write_bytes(b"png"); csv.write_text("x\n", encoding="utf-8"); report.write_text("ok", encoding="utf-8")
-    png.unlink(); csv.unlink(); report.unlink()
-    inspection = runner.inspect_resume_checkpoint(command, cwd=tmp_path, expected_outputs=[numeric])
-    assert inspection.reusable
-    resumed = runner.run(command, cwd=tmp_path, expected_outputs=[numeric])
-    assert numeric.read_text() == numeric_before
-    png.write_bytes(b"regenerated"); csv.write_text("x\n", encoding="utf-8"); report.write_text("regenerated", encoding="utf-8")
-    assert png.is_file() and csv.is_file() and report.is_file()
+def _wait_until(application, predicate):
+    deadline = time.monotonic() + 10
+    while not predicate() and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(0.005)
+    assert predicate(), "Qt handoff did not complete"
+
+
+class _ScientificProbe(QObject):
+    started = Signal()
+    progress = Signal(str, float)
+    timing = Signal(object)
+    finished = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal(str)
+
+    def __init__(self, on_run):
+        super().__init__()
+        self.on_run = on_run
+
+    @Slot()
+    def run(self):
+        self.on_run()
+        self.cancelled.emit("test scientific worker stopped")
+
+
+@pytest.mark.parametrize("environment_ready", [False, True])
+def test_real_page_freezes_before_environment_and_scientific_start(
+    tmp_path, monkeypatch, keep_qapplication_alive, environment_ready,
+):
+    from app.gui import main_window as gui
+
+    page = make_analysis_page(monkeypatch)
+    source = _page(tmp_path)
+    page._inputs = source._inputs
+    page.output.setText(str(tmp_path / "analysis"))
+    page._analysis_env_ready = environment_ready
+    monkeypatch.setattr(page, "_selected_flags", lambda: ["rmsd"])
+    monkeypatch.setattr(page, "_selected_residue_workflow_request", lambda *a, **k: None)
+    events, errors = [], []
+    output = tmp_path / "analysis"
+
+    def observe(label, state):
+        # Evidence is read from disk at the actual production callback.
+        try:
+            request = read_frozen_request(output)
+            persisted = json.loads((output / "state.json").read_text())
+            assert persisted["state"] == state
+            assert persisted["request_digest"] == request["request_digest"]
+            assert page._analysis_output_lease is not None
+            events.append(label)
+        except Exception as exc:
+            errors.append(exc)
+
+    def environment(**kwargs):
+        observe("environment", "preparing_environment")
+        assert kwargs == {"repair": True, "resume_analysis": True}
+        # Only the external environment process is replaced; its completion
+        # handler queues the real frozen scientific handoff.
+        page._analysis_env_process = SimpleNamespace(deleteLater=lambda: None)
+        page._run_after_env_repair = True
+        monkeypatch.setattr(page, "_read_analysis_environment_output", lambda: None)
+        install = tmp_path / "runtime/install"
+        install.mkdir(parents=True)
+        (install / "analysis-environment.json").write_text('{"core_ready": true}')
+        monkeypatch.setattr(gui, "RUNTIME_PREFIX", tmp_path / "runtime")
+        page._analysis_environment_finished(0, True)
+
+    monkeypatch.setattr(page, "_start_analysis_environment_process", environment)
+    monkeypatch.setattr(gui, "StandaloneAnalysisWorker", lambda *a, **k: _ScientificProbe(
+        lambda: observe("scientific", "running"),
+    ))
+    try:
+        page._run()  # Real QThread and real freeze worker; no fake-thread fallback.
+        _wait_until(keep_qapplication_alive, lambda: "scientific" in events or errors)
+        _wait_until(keep_qapplication_alive, lambda: page._thread is None and page._analysis_resume_io_thread is None)
+        assert not errors
+        assert events == (["scientific"] if environment_ready else ["environment", "scientific"])
+        assert json.loads((output / "state.json").read_text())["state"] == "cancelled"
+    finally:
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("outcome", ["trusted", "tampered", "missing", "failed", "cancelled"])
+def test_terminal_gui_handlers_persist_before_owner_release(tmp_path, monkeypatch, outcome):
+    from analysis import legacy_result_adapter
+    from analysis.resume import AnalysisOutputLease
+    from app.gui import main_window as gui
+
+    summary = _run(tmp_path, monkeypatch, selection=["rmsf"])
+    output = tmp_path / "out"
+    page = make_analysis_page(monkeypatch)
+    source = _page(tmp_path)
+    source._inputs = _project(tmp_path)[0]
+    source._selected_flags = lambda: ["rmsf"]
+    source._frozen_selection = ("rmsf",)
+    source._resolved_analysis_output_dir = lambda: output
+    lease = acquire_output_lease(output, None)
+    worker = AnalysisResumeIOWorker("freeze", build_single_analysis_request(source), output, lease=lease)
+    worker.run()
+    request = read_frozen_request(output)
+    page._frozen_single_request = request
+    page._analysis_output_lease = lease
+    page._output_dir = output
+    for target in ("preparing_environment", "running"):
+        transition_resume_state(output, target, request_digest=request["request_digest"], lease=lease)
+    expected = "completed" if outcome == "trusted" else ("cancelled" if outcome == "cancelled" else "failed")
+    events = []
+    original_load = legacy_result_adapter.load_snapshot_or_legacy
+
+    def checked_load(root, *args, **kwargs):
+        assert json.loads((output / "state.json").read_text())["state"] == "running"
+        result = original_load(root, *args, **kwargs)
+        events.append("trust:" + result.status.value)
+        return result
+
+    monkeypatch.setattr(legacy_result_adapter, "load_snapshot_or_legacy", checked_load)
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: None)
+    monkeypatch.setattr(page, "_write_analysis_failure_log", lambda detail: None)
+    original_close = AnalysisOutputLease.close
+
+    def checked_close(self):
+        assert json.loads((output / "state.json").read_text())["state"] == expected
+        events.append("close")
+        original_close(self)
+
+    monkeypatch.setattr(AnalysisOutputLease, "close", checked_close)
+    if outcome == "tampered":
+        (output / "results/analysis_results.json").write_text("{}")
+    elif outcome == "missing":
+        (output / "manifest/artifact_manifest.json").unlink()
+    try:
+        if outcome == "failed":
+            page._on_failed("scientific failure")
+        elif outcome == "cancelled":
+            page._on_analysis_cancelled("safe stop")
+            page._on_failed("late failure cannot overwrite cancellation")
+        else:
+            page._on_done(summary)
+        assert json.loads((output / "state.json").read_text())["state"] == expected
+        assert page._analysis_output_lease is lease
+        owner_path = output / ".analysis_cache/resume/owner.json"
+        assert json.loads(owner_path.read_text())["state"] == "running"
+        page._analysis_finished()
+        assert events[-1] == "close"
+        if outcome in {"trusted", "tampered"}:
+            assert events[0] == ("trust:SUCCESS" if outcome == "trusted" else "trust:INVALID")
+        owner = json.loads(owner_path.read_text())
+        assert owner["state"] == "released"
+        assert page._analysis_output_lease is None
+    finally:
+        page.deleteLater()
+
+
+def test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline(tmp_path, monkeypatch):
+    from analysis import standalone as sa
+
+    _patch_coordinator(monkeypatch)
+    inputs, *_ = _project(tmp_path)
+    output = tmp_path / "out"
+
+    class NumericalRunner(CommandRunner):
+        """Replace only executable argv; retain real checkpoint/launch machinery."""
+        def run(self, command, **kwargs):
+            paths = [str(Path(path)) for path in kwargs.get("expected_outputs", ())]
+            script = (
+                "from pathlib import Path; import sys; "
+                "[(p.parent.mkdir(parents=True, exist_ok=True), "
+                "p.write_text('@ xaxis label \"Time (ps)\"\\n0 0.1\\n10 0.2\\n20 0.3\\n' "
+                "if p.suffix == '.xvg' else 'generated')) for p in map(Path, sys.argv[1:])]"
+            )
+            return super().run([sys.executable, "-c", script, *paths], **kwargs)
+
+    first = NumericalRunner(output / "logs", resume=True)
+    summary = sa.run_standalone_analysis(inputs, output, ["rmsf"], runner=first, max_analysis_frames=0)
+    assert first.external_command_launches > 0
+    numerical = {Path(path): Path(path).read_bytes() for path in summary["produced"] if str(path).endswith(".xvg")}
+    assert numerical
+    artifacts = [Path(summary["plots"][0]), Path(summary["csv_files"][0]), Path(summary["report"]["html"])]
+    assert [path.suffix for path in artifacts] == [".png", ".csv", ".html"]
+    for path in artifacts:
+        path.unlink()
+    second = NumericalRunner(output / "logs", resume=True)
+    resumed = sa.run_standalone_analysis(inputs, output, ["rmsf"], runner=second, max_analysis_frames=0)
+    assert resumed["cache_hit"] is False
+    assert second.external_command_launches == 0
+    assert second.command_checkpoint_hits == first.external_command_launches
+    records = [json.loads(line) for line in first.command_log.read_text(encoding="utf-8").splitlines()]
+    for path in numerical:
+        commands = [record for record in records if str(path) in record["command"]]
+        assert len(commands) == 2
+        assert [record["resumed"] for record in commands] == [False, True]
+    assert all(path.read_bytes() == content for path, content in numerical.items())
+    assert all(path.is_file() and path.stat().st_size for path in artifacts)
+    # No test writes occur after deletion: CSV is real export, PNG/report are
+    # existing injected renderers invoked by the production coordinator.
