@@ -4,6 +4,28 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, Signal, Slot
 
 from analysis.comparison import ComparisonCancelled, ComparisonEngine
+from analysis.legacy_result_adapter import load_snapshot_or_legacy
+from analysis.result_model import AnalysisStatus
+from analysis.resume import decode_comparison_request
+
+
+def restore_comparison_request(payload, datasets):
+    """Return a durable comparison request only when every source is trusted.
+
+    Comparison configuration is intentionally not part of a dataset's analysis
+    identity.  Missing or untrusted dataset evidence leaves it pending instead
+    of treating a visible output directory as a completed scientific result.
+    """
+    request = decode_comparison_request(payload)
+    required = (request.reference_dataset_id, *request.comparator_dataset_ids)
+    for dataset_id in required:
+        dataset = datasets.get(dataset_id) if hasattr(datasets, "get") else None
+        if dataset is None:
+            return None
+        loaded = load_snapshot_or_legacy(dataset.output_dir)
+        if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+            return None
+    return request
 
 
 class ComparisonWorker(QObject):

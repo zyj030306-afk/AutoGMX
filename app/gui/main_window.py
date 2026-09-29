@@ -75,6 +75,7 @@ from analysis.resume import (
     adopt_legacy_resume_under_lease,
     inspect_resume, confirm_resume_state,
     transition_resume_state,
+    selected_residue_request_json, big_thesis_request_json, comparison_request_json,
 )
 from analysis.residue_selection import ResidueCatalog
 from workflow.charge import ChargeResult, charge_from_itp, estimate_component_charge_automatically
@@ -219,8 +220,13 @@ def build_single_analysis_request(page) -> dict[str, object]:
         "animation_fps": int(page.animation_fps.value()),
         "report_language": str(page.report_language.currentData() or "zh"),
         "gmx": str(page._default_gmx()),
-        "residue_request": _analysis_request_json(residue_request),
-        "big_thesis_request": _analysis_request_json(big_request),
+        "residue_request": (
+            selected_residue_request_json(residue_request)
+            if residue_request is not None else None
+        ),
+        "big_thesis_request": (
+            big_thesis_request_json(big_request) if big_request is not None else None
+        ),
         "big_thesis_only": bool(getattr(page, "_frozen_big_thesis_only", False)),
     }
     return {
@@ -12493,11 +12499,11 @@ class AnalysisPage(QWidget):
             self._append_analysis_log("[ANALYSIS-RESUME] schema/digest load; request revalidated")
             self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
             if not is_legacy:
-                self._restore_frozen_request_controls(current.request)
                 approved = confirmed_resume_relocations(
                     current, proposed_relocations=relocations,
                 )
                 prepared = self._prepare_frozen_single_analysis(current.request, approved)
+                self._restore_frozen_request_controls(current.request)
             # All fallible decoding, relocation and QObject wiring precedes the
             # durable continuation boundary. Launch uses these exact objects.
             self._analysis_output_lease = lease
@@ -12858,16 +12864,14 @@ class AnalysisPage(QWidget):
         output_dir = Path(request["output_dir"])
         worker = thread = None
         try:
-            decoded = decode_frozen_request(request)
             # Relocations are execution-only presentation state.  The frozen
-            # request remains byte-for-byte immutable; rebuild domain inputs
-            # with the approved paths before handing them to the existing
-            # worker.
+            # request remains byte-for-byte immutable.  Decode a detached
+            # execution view so the catalog is rebuilt from the verified,
+            # relocated topology rather than the missing historical pathname.
+            execution_request = json.loads(json.dumps(request))
+            raw_inputs = execution_request["request"]["inputs_snapshot"]
             if approved:
-                input_values = decoded["inputs"]
-                updates = {}
                 relocation_map = {}
-                support = dict(getattr(input_values, "support_files", {}) or {})
                 for raw_key, raw_path in approved.items():
                     try:
                         role, original = json.loads(raw_key)
@@ -12876,26 +12880,24 @@ class AnalysisPage(QWidget):
                     replacement = Path(raw_path)
                     relocation_map[original] = replacement
                     for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
-                        if getattr(input_values, field_name, None) is not None and str(getattr(input_values, field_name)) == original:
-                            updates[field_name] = replacement
+                        if raw_inputs.get(field_name) == original:
+                            raw_inputs[field_name] = str(replacement)
                     if role.startswith("support:"):
                         support_role = role.split(":", 1)[1]
-                        support[support_role] = [
-                            replacement if str(item) == original else item
-                            for item in support.get(support_role, [])
+                        raw_inputs["support_files"][support_role] = [
+                            str(replacement) if str(item) == original else item
+                            for item in raw_inputs["support_files"].get(support_role, [])
                         ]
-                if updates or support != getattr(input_values, "support_files", {}):
-                    decoded["inputs"] = replace(input_values, support_files=support, **updates)
-                    for request_key in ("residue_request",):
-                        domain_request = decoded.get(request_key)
-                        if domain_request is not None:
-                            request_updates = {}
-                            for field_name in ("topology", "trajectory", "coordinates"):
-                                value = getattr(domain_request, field_name, None)
-                                if value is not None and str(value) in relocation_map:
-                                    request_updates[field_name] = relocation_map[str(value)]
-                            if request_updates:
-                                decoded[request_key] = replace(domain_request, **request_updates)
+            # A relocation changes only the transient verified pathname.  Keep
+            # the frozen request immutable while rebasing the execution copy's
+            # topology-fingerprint path; size and SHA-256 remain authoritative.
+            residue_payload = execution_request["request"].get("residue_request")
+            if isinstance(residue_payload, Mapping):
+                fingerprint = residue_payload.get("topology_fingerprint")
+                topology_value = raw_inputs.get("topology")
+                if isinstance(fingerprint, list) and len(fingerprint) == 3 and topology_value:
+                    fingerprint[0] = str(Path(topology_value).expanduser().resolve())
+            decoded = decode_frozen_request(execution_request)
             worker = StandaloneAnalysisWorker(
                 decoded["inputs"], output_dir, decoded["selection"],
                 decoded["start_ns"], decoded["end_ns"], decoded["gmx"],
@@ -13690,18 +13692,26 @@ class AnalysisPage(QWidget):
                 raise ValueError(f"frozen residue reference {mode} requires a finite non-negative number")
             elif mode == "frame" and (value < 1 or int(value) != value):
                 raise ValueError("frozen residue reference frame requires a positive integer")
-            if not isinstance(raw.get("catalog"), Mapping):
-                raise ValueError("frozen residue catalog is missing; reload the original request")
+            snapshot = values.get("inputs_snapshot")
+            if not isinstance(snapshot, Mapping):
+                raise ValueError("frozen residue input snapshot is missing")
+            topology = snapshot.get("topology")
+            trajectory = snapshot.get("trajectory")
+            if not isinstance(topology, str) or not isinstance(trajectory, str):
+                raise ValueError("frozen residue request lacks topology or trajectory")
             try:
-                residue = _decode_residue_request(raw)
+                residue = _decode_residue_request(
+                    raw,
+                    SimpleNamespace(
+                        topology=Path(topology), trajectory=Path(trajectory),
+                        coordinates=Path(snapshot["coordinates"])
+                        if snapshot.get("coordinates") else None,
+                    ),
+                )
             except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
-                    "frozen residue catalog data is malformed; reload the original request"
+                    "frozen residue request cannot be rebuilt from the verified topology"
                 ) from exc
-            if _analysis_request_json(residue.catalog) != raw["catalog"]:
-                raise ValueError("frozen residue catalog cannot be restored exactly by this version")
-            if _analysis_request_json(residue.topology_fingerprint) != raw.get("topology_fingerprint"):
-                raise ValueError("frozen residue catalog fingerprint cannot be restored exactly")
             keys = raw.get("selected_keys")
             if (not isinstance(keys, (list, tuple)) or not all(isinstance(key, str) for key in keys)
                     or len(set(keys)) != len(keys)):

@@ -18,6 +18,8 @@ from analysis.resume import (
     inspect_resume,
     write_frozen_request,
     write_resume_state,
+    decode_big_thesis_request,
+    decode_selected_residue_request,
 )
 
 
@@ -52,7 +54,7 @@ def decode_frozen_request(request: Mapping[str, object]):
     input_kwargs["warnings"] = list(raw_inputs.get("warnings", ()))
     inputs = AnalysisInputs(**input_kwargs)
 
-    residue = _decode_residue_request(values.get("residue_request"))
+    residue = _decode_residue_request(values.get("residue_request"), inputs)
     big = _decode_big_request(values.get("big_thesis_request"))
     return {
         "inputs": inputs,
@@ -75,9 +77,15 @@ def decode_frozen_request(request: Mapping[str, object]):
     }
 
 
-def _decode_residue_request(value):
+def _decode_residue_request(value, inputs):
     if value is None:
         return None
+    return decode_selected_residue_request(
+        value, verified_topology=inputs.topology, verified_trajectory=inputs.trajectory,
+        verified_coordinates=inputs.coordinates,
+    )
+    """Unreachable legacy decoder retained only in historical source."""
+    return None
     from analysis.residue_dynamics import ReferenceFrameRequest
     from analysis.residue_selection import (
         DihedralDefinition, ResidueCatalog, ResidueCatalogEntry,
@@ -135,6 +143,7 @@ def _decode_residue_request(value):
 def _decode_big_request(value):
     if value is None:
         return None
+    return decode_big_thesis_request(value)
     from analysis.big_thesis_plotting import BigThesisPlotRequest
     if not isinstance(value, Mapping):
         raise ValueError("frozen Big Thesis request is invalid")

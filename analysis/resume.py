@@ -1382,3 +1382,166 @@ def copy_resume_request_as_new(inspection: ResumeInspection, output_dir) -> dict
     request["request_digest"] = canonical_request_digest(request)
     write_frozen_request(target, request)
     return request
+
+
+# These adapters are deliberately Qt-free.  They are the durable boundary used
+# by the GUI today and by the later batch-resume work; no QObject, callback,
+# process, or display state may cross it.
+_RESIDUE_REQUEST_KEYS = frozenset({
+    "topology_fingerprint", "ligand_resnames", "selected_keys", "reference",
+    "output_dir", "gmx", "multimer_mode", "detected_protein_chain_count",
+    "multimer_detection_source", "metrics", "start_ns", "end_ns",
+    "max_analysis_frames", "analyze_interactions", "contact_cutoff_nm",
+    "hbond_distance_cutoff_nm", "hbond_angle_cutoff_deg",
+})
+_BIG_THESIS_REQUEST_KEYS = frozenset({
+    "output_dir", "standard_root", "selected_residue_root", "plot_standard_rmsd",
+    "plot_standard_rmsf", "plot_selected_rmsd", "plot_selected_rmsf", "unit_mode",
+    "max_render_points",
+})
+_COMPARISON_REQUEST_KEYS = frozenset({
+    "reference_dataset_id", "comparator_dataset_ids", "metrics", "output_root",
+    "bootstrap_seed", "bootstrap_replicates", "block_length", "system_colors",
+})
+
+
+def selected_residue_request_json(request) -> dict[str, object]:
+    """Serialize only stable selected-residue primitives.
+
+    The catalog and VMD session are derived/runtime objects.  Saving either
+    would allow stale atom indices or a dead process to masquerade as current
+    scientific input, so they are intentionally absent.
+    """
+    from analysis.residue_interactions import (
+        CONTACT_CUTOFF_NM, HBOND_DA_CUTOFF_NM, HBOND_DHA_ANGLE_DEG,
+    )
+    reference = request.reference
+    return {
+        "topology_fingerprint": list(request.topology_fingerprint),
+        "ligand_resnames": list(request.ligand_resnames),
+        "selected_keys": list(request.selected_keys),
+        "reference": {"mode": reference.mode, "value": reference.value},
+        "output_dir": str(request.output_dir), "gmx": request.gmx,
+        "multimer_mode": request.multimer_mode,
+        "detected_protein_chain_count": request.detected_protein_chain_count,
+        "multimer_detection_source": request.multimer_detection_source,
+        "metrics": list(request.metrics), "start_ns": request.start_ns,
+        "end_ns": request.end_ns, "max_analysis_frames": request.max_analysis_frames,
+        "analyze_interactions": request.analyze_interactions,
+        "contact_cutoff_nm": CONTACT_CUTOFF_NM,
+        "hbond_distance_cutoff_nm": HBOND_DA_CUTOFF_NM,
+        "hbond_angle_cutoff_deg": HBOND_DHA_ANGLE_DEG,
+    }
+
+
+def big_thesis_request_json(request) -> dict[str, object]:
+    return {
+        "output_dir": str(request.output_dir),
+        "standard_root": str(request.standard_root) if request.standard_root else None,
+        "selected_residue_root": str(request.selected_residue_root) if request.selected_residue_root else None,
+        "plot_standard_rmsd": request.plot_standard_rmsd,
+        "plot_standard_rmsf": request.plot_standard_rmsf,
+        "plot_selected_rmsd": request.plot_selected_rmsd,
+        "plot_selected_rmsf": request.plot_selected_rmsf,
+        "unit_mode": request.unit_mode, "max_render_points": request.max_render_points,
+    }
+
+
+def comparison_request_json(request) -> dict[str, object]:
+    """Serialize comparison metadata outside any dataset scientific identity."""
+    return {
+        "reference_dataset_id": request.reference_dataset_id,
+        "comparator_dataset_ids": list(request.comparator_dataset_ids),
+        "metrics": list(request.metrics), "output_root": str(request.output_root),
+        "bootstrap_seed": request.bootstrap_seed,
+        "bootstrap_replicates": request.bootstrap_replicates,
+        "block_length": request.block_length,
+        "system_colors": [list(row) for row in request.system_colors],
+    }
+
+
+def _exact_json_object(value: object, keys: frozenset[str], name: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise ValueError(f"frozen {name} schema is unsupported")
+    _canonical_bytes(dict(value))
+    return value
+
+
+def decode_big_thesis_request(value):
+    from analysis.big_thesis_plotting import BigThesisPlotRequest
+    raw = _exact_json_object(value, _BIG_THESIS_REQUEST_KEYS, "Big Thesis request")
+    return BigThesisPlotRequest(
+        output_dir=Path(raw["output_dir"]),
+        standard_root=Path(raw["standard_root"]) if raw["standard_root"] else None,
+        selected_residue_root=Path(raw["selected_residue_root"]) if raw["selected_residue_root"] else None,
+        plot_standard_rmsd=raw["plot_standard_rmsd"], plot_standard_rmsf=raw["plot_standard_rmsf"],
+        plot_selected_rmsd=raw["plot_selected_rmsd"], plot_selected_rmsf=raw["plot_selected_rmsf"],
+        unit_mode=raw["unit_mode"], max_render_points=raw["max_render_points"],
+    )
+
+
+def decode_comparison_request(value):
+    from analysis.comparison import ComparisonRequest
+    raw = _exact_json_object(value, _COMPARISON_REQUEST_KEYS, "comparison request")
+    request = ComparisonRequest(
+        reference_dataset_id=raw["reference_dataset_id"],
+        comparator_dataset_ids=tuple(raw["comparator_dataset_ids"]), metrics=tuple(raw["metrics"]),
+        output_root=Path(raw["output_root"]), bootstrap_seed=raw["bootstrap_seed"],
+        bootstrap_replicates=raw["bootstrap_replicates"], block_length=raw["block_length"],
+        system_colors=tuple(tuple(row) for row in raw["system_colors"]),
+    )
+    request.validate()
+    return request
+
+
+def decode_selected_residue_request(value, *, verified_topology: Path,
+                                    verified_trajectory: Path, verified_coordinates: Path | None = None):
+    """Reconstruct a request only from verified input paths and a fresh TPR catalog."""
+    from analysis.residue_dynamics import ReferenceFrameRequest
+    from analysis.residue_interactions import (
+        CONTACT_CUTOFF_NM, HBOND_DA_CUTOFF_NM, HBOND_DHA_ANGLE_DEG,
+    )
+    from analysis.residue_selection import build_residue_catalog
+    from analysis.residue_workflow import SelectedResidueWorkflowRequest
+    raw = _exact_json_object(value, _RESIDUE_REQUEST_KEYS, "selected-residue request")
+    fingerprint = raw["topology_fingerprint"]
+    if (not isinstance(fingerprint, list) or len(fingerprint) != 3
+            or not all(isinstance(item, str) for item in (fingerprint[0], fingerprint[2]))
+            or type(fingerprint[1]) is not int):
+        raise ValueError("frozen selected-residue topology fingerprint is invalid")
+    topology = Path(verified_topology).expanduser().resolve()
+    digest = hashlib.sha256(topology.read_bytes()).hexdigest()
+    actual_fingerprint = (str(topology), topology.stat().st_size, digest)
+    if tuple(fingerprint) != actual_fingerprint:
+        raise ValueError("verified topology does not match frozen selected-residue fingerprint")
+    catalog = build_residue_catalog(topology)
+    if catalog.warning or not catalog.entries:
+        raise ValueError("verified topology cannot reconstruct a trusted residue catalog")
+    keys = raw["selected_keys"]
+    if not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys) or len(set(keys)) != len(keys):
+        raise ValueError("frozen selected-residue keys are invalid")
+    catalog_keys = {entry.key for entry in catalog.entries}
+    if any(key not in catalog_keys for key in keys):
+        raise ValueError("frozen selected-residue key is missing or ambiguous in verified topology")
+    reference = raw["reference"]
+    if not isinstance(reference, Mapping) or set(reference) != {"mode", "value"}:
+        raise ValueError("frozen selected-residue reference is invalid")
+    # Interaction cutoffs are frozen for auditability.  The current workflow
+    # uses these module constants; a divergent stored value must not be ignored.
+    if (raw["contact_cutoff_nm"] != CONTACT_CUTOFF_NM
+            or raw["hbond_distance_cutoff_nm"] != HBOND_DA_CUTOFF_NM
+            or raw["hbond_angle_cutoff_deg"] != HBOND_DHA_ANGLE_DEG):
+        raise ValueError("frozen interaction thresholds are unsupported by this implementation")
+    return SelectedResidueWorkflowRequest(
+        topology=topology, trajectory=Path(verified_trajectory).expanduser().resolve(),
+        coordinates=Path(verified_coordinates).expanduser().resolve() if verified_coordinates else None,
+        ligand_resnames=tuple(raw["ligand_resnames"]), catalog=catalog, selected_keys=tuple(keys),
+        reference=ReferenceFrameRequest(**dict(reference)), topology_fingerprint=actual_fingerprint,
+        active_vmd_pid=None, active_vmd_mode=None, active_vmd_signature=None,
+        active_vmd_manifest=None, active_vmd_topology_fingerprint=None,
+        output_dir=Path(raw["output_dir"]), gmx=raw["gmx"], multimer_mode=raw["multimer_mode"],
+        detected_protein_chain_count=raw["detected_protein_chain_count"],
+        multimer_detection_source=raw["multimer_detection_source"], metrics=tuple(raw["metrics"]),
+        start_ns=raw["start_ns"], end_ns=raw["end_ns"],
+        max_analysis_frames=raw["max_analysis_frames"], analyze_interactions=raw["analyze_interactions"],
+    )
