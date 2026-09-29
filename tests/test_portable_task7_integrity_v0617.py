@@ -148,9 +148,14 @@ def test_gui_profile_roundtrip_and_canonical_legacy_migration(
 ) -> None:
     pytest.importorskip("PySide6")
     from app.gui.linux_export_dialog import LinuxExportDialog
+    from app.gui.safe_inputs import WheelSafeComboBox, WheelSafeSpinBox
 
     config_path, config = _base_config(tmp_path)
     dialog = LinuxExportDialog(config_path)
+    assert isinstance(dialog.scheduler, WheelSafeComboBox)
+    assert isinstance(dialog.gpu_style, WheelSafeComboBox)
+    for name in ("nodes", "mpi_ranks", "openmp_threads", "gpu_count"):
+        assert isinstance(getattr(dialog, name), WheelSafeSpinBox)
     profile = default_server_profile()
     profile["scheduler"] = "slurm"
     profile["resources"].update({

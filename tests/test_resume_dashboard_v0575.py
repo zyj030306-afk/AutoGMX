@@ -125,10 +125,15 @@ def test_runtime_and_installer_panels_are_mouse_resizable() -> None:
     assert isinstance(window.environment_page.environment_splitter, QSplitter)
     assert not window.environment_page.environment_splitter.childrenCollapsible()
     wizard = gui.InstallWizard(window)
+    from app.gui.safe_inputs import WheelSafeComboBox
+
     assert wizard.isSizeGripEnabled()
     installer_splitters = wizard.findChildren(QSplitter, "AdjustablePanelSplitter")
     assert installer_splitters
     assert all(not splitter.childrenCollapsible() for splitter in installer_splitters)
+    mode_page = wizard.page(2)
+    for name in ("mode", "gromacs_version", "gromacs_acceleration"):
+        assert isinstance(getattr(mode_page, name), WheelSafeComboBox)
 
     wizard.deleteLater()
     window.deleteLater()

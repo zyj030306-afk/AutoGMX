@@ -8,7 +8,10 @@ import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QLineEdit,
+    QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
 
 from app.gui.restart_support import control_value, hydrate_restart_controls, set_control_value
 from app.gui.safe_inputs import (
@@ -93,6 +96,154 @@ def test_combo_control_ignores_wheel_input_without_selection_signals(keep_qappli
             assert control.currentText() == "two"
             assert index_spy.count() == 0
             assert text_spy.count() == 0
+
+
+@pytest.mark.parametrize(
+    ("control_type", "initial", "signal_name"),
+    [
+        (WheelSafeSpinBox, 5000, "valueChanged"),
+        (WheelSafeDoubleSpinBox, 300.0, "valueChanged"),
+        (WheelSafeComboBox, 2, "currentIndexChanged"),
+    ],
+)
+def test_safe_controls_ignore_disabled_zero_small_and_pixel_wheel_input(
+    control_type, initial, signal_name, keep_qapplication_alive,
+):
+    control = control_type()
+    if isinstance(control, QComboBox):
+        control.addItems(["zero", "one", "two", "three"])
+        control.setCurrentIndex(initial)
+    else:
+        control.setRange(0, initial * 2)
+        control.setValue(initial)
+    control.resize(120, 40)
+    control.show()
+    spy = QSignalSpy(getattr(control, signal_name))
+    control.setEnabled(False)
+    for case in (
+        {"angle_y": 0}, {"angle_y": 1}, {"angle_y": -1},
+        {"angle_y": 0, "pixel_y": 1}, {"angle_y": 0, "pixel_y": -1},
+    ):
+        send_wheel(control, **case)
+    assert (control.currentIndex() if isinstance(control, QComboBox) else control.value()) == initial
+    assert spy.count() == 0
+
+
+def test_safe_spin_and_combo_preserve_intentional_native_edits(keep_qapplication_alive):
+    spin = WheelSafeSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(10)
+    spin.resize(120, 40)
+    spin.show()
+    QTest.keyClick(spin.lineEdit(), Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClicks(spin.lineEdit(), "42")
+    QTest.keyClick(spin.lineEdit(), Qt.Key.Key_Return)
+    assert spin.value() == 42
+    QTest.keyClick(spin, Qt.Key.Key_Up)
+    assert spin.value() == 43
+    QTest.keyClick(spin, Qt.Key.Key_Down)
+    assert spin.value() == 42
+    QTest.mouseClick(spin, Qt.MouseButton.LeftButton, pos=QPoint(spin.width() - 5, 8))
+    assert spin.value() == 43
+
+    combo = WheelSafeComboBox()
+    combo.addItems([f"item {index}" for index in range(30)])
+    combo.setMaxVisibleItems(4)
+    combo.setCurrentIndex(0)
+    combo.resize(120, 40)
+    combo.show()
+    spy = QSignalSpy(combo.currentIndexChanged)
+    combo.showPopup()
+    keep_qapplication_alive.processEvents()
+    view = combo.view()
+    target = view.model().index(3, 0)
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(target).center())
+    assert combo.currentIndex() == 3
+    assert spy.count() == 1
+    combo.showPopup()
+    keep_qapplication_alive.processEvents()
+    scrollbar = view.verticalScrollBar()
+    view.setFixedHeight(80)
+    keep_qapplication_alive.processEvents()
+    scrollbar.setValue(0)
+    event = send_wheel(view.viewport(), angle_y=-120)
+    keep_qapplication_alive.processEvents()
+    assert event.isAccepted()
+    assert scrollbar.value() > 0
+    combo.hidePopup()
+
+
+def test_ignored_wheel_is_expected_to_propagate_to_parent_scroll_area(keep_qapplication_alive):
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    spin = WheelSafeSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(50)
+    layout.addWidget(spin)
+    for _ in range(80):
+        layout.addWidget(QWidget())
+    scroll.setWidget(content)
+    scroll.resize(240, 140)
+    scroll.show()
+    keep_qapplication_alive.processEvents()
+    before = scroll.verticalScrollBar().value()
+    event = send_wheel(spin, angle_y=-120)
+    keep_qapplication_alive.processEvents()
+    assert spin.value() == 50
+    assert event.isAccepted() is False
+    if scroll.verticalScrollBar().value() == before:
+        pytest.xfail("PySide6 offscreen does not propagate ignored child wheel events to QScrollArea")
+    assert scroll.verticalScrollBar().value() != before
+
+
+def test_analysis_frame_cap_wheel_keeps_balanced_profile_and_reproduction_scroll_contract(
+    monkeypatch, keep_qapplication_alive,
+):
+    from app.gui.main_window import AnalysisPage
+
+    monkeypatch.setattr(AnalysisPage, "_check_analysis_environment", lambda _self: None)
+    monkeypatch.setattr(AnalysisPage, "_scan_vmd", lambda _self: None)
+    page = AnalysisPage()
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(page)
+    scroll.resize(320, 180)
+    scroll.show()
+    keep_qapplication_alive.processEvents()
+    balanced = page.analysis_execution_profile.findData(5000)
+    page.analysis_execution_profile.setCurrentIndex(balanced)
+    page.max_analysis_frames.setValue(5000)
+    before = scroll.verticalScrollBar().value()
+    event = send_wheel(page.max_analysis_frames, angle_y=-120)
+    keep_qapplication_alive.processEvents()
+    assert page.max_analysis_frames.value() == 5000
+    assert page.analysis_execution_profile.currentData() == 5000
+    assert event.isAccepted() is False
+    if scroll.verticalScrollBar().value() == before:
+        page.deleteLater()
+        pytest.xfail("PySide6 offscreen does not propagate ignored child wheel events to QScrollArea")
+    assert scroll.verticalScrollBar().value() != before
+    page.deleteLater()
+
+
+def test_heme_panel_uses_wheel_safe_production_controls(keep_qapplication_alive):
+    from app.gui.heme_panel import HemeWorkflowPanel
+
+    panel = HemeWorkflowPanel()
+    expected = {
+        "heme_type": WheelSafeComboBox, "oxidation": WheelSafeComboBox,
+        "spin": WheelSafeComboBox, "coordination": WheelSafeComboBox,
+        "multiplicity": WheelSafeSpinBox, "confirmed_ph": WheelSafeDoubleSpinBox,
+        "qmmm_charge": WheelSafeSpinBox, "qmmm_multiplicity": WheelSafeSpinBox,
+        "qmmm_method": WheelSafeComboBox, "mechanistic_class": WheelSafeComboBox,
+        "electron_donor": WheelSafeComboBox, "oxidant_source": WheelSafeComboBox,
+        "catalytic_state": WheelSafeComboBox,
+    }
+    for name, control_type in expected.items():
+        assert isinstance(getattr(panel, name), control_type)
+    panel.deleteLater()
 
 
 def test_safe_controls_preserve_restart_support_type_handling(keep_qapplication_alive):
