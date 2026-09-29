@@ -73,7 +73,7 @@ from analysis.resume import (
     acquire_output_lease, read_frozen_request, read_resume_state,
     revalidate_confirmed_resume, persist_confirmed_resume,
     adopt_legacy_resume_under_lease,
-    inspect_resume,
+    inspect_resume, confirm_resume_state,
     transition_resume_state,
 )
 from analysis.residue_selection import ResidueCatalog
@@ -12482,10 +12482,7 @@ class AnalysisPage(QWidget):
             )
             clear_stop_request(output_dir, "analysis")
             self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
-            transition_resume_state(
-                output_dir, "running", request_digest=digest, lease=lease,
-                confirmed_resume=True,
-            )
+            confirm_resume_state(output_dir, request_digest=digest, lease=lease)
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
             self._analysis_output_lease = lease
             self._frozen_single_request = read_frozen_request(output_dir)
@@ -13541,6 +13538,28 @@ class AnalysisPage(QWidget):
             setter = getattr(control, "setChecked", None)
             if callable(setter):
                 setter(bool(values["end_enabled"]))
+        for key, name in {
+            "report_language": "report_language",
+            "rmsd_reference_mode": "rmsd_reference_mode",
+        }.items():
+            control = getattr(self, name, None)
+            value = values.get(key)
+            if value is None:
+                continue
+            finder = getattr(control, "findData", None)
+            index_setter = getattr(control, "setCurrentIndex", None)
+            if callable(finder) and callable(index_setter):
+                index = finder(value)
+                if index >= 0:
+                    index_setter(index)
+            else:
+                setter = getattr(control, "setCurrentText", None)
+                if callable(setter):
+                    setter(str(value))
+        residue_panel = getattr(self, "residue_focus_panel", None)
+        restore = getattr(residue_panel, "restore_frozen_request", None)
+        if callable(restore) and values.get("residue_request") is not None:
+            restore(values["residue_request"])
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)

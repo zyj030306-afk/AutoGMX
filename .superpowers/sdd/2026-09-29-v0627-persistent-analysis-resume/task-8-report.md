@@ -75,3 +75,29 @@ Command:
 
 The warnings remain the pre-existing MDAnalysis destructor and local pytest
 cache-permission warnings; no failures occurred.
+
+## Review round 2 fixes
+
+- Added the stable `build_confirmed_legacy_resume` Task 11 integration seam.
+  It is invoked with fresh lease-held evidence, rejects missing/incomplete
+  builders, requires `source_version` and explicitly confirmed
+  `presentation_only_omissions`, and uses an adoption-pending marker so a
+  crash between request/state publication is classified fail-closed.
+- Preserved migration provenance through all subsequent state transitions.
+- Restored report language, RMSD reference mode, and selected-residue frozen
+  presentation state before GUI scientific controls are disabled.
+- Removed the public boolean cancelled-to-running bypass. Only the dedicated
+  `confirm_resume_state()` operation can publish that edge; historical state
+  histories remain readable.
+- Added production-handler ordering coverage, legacy builder/partial-publication
+  tests, migration-provenance retention, and complete frozen-control coverage.
+
+Review round 2 command and output:
+
+```
+python -m pytest --basetemp .pytest-tmp-task8-round2-final tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py -q
+82 passed, 9 warnings in 29.49s
+```
+
+Warnings are the pre-existing MDAnalysis destructor and local pytest-cache
+permission warnings.

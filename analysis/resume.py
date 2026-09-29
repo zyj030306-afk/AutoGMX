@@ -85,6 +85,7 @@ class OutputLeaseError(RuntimeError):
 # Task 11 owns evidence reconstruction.  Task 8 exposes only this narrow
 # integration seam and refuses legacy adoption when that builder is absent.
 LEGACY_RESUME_BUILDER = None
+_CONFIRMED_RESUME_TOKEN = object()
 
 
 @dataclass(frozen=True)
@@ -580,7 +581,10 @@ def acquire_output_lease(
             raise OutputLeaseError(ResumeStatus.AMBIGUOUS_OUTPUT_OWNER, str(exc)) from exc
         else:
             try:
-                previous_owner = _validate_previous_owner(raw_previous, socket.gethostname())
+                if request_digest is None and isinstance(raw_previous, dict) and raw_previous.get("state") == "abandoned_unbound":
+                    previous_owner = None
+                else:
+                    previous_owner = _validate_previous_owner(raw_previous, socket.gethostname())
             except (TypeError, ValueError) as exc:
                 raise OutputLeaseError(ResumeStatus.AMBIGUOUS_OUTPUT_OWNER, str(exc)) from exc
 
@@ -846,7 +850,7 @@ def transition_resume_state(
     *,
     request_digest: str,
     lease: AnalysisOutputLease,
-    confirmed_resume: bool = False,
+    _confirmation_token=None,
 ) -> dict[str, object]:
     """Atomically publish one valid state transition without losing history."""
     root = _trusted_output_dir(output_dir)
@@ -867,7 +871,7 @@ def transition_resume_state(
             raise ValueError("Invalid resume state JSON") from exc
         target = _nonblank(target, "target state")
         if current["state"] == "cancelled" and target == "running":
-            if not confirmed_resume:
+            if _confirmation_token is not _CONFIRMED_RESUME_TOKEN:
                 raise ValueError("cancelled -> running requires confirmed resume")
         elif target not in _STATE_TRANSITIONS[current["state"]]:
             raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
@@ -879,9 +883,20 @@ def transition_resume_state(
             "approved_relocations": dict(current.get("approved_relocations", {})),
             "resume_count": int(current.get("resume_count", 0)),
             "resume_history": list(current.get("resume_history", [])),
+            "migration_provenance": current.get("migration_provenance"),
         }
         _write_resume_state_locked(root, request, updated)
         return updated
+
+
+def confirm_resume_state(
+    output_dir: str | Path, *, request_digest: str, lease: AnalysisOutputLease,
+) -> dict[str, object]:
+    """Publish the cancelled→running edge only after confirmed resume prep."""
+    return transition_resume_state(
+        output_dir, "running", request_digest=request_digest, lease=lease,
+        _confirmation_token=_CONFIRMED_RESUME_TOKEN,
+    )
 
 
 def revalidate_confirmed_resume(
@@ -931,24 +946,47 @@ def adopt_legacy_resume_under_lease(
     if inspection.status is not ResumeStatus.LEGACY_RECOVERY_POSSIBLE:
         raise ValueError("legacy adoption requires LEGACY_RECOVERY_POSSIBLE")
     adopter = builder if builder is not None else LEGACY_RESUME_BUILDER
+    if adopter is None:
+        try:
+            from analysis.legacy_resume import build_confirmed_legacy_resume
+        except (ImportError, AttributeError) as exc:
+            raise ValueError("legacy evidence builder is unavailable; resume is blocked") from exc
+        adopter = build_confirmed_legacy_resume
     if not callable(adopter):
         raise ValueError("legacy evidence builder is unavailable; resume is blocked")
-    result = adopter(Path(output_dir), inspection, lease=lease)
+    # The builder owns legacy evidence reconstruction.  Passing ``fresh=True``
+    # requires it to inspect the historical evidence while this lease is held;
+    # the preview object is never treated as execution authority.
+    result = adopter(Path(output_dir), inspection=None, lease=lease, fresh=True)
     if not isinstance(result, Mapping):
         raise ValueError("legacy evidence builder returned no request")
     request = result.get("request")
     provenance = result.get("migration_provenance")
     if not isinstance(request, Mapping) or not isinstance(provenance, Mapping):
         raise ValueError("legacy evidence builder returned incomplete migration data")
+    source_version = provenance.get("source_version")
+    omissions = provenance.get("presentation_only_omissions")
+    if not isinstance(source_version, str) or not source_version.strip():
+        raise ValueError("legacy migration source_version is required")
+    if not isinstance(omissions, list) or any(
+        not isinstance(item, Mapping) or item.get("confirmed") is not True
+        for item in omissions
+    ):
+        raise ValueError("legacy migration omissions require explicit confirmation")
     request = dict(request)
     root = _trusted_output_dir(output_dir)
     request["output_dir"] = str(root)
     request["request_digest"] = canonical_request_digest(request)
     lease.bind_request_digest(request["request_digest"])
-    write_frozen_request(root, request)
-    state = initial_resume_state(request)
-    state["migration_provenance"] = dict(provenance)
-    write_resume_state(root, state, lease=lease)
+    adoption_marker = root / ".analysis_cache" / "resume" / "adoption.pending"
+    atomic_write_json(adoption_marker, {"request_digest": request["request_digest"]})
+    try:
+        write_frozen_request(root, request)
+        state = initial_resume_state(request)
+        state["migration_provenance"] = dict(provenance)
+        write_resume_state(root, state, lease=lease)
+    finally:
+        adoption_marker.unlink(missing_ok=True)
     return request
 
 
@@ -1001,6 +1039,12 @@ def inspect_resume(output_dir, *, proposed_relocations=None, progress=None, canc
     check_cancel()
     try:
         root = _trusted_output_dir(output_dir)
+        pending_adoption = root / ".analysis_cache" / "resume" / "adoption.pending"
+        if pending_adoption.exists():
+            return _inspection(
+                ResumeStatus.CORRUPT_RESUME_MANIFEST,
+                "legacy adoption is incomplete; remove the partial transaction and retry from evidence",
+            )
         request = read_frozen_request(output_dir)
     except FileNotFoundError:
         legacy = (root / "analysis_summary.json").is_file() or (root / ".analysis_cache").is_dir()
