@@ -81,6 +81,26 @@ Review-round focused suite:
 
 `40 passed in 5.70s`
 
+## Fix round 2
+
+- Added a monotonic environment-continuation generation token. Every queued
+  environment callback checks the token and cancellation state before starting
+  another repair, run, or frozen scientific handoff.
+- Cancellation invalidates the token before releasing the lease, and a
+  cancellation cannot be overwritten by a later failed terminal transition.
+- The scientific worker phase takes precedence over stale I/O-thread handles
+  in the stop path.
+
+Round-2 commands:
+
+`python -m pytest tests\\test_analysis_persistent_resume_v0627.py tests\\test_analysis_resume_manifest_v0627.py tests\\test_analysis_resume_checkpoint_readonly_v0627.py -q --basetemp=.task6-r2 -p no:cacheprovider`
+
+`39 passed in 3.64s`
+
+`python -m pytest tests\\test_selected_residue_analysis_gui_v0601.py::test_main_run_splits_gui_only_flag_from_standard_worker_selection -q --basetemp=.task6-r2-gui -p no:cacheprovider`
+
+`1 passed in 1.16s`
+
 ## Concerns
 
 - The full Qt interaction path was not exercised in a visible desktop session.

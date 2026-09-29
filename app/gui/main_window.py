@@ -7852,6 +7852,7 @@ class AnalysisPage(QWidget):
         self._analysis_output_lease = None
         self._frozen_single_request: dict[str, object] | None = None
         self._single_freeze_snapshot: dict[str, object] | None = None
+        self._analysis_env_continuation_generation = 0
         self._batch_terminal_relay: BatchTerminalRelay | None = None
         self._analysis_worker_has_started = False
         self._batch_jobs: tuple[AnalysisBatchJob, ...] = ()
@@ -10943,6 +10944,14 @@ class AnalysisPage(QWidget):
         self.repair_analysis_env.setEnabled(not ready)
         resume_requested = self._run_after_env_repair
         queued_repair = self._repair_after_env_check
+        continuation_generation = self._analysis_env_continuation_generation
+
+        def continue_if_current(callback) -> None:
+            if (
+                continuation_generation == self._analysis_env_continuation_generation
+                and not self._analysis_cancel_requested
+            ):
+                callback()
         if ready:
             self._repair_after_env_check = False
             self._hide_analysis_environment_failure_log()
@@ -10960,9 +10969,12 @@ class AnalysisPage(QWidget):
             if self._run_after_env_repair:
                 self._run_after_env_repair = False
                 if self._frozen_single_request is not None:
-                    QTimer.singleShot(0, self._start_frozen_single_analysis)
+                    QTimer.singleShot(
+                        0,
+                        lambda: continue_if_current(self._start_frozen_single_analysis),
+                    )
                 else:
-                    QTimer.singleShot(0, self._run)
+                    QTimer.singleShot(0, lambda: continue_if_current(self._run))
             return
         if queued_repair and not was_repair:
             self._repair_after_env_check = False
@@ -10971,8 +10983,10 @@ class AnalysisPage(QWidget):
             )
             QTimer.singleShot(
                 0,
-                lambda: self._start_analysis_environment_process(
-                    repair=True, resume_analysis=resume_requested,
+                lambda: continue_if_current(
+                    lambda: self._start_analysis_environment_process(
+                        repair=True, resume_analysis=resume_requested,
+                    )
                 ),
             )
             return
@@ -10980,8 +10994,10 @@ class AnalysisPage(QWidget):
             self._run_after_env_repair = False
             QTimer.singleShot(
                 0,
-                lambda: self._start_analysis_environment_process(
-                    repair=True, resume_analysis=True,
+                lambda: continue_if_current(
+                    lambda: self._start_analysis_environment_process(
+                        repair=True, resume_analysis=True,
+                    )
                 ),
             )
             return
@@ -11003,8 +11019,10 @@ class AnalysisPage(QWidget):
             )
             QTimer.singleShot(
                 0,
-                lambda: self._start_analysis_environment_process(
-                    repair=True, resume_analysis=False,
+                lambda: continue_if_current(
+                    lambda: self._start_analysis_environment_process(
+                        repair=True, resume_analysis=False,
+                    )
                 ),
             )
             return
@@ -11092,6 +11110,7 @@ class AnalysisPage(QWidget):
         output_dir = getattr(self, "_output_dir", None)
         if output_dir is None:
             return
+        self._analysis_env_continuation_generation += 1
         path = Path(output_dir) / "logs" / "commands.log"
         if not path.is_file():
             return
@@ -12554,6 +12573,7 @@ class AnalysisPage(QWidget):
         self._frozen_residue_request = residue_request
         self._frozen_big_thesis_request = big_thesis_request
         self._frozen_big_thesis_only = big_thesis_only
+        self._analysis_env_continuation_generation += 1
         try:
             snapshot = build_single_analysis_request(self)
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -12640,13 +12660,14 @@ class AnalysisPage(QWidget):
 
     @Slot(str)
     def _on_single_freeze_failed(self, message: str) -> None:
+        self._analysis_env_continuation_generation += 1
         self._run_after_env_repair = False
         self._repair_after_env_check = False
         if self._analysis_cancel_requested:
             self._on_analysis_cancelled("分析请求冻结已安全停止：" + message)
         else:
             self._on_failed(message)
-        if self._frozen_single_request is not None:
+        if self._frozen_single_request is not None and not self._analysis_cancel_requested:
             self._single_state_terminal("failed")
         elif self._analysis_output_lease is not None:
             self._analysis_output_lease.close()
@@ -12719,6 +12740,7 @@ class AnalysisPage(QWidget):
 
     def _stop_analysis(self) -> None:
         if self._analysis_resume_io_thread is not None and self._thread is None:
+            self._analysis_env_continuation_generation += 1
             event = self._analysis_resume_cancel_event
             if event is not None:
                 event.set()
@@ -12729,6 +12751,7 @@ class AnalysisPage(QWidget):
             self.stage_label.setText("正在安全停止输入冻结…")
             return
         if self._frozen_single_request is not None and self._thread is None:
+            self._analysis_env_continuation_generation += 1
             self._analysis_cancel_requested = True
             self._run_after_env_repair = False
             self._repair_after_env_check = False
