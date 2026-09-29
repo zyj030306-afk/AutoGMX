@@ -9,8 +9,9 @@ import os
 import re
 import shutil
 import stat
+import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -40,6 +41,7 @@ from .explicit_buffer_panel import ExplicitBufferPanel
 from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker
+from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
 from .residue_focus import (
     ResidueFocusDraft,
     ResidueFocusPanel,
@@ -65,6 +67,10 @@ from analysis.batch_analysis import (
     write_batch_summary_atomic,
 )
 from analysis.comparison import ComparisonDatasetResult, ComparisonRequest
+from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
+from analysis.resume import (
+    acquire_output_lease, read_frozen_request, transition_resume_state,
+)
 from analysis.residue_selection import ResidueCatalog
 from workflow.charge import ChargeResult, charge_from_itp, estimate_component_charge_automatically
 from workflow.charmm_gui import CSML_CATALOG_URL, CsmlLookupResult, lookup_component_in_csml
@@ -139,6 +145,89 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_PREFIX = Path(os.environ.get("AUTOGMX_RUNTIME_PREFIX", ROOT / "runtime")).expanduser().resolve()
 POLYMER_TYPES = {"protein", "nucleic acid"}
 LOG = logging.getLogger("autogmx.gui")
+
+
+def _analysis_request_json(value):
+    """Convert frozen GUI/domain values to deterministic JSON primitives."""
+    if isinstance(value, Path):
+        return str(value.expanduser().resolve(strict=False))
+    if isinstance(value, Mapping):
+        return {str(key): _analysis_request_json(item) for key, item in value.items()}
+    if is_dataclass(value):
+        return _analysis_request_json(asdict(value))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_analysis_request_json(item) for item in value]
+    if hasattr(value, "value") and not isinstance(value, (str, bytes, bool, int, float)):
+        return _analysis_request_json(value.value)
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if hasattr(value, "as_dict") and callable(value.as_dict):
+        return _analysis_request_json(value.as_dict())
+    return str(value)
+
+
+def build_single_analysis_request(page) -> dict[str, object]:
+    """Snapshot one AnalysisPage before any asynchronous work starts.
+
+    ``input_paths`` intentionally remains a mapping of strings so the whole
+    snapshot is JSON serializable.  The I/O worker converts these paths back
+    to ``Path`` objects only while hashing them.
+    """
+    inputs = getattr(page, "_inputs", None)
+    if inputs is None:
+        raise ValueError("分析输入尚未准备好。")
+    output_dir = Path(page._resolved_analysis_output_dir()).expanduser().resolve()
+    selected_flags = tuple(str(item) for item in page._selected_flags())
+    start_ns = float(page.start_ns.value())
+    end_ns = float(page.end_ns.value()) if page.use_end.isChecked() else None
+    rmsd_reference_mode = str(page._selected_rmsd_reference_mode())
+    multimer_mode = bool(page.multimer_mode.isChecked())
+    residue_request = getattr(page, "_frozen_residue_request", None)
+    big_request = getattr(page, "_frozen_big_thesis_request", None)
+    input_paths: dict[str, list[str]] = {}
+    for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
+        value = getattr(inputs, field_name, None)
+        if value is not None:
+            input_paths[field_name] = [str(Path(value).expanduser().resolve())]
+    for role, values in getattr(inputs, "support_files", {}).items():
+        input_paths.setdefault(f"support:{role}", []).extend(
+            str(Path(value).expanduser().resolve()) for value in values
+        )
+    request: dict[str, object] = {
+        "selected_flags": list(selected_flags),
+        "inputs_snapshot": _analysis_request_json(inputs),
+        "selection": list(getattr(page, "_frozen_selection", ())),
+        "start_ns": start_ns,
+        "end_ns": end_ns,
+        "end_enabled": end_ns is not None,
+        "max_analysis_frames": int(page.max_analysis_frames.value()),
+        "sampling_mode": str(page.analysis_execution_profile.currentData()),
+        "rmsd_reference_mode": rmsd_reference_mode,
+        "multimer_mode": multimer_mode,
+        "aggregate_fingerprint": _analysis_request_json(
+            getattr(page, "_aggregate_fingerprint", None)
+        ),
+        "analysis_cpu_threads": int(page.analysis_cpu_threads.value()),
+        "generate_complex_only": bool(page.generate_complex_only.isChecked()),
+        "animation_enabled": "trajectory_animation" in selected_flags,
+        "animation_max_frames": int(page.animation_max_frames.value()),
+        "animation_fps": int(page.animation_fps.value()),
+        "report_language": str(page.report_language.currentData() or "zh"),
+        "gmx": str(page._default_gmx()),
+        "residue_request": _analysis_request_json(residue_request),
+        "big_thesis_request": _analysis_request_json(big_request),
+        "big_thesis_only": bool(getattr(page, "_frozen_big_thesis_only", False)),
+    }
+    return {
+        "schema_version": 1,
+        "mode": "single",
+        "created_at": datetime.now().astimezone().isoformat(),
+        "software": {"name": "AutoGMX", "version": __version__},
+        "analysis_generation": ANALYSIS_IMPLEMENTATION_GENERATION,
+        "output_dir": str(output_dir),
+        "input_paths": input_paths,
+        "request": request,
+    }
 
 
 def _freeze_batch_report_value(value):
@@ -7757,6 +7846,12 @@ class AnalysisPage(QWidget):
         self._updating_analysis_primary_ligand = False
         self._thread: QThread | None = None
         self._analysis_worker: StandaloneAnalysisWorker | None = None
+        self._analysis_resume_io_thread: QThread | None = None
+        self._analysis_resume_io_worker: AnalysisResumeIOWorker | None = None
+        self._analysis_resume_cancel_event = None
+        self._analysis_output_lease = None
+        self._frozen_single_request: dict[str, object] | None = None
+        self._single_freeze_snapshot: dict[str, object] | None = None
         self._batch_terminal_relay: BatchTerminalRelay | None = None
         self._analysis_worker_has_started = False
         self._batch_jobs: tuple[AnalysisBatchJob, ...] = ()
@@ -10816,6 +10911,8 @@ class AnalysisPage(QWidget):
             code=None,
             summary=detail,
         )
+        if self._frozen_single_request is not None:
+            self._on_single_freeze_failed("分析环境准备失败：" + detail)
 
     def _analysis_environment_finished(self, code: int, was_repair: bool) -> None:
         if self._analysis_env_process is None:
@@ -10862,7 +10959,10 @@ class AnalysisPage(QWidget):
             self.run_button.setEnabled(True)
             if self._run_after_env_repair:
                 self._run_after_env_repair = False
-                QTimer.singleShot(0, self._run)
+                if self._frozen_single_request is not None:
+                    QTimer.singleShot(0, self._start_frozen_single_analysis)
+                else:
+                    QTimer.singleShot(0, self._run)
             return
         if queued_repair and not was_repair:
             self._repair_after_env_check = False
@@ -10933,6 +11033,8 @@ class AnalysisPage(QWidget):
             summary=detail,
             payload=payload,
         )
+        if resume_requested and self._frozen_single_request is not None:
+            self._on_single_freeze_failed("分析环境准备失败：" + detail)
 
     def _prepare_analysis_session_log(
         self,
@@ -12280,6 +12382,8 @@ class AnalysisPage(QWidget):
     @Slot()
     def _on_analysis_page_destroyed(self, *_args) -> None:
         self._closing = True
+        if self._analysis_resume_cancel_event is not None:
+            self._analysis_resume_cancel_event.set()
         self._comparison_generation += 1
         self._comparison_schedule_token += 1
         self._scheduled_comparison = None
@@ -12307,16 +12411,13 @@ class AnalysisPage(QWidget):
                 "为避免同时读取大型轨迹，请先等待 VMD 轨迹准备完成或将其停止。",
             )
             return
-        if self._analysis_env_ready is not True:
-            self.stage_label.setText("先自动准备分析环境")
-            self.log.appendPlainText(
-                "分析环境尚未通过检查；正在自动下载/修复，完成后会继续本次分析。"
-            )
-            self._start_analysis_environment_process(
-                repair=True, resume_analysis=True,
-            )
-            return
         if self._dataset_discovery is not None:
+            if self._analysis_env_ready is not True:
+                self.stage_label.setText("先自动准备分析环境")
+                self._start_analysis_environment_process(
+                    repair=True, resume_analysis=True,
+                )
+                return
             try:
                 plan = self._build_batch_plan()
             except ValueError as exc:
@@ -12399,7 +12500,6 @@ class AnalysisPage(QWidget):
         start_ns = float(self.start_ns.value())
         end_ns = float(self.end_ns.value()) if self.use_end.isChecked() else None
 
-        clear_stop_request(output_dir, "analysis")
         self._analysis_cancel_requested = False
         self.log.clear()
         self._analysis_session_log = None
@@ -12420,7 +12520,7 @@ class AnalysisPage(QWidget):
             )
             + "轨迹分析命令不强制使用 GPU。"
         )
-        self._append_analysis_log("正在创建并启动独立分析工作线程。")
+        self._append_analysis_log("正在冻结分析请求与输入身份。")
         self._analysis_started_monotonic = time.monotonic()
         self._analysis_progress_percent = 0.0
         self._analysis_progress_samples = [
@@ -12450,21 +12550,113 @@ class AnalysisPage(QWidget):
         self._analysis_worker_has_started = False
         self._analysis_log_timer.start()
 
+        self._frozen_selection = tuple(selection)
+        self._frozen_residue_request = residue_request
+        self._frozen_big_thesis_request = big_thesis_request
+        self._frozen_big_thesis_only = big_thesis_only
+        try:
+            snapshot = build_single_analysis_request(self)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            lease = acquire_output_lease(output_dir, None)
+        except Exception as exc:
+            self._on_failed(str(exc))
+            self._analysis_finished()
+            return
+        self._analysis_output_lease = lease
+        self._single_freeze_snapshot = snapshot
+        self._analysis_resume_cancel_event = threading.Event()
         thread = QThread(self)
-        worker = StandaloneAnalysisWorker(
-            self._inputs, output_dir, selection, start_ns, end_ns, self._default_gmx(),
-            str(self.report_language.currentData() or "zh"),
-            self.animation_max_frames.value(),
-            self.animation_fps.value(),
-            self.max_analysis_frames.value(),
-            self.analysis_cpu_threads.value(),
-            self.generate_complex_only.isChecked(),
-            rmsd_reference_mode=rmsd_reference_mode,
-            residue_request=residue_request,
-            big_thesis_request=big_thesis_request,
-            big_thesis_only=big_thesis_only,
-            multimer_mode=self.multimer_mode.isChecked(),
+        worker = AnalysisResumeIOWorker(
+            "freeze", snapshot, output_dir, lease=lease,
+            cancel_event=self._analysis_resume_cancel_event,
         )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_progress)
+        worker.succeeded.connect(self._on_single_request_frozen)
+        worker.failed.connect(self._on_single_freeze_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._single_freeze_finished)
+        self._analysis_resume_io_thread = thread
+        self._analysis_resume_io_worker = worker
+        thread.start()
+
+    @Slot(object)
+    def _on_single_request_frozen(self, request: object) -> None:
+        if not isinstance(request, dict):
+            self._on_single_freeze_failed("冻结请求格式无效。")
+            return
+        self._frozen_single_request = request
+        output_dir = Path(request["output_dir"])
+        if self._analysis_cancel_requested:
+            self._single_state_terminal("cancelled")
+            self._on_analysis_cancelled("分析在输入冻结期间已安全停止。")
+            self._analysis_finished()
+            return
+        try:
+            transition_resume_state(
+                output_dir, "preparing_environment",
+                request_digest=request["request_digest"],
+                lease=self._analysis_output_lease,
+            )
+            clear_stop_request(output_dir, "analysis")
+        except Exception as exc:
+            self._on_single_freeze_failed(str(exc))
+            return
+        if self._analysis_env_ready is not True:
+            self.stage_label.setText("先自动准备分析环境")
+            self._start_analysis_environment_process(repair=True, resume_analysis=True)
+        else:
+            self._start_frozen_single_analysis()
+
+    @Slot(str)
+    def _on_single_freeze_failed(self, message: str) -> None:
+        if self._analysis_cancel_requested:
+            self._on_analysis_cancelled("分析请求冻结已安全停止：" + message)
+        else:
+            self._on_failed(message)
+        if self._frozen_single_request is not None:
+            self._single_state_terminal("failed")
+        elif self._analysis_output_lease is not None:
+            self._analysis_output_lease.close()
+            self._analysis_output_lease = None
+        self._analysis_finished()
+
+    def _single_freeze_finished(self) -> None:
+        self._analysis_resume_io_thread = None
+        self._analysis_resume_io_worker = None
+        self._analysis_resume_cancel_event = None
+
+    def _start_frozen_single_analysis(self) -> None:
+        request = self._frozen_single_request
+        if request is None or self._analysis_output_lease is None:
+            return
+        output_dir = Path(request["output_dir"])
+        try:
+            decoded = decode_frozen_request(read_frozen_request(output_dir))
+            transition_resume_state(
+                output_dir, "running", request_digest=request["request_digest"],
+                lease=self._analysis_output_lease,
+            )
+            worker = StandaloneAnalysisWorker(
+                decoded["inputs"], output_dir, decoded["selection"],
+                decoded["start_ns"], decoded["end_ns"], decoded["gmx"],
+                decoded["language"], decoded["animation_max_frames"],
+                decoded["animation_fps"], decoded["max_analysis_frames"],
+                decoded["analysis_cpu_threads"], decoded["generate_complex_only"],
+                rmsd_reference_mode=decoded["rmsd_reference_mode"],
+                residue_request=decoded["residue_request"],
+                big_thesis_request=decoded["big_thesis_request"],
+                big_thesis_only=decoded["big_thesis_only"],
+                multimer_mode=decoded["multimer_mode"],
+                aggregate_fingerprint=decoded["aggregate_fingerprint"],
+            )
+            thread = QThread(self)
+        except Exception as exc:
+            self._on_single_freeze_failed(str(exc))
+            return
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.started.connect(self._on_analysis_worker_started)
@@ -12491,6 +12683,22 @@ class AnalysisPage(QWidget):
         QTimer.singleShot(5000, self._verify_analysis_worker_started)
 
     def _stop_analysis(self) -> None:
+        if self._analysis_resume_io_thread is not None:
+            event = self._analysis_resume_cancel_event
+            if event is not None:
+                event.set()
+            self._analysis_cancel_requested = True
+            self.stop_analysis_button.setEnabled(False)
+            self.stage_label.setText("正在安全停止输入冻结…")
+            return
+        if self._frozen_single_request is not None and self._thread is None:
+            self._analysis_cancel_requested = True
+            if self._analysis_env_process is not None:
+                self._analysis_env_process.terminate()
+            self._single_state_terminal("cancelled")
+            self._on_analysis_cancelled("分析在环境准备期间已安全停止。")
+            self._analysis_finished()
+            return
         if self._residue_dynamics_thread is not None:
             if QMessageBox.question(
                 self,
@@ -12566,6 +12774,7 @@ class AnalysisPage(QWidget):
             "整体动画从首个缺失帧继续。"
         )
         self.open_output_button.setEnabled(True)
+        self._single_state_terminal("cancelled")
 
     @Slot()
     def _on_analysis_worker_started(self) -> None:
@@ -12899,6 +13108,21 @@ class AnalysisPage(QWidget):
 
     @Slot(object)
     def _on_done(self, summary) -> None:
+        if not isinstance(summary, dict):
+            self._on_failed("分析工作线程返回了无效摘要。")
+            return
+        if self._frozen_single_request is not None:
+            # A published trust bundle is the authoritative completion gate.
+            # If this run did not request numerical outputs (for example a
+            # plot-only request), the worker's validated summary is sufficient.
+            root = Path(self._frozen_single_request["output_dir"])
+            trust_manifest = root / "manifest" / "artifact_manifest.json"
+            if trust_manifest.exists():
+                from analysis.legacy_result_adapter import load_snapshot_or_legacy
+                if load_snapshot_or_legacy(root).status.value != "SUCCESS":
+                    self._on_failed("分析结果信任清单校验失败，未发布完成状态。")
+                    return
+            self._single_state_terminal("completed")
         self._analysis_cancel_requested = False
         self._on_progress("分析完成", 100.0)
         plots = summary.get("plots", [])
@@ -12993,6 +13217,7 @@ class AnalysisPage(QWidget):
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
+        self._single_state_terminal("failed")
         self.stage_label.setText("分析失败")
         self.progress.setFormat(
             f"失败 · {self._analysis_progress_percent:.1f}%"
@@ -13006,6 +13231,31 @@ class AnalysisPage(QWidget):
             self.open_analysis_failure_button.setVisible(True)
             self._append_analysis_log(f"\n分析失败日志：{failure_log}")
         QMessageBox.critical(self, "分析失败", detail)
+
+    def _single_state_terminal(self, target: str) -> None:
+        request = self._frozen_single_request
+        lease = self._analysis_output_lease
+        if request is None or lease is None:
+            return
+        from analysis.resume import inspect_resume
+        state = inspect_resume(request["output_dir"]).state
+        if not isinstance(state, Mapping):
+            return
+        current = str(state.get("state", ""))
+        if current in {"completed", "failed", "cancelled"}:
+            return
+        if current == "created":
+            transition_resume_state(
+                request["output_dir"], "preparing_environment",
+                request_digest=request["request_digest"], lease=lease,
+            )
+            current = "preparing_environment"
+        if target == "completed" and current != "running":
+            raise ValueError("analysis cannot complete before the scientific worker runs")
+        transition_resume_state(
+            request["output_dir"], target,
+            request_digest=request["request_digest"], lease=lease,
+        )
 
     def _analysis_finished(self) -> None:
         batch_active = self._batch_state is not None and bool(self._batch_jobs)
@@ -13024,6 +13274,11 @@ class AnalysisPage(QWidget):
         self._analysis_eta_timer.stop()
         self._update_analysis_timing()
         self._analysis_started_monotonic = None
+        if not batch_active and self._analysis_output_lease is not None:
+            self._analysis_output_lease.close()
+            self._analysis_output_lease = None
+            self._frozen_single_request = None
+            self._single_freeze_snapshot = None
         if batch_active:
             self._active_batch_job = None
             self._update_batch_report_buttons()

@@ -1,0 +1,63 @@
+# Task 6 implementation report
+
+## Implemented
+
+- Added `app/gui/analysis_resume_worker.py` with the two requested Qt I/O
+  operations. `freeze` hashes selected input paths, converts typed identities
+  into JSON mappings, binds the still-held output lease, and atomically writes
+  `request.json` plus the initial state. `inspect` delegates to the existing
+  read-only inspection API and never acquires ownership or launches commands.
+- Added `build_single_analysis_request(page)` in `app/gui/main_window.py`.
+  It snapshots the validated controls and domain requests into JSON-safe data,
+  while preserving the existing wheel-safe widget instances.
+- The single-analysis path now acquires an unbound lease before hashing,
+  freezes the request before environment preparation, decodes the persisted
+  request for the scientific worker, and holds the lease until terminal state
+  persistence. Completion is gated by the existing trusted publication bundle
+  when one is present.
+- Added request round-trip, freeze ordering, and read-only inspection tests in
+  `tests/test_analysis_persistent_resume_v0627.py`.
+
+## Commands and output
+
+`python -m compileall -q app\\gui\\analysis_resume_worker.py app\\gui\\main_window.py`
+
+Passed.
+
+`python -m pytest tests\\test_analysis_persistent_resume_v0627.py -q --basetemp=.task6-basetemp`
+
+`3 passed, 1 warning in 2.92s`
+
+`python -m pytest tests\\test_analysis_resume_manifest_v0627.py tests\\test_analysis_resume_checkpoint_readonly_v0627.py -q --basetemp=.task6-basetemp2`
+
+`35 passed, 1 warning in 3.64s`
+
+`python -m pytest tests\\test_standalone_analysis_v055.py tests\\test_analysis_trust_standalone_v0614.py tests\\test_analysis_v8_resume.py -q --basetemp=.task6-basetemp3`
+
+`73 passed, 55 warnings in 82.21s`
+
+The original brief command was also attempted verbatim; it produced 7 passes
+followed by 101 setup errors because pytest could not enumerate the Windows
+temporary directory. This is an environment permission failure before test
+bodies execute, not a regression in the implementation.
+
+The brief's exact command without an explicit workspace basetemp could not
+create `AppData\\Local\\Temp\\pytest-of-name is zyj` because this Windows
+environment denied directory enumeration; the same tests pass with the local
+basetemp commands above.
+
+## Self-review
+
+- No scientific command is present in the new I/O worker.
+- Scientific cache identity and `ANALYSIS_IMPLEMENTATION_GENERATION` are
+  unchanged; continuation metadata remains outside the request's scientific
+  values.
+- The lease is bound before the immutable request is published and is closed
+  after the terminal state transition.
+- Existing standalone, trust, checkpoint, and resume tests pass.
+
+## Concerns
+
+- The full Qt interaction path was not exercised in a visible desktop session.
+- The existing PySide/MDAnalysis test environment emits unrelated deallocator
+  and pytest-cache permission warnings.
