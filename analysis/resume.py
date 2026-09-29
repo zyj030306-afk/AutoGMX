@@ -41,6 +41,8 @@ _STATE_TRANSITIONS = {
     "completed": frozenset(),
     "failed": frozenset(),
     # A confirmed resume is the one legal transition out of a safe stop.
+    # Validation accepts the durable history edge; the transition API still
+    # requires ``confirmed_resume=True`` before publishing it.
     "cancelled": frozenset({"running"}),
 }
 
@@ -78,6 +80,11 @@ class OutputLeaseError(RuntimeError):
     def __init__(self, status: ResumeStatus, message: str):
         self.status = status
         super().__init__(message)
+
+
+# Task 11 owns evidence reconstruction.  Task 8 exposes only this narrow
+# integration seam and refuses legacy adoption when that builder is absent.
+LEGACY_RESUME_BUILDER = None
 
 
 @dataclass(frozen=True)
@@ -839,6 +846,7 @@ def transition_resume_state(
     *,
     request_digest: str,
     lease: AnalysisOutputLease,
+    confirmed_resume: bool = False,
 ) -> dict[str, object]:
     """Atomically publish one valid state transition without losing history."""
     root = _trusted_output_dir(output_dir)
@@ -858,7 +866,10 @@ def transition_resume_state(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Invalid resume state JSON") from exc
         target = _nonblank(target, "target state")
-        if target not in _STATE_TRANSITIONS[current["state"]]:
+        if current["state"] == "cancelled" and target == "running":
+            if not confirmed_resume:
+                raise ValueError("cancelled -> running requires confirmed resume")
+        elif target not in _STATE_TRANSITIONS[current["state"]]:
             raise ValueError(f"Invalid resume state transition: {current['state']} -> {target}")
         updated = {
             "schema_version": 1,
@@ -896,7 +907,7 @@ def revalidate_confirmed_resume(
         raise ValueError("request changed after preview")
     if inspection.state is not None and (
         inspection.state.get("state") != state.get("state")
-        or inspection.state.get("history") != state.get("history")
+        or dict(inspection.state) != dict(state)
     ):
         raise ValueError("state changed after preview")
     current = inspect_resume(root, proposed_relocations=proposed_relocations)
@@ -907,6 +918,38 @@ def revalidate_confirmed_resume(
     if current.state is None or current.state["request_digest"] != state["request_digest"]:
         raise ValueError("state changed after preview")
     return current
+
+
+def adopt_legacy_resume_under_lease(
+    output_dir: str | Path,
+    inspection: ResumeInspection,
+    *,
+    lease: AnalysisOutputLease,
+    builder=None,
+) -> dict[str, object]:
+    """Adopt legacy evidence only through the dedicated Task 11 builder."""
+    if inspection.status is not ResumeStatus.LEGACY_RECOVERY_POSSIBLE:
+        raise ValueError("legacy adoption requires LEGACY_RECOVERY_POSSIBLE")
+    adopter = builder if builder is not None else LEGACY_RESUME_BUILDER
+    if not callable(adopter):
+        raise ValueError("legacy evidence builder is unavailable; resume is blocked")
+    result = adopter(Path(output_dir), inspection, lease=lease)
+    if not isinstance(result, Mapping):
+        raise ValueError("legacy evidence builder returned no request")
+    request = result.get("request")
+    provenance = result.get("migration_provenance")
+    if not isinstance(request, Mapping) or not isinstance(provenance, Mapping):
+        raise ValueError("legacy evidence builder returned incomplete migration data")
+    request = dict(request)
+    root = _trusted_output_dir(output_dir)
+    request["output_dir"] = str(root)
+    request["request_digest"] = canonical_request_digest(request)
+    lease.bind_request_digest(request["request_digest"])
+    write_frozen_request(root, request)
+    state = initial_resume_state(request)
+    state["migration_provenance"] = dict(provenance)
+    write_resume_state(root, state, lease=lease)
+    return request
 
 
 def persist_confirmed_resume(
@@ -928,9 +971,12 @@ def persist_confirmed_resume(
         if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
             raise ValueError("relocation changed after input verification")
     updated = dict(state)
-    approved = dict(updated.get("approved_relocations", {}))
-    approved.update(relocations)
-    updated["approved_relocations"] = approved
+    # Persist only paths validated by this confirmation.  A prior relocation
+    # is deliberately pruned when the original path becomes valid again.
+    updated["approved_relocations"] = {
+        key: path for key, path in relocations.items()
+        if checks[key].status == _INPUT_RELOCATED
+    }
     updated["resume_history"] = [*updated.get("resume_history", []), {
         "at": _utc_now(), "request_digest": request["request_digest"],
         "relocations": dict(relocations),

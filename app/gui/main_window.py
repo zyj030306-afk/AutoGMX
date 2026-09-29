@@ -72,6 +72,8 @@ from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 from analysis.resume import (
     acquire_output_lease, read_frozen_request, read_resume_state,
     revalidate_confirmed_resume, persist_confirmed_resume,
+    adopt_legacy_resume_under_lease,
+    inspect_resume,
     transition_resume_state,
 )
 from analysis.residue_selection import ResidueCatalog
@@ -12428,6 +12430,7 @@ class AnalysisPage(QWidget):
         if not directory:
             return
         dialog = AnalysisResumeDialog(Path(directory), self)
+        self._resume_preview_output_dir = Path(directory)
         dialog.actionRequested.connect(self._on_resume_preview_action)
         dialog.start_inspection()
         dialog.exec()
@@ -12438,10 +12441,18 @@ class AnalysisPage(QWidget):
             return
         if self._thread is not None or self._analysis_resume_io_thread is not None:
             return
+        is_legacy = getattr(inspection, "status", None).value == "legacy_recovery_possible"
         request = inspection.request or {}
-        output_dir = Path(request.get("output_dir", ""))
-        digest = request.get("request_digest")
-        if not output_dir.is_absolute() or not isinstance(digest, str):
+        if is_legacy:
+            output_dir = Path(getattr(self, "_resume_preview_output_dir", ""))
+            if not output_dir:
+                QMessageBox.warning(self, "无法继续分析", "旧版本输出目录绑定不可用。")
+                return
+            digest = None
+        else:
+            output_dir = Path(request.get("output_dir", ""))
+            digest = request.get("request_digest")
+        if not output_dir.is_absolute() or (not is_legacy and not isinstance(digest, str)):
             QMessageBox.warning(self, "无法继续分析", "恢复请求缺少可信的输出绑定或摘要。")
             return
         self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
@@ -12449,9 +12460,17 @@ class AnalysisPage(QWidget):
         try:
             lease = acquire_output_lease(output_dir, digest)
             self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
-            current = revalidate_confirmed_resume(
-                output_dir, inspection, proposed_relocations=relocations, lease=lease,
-            )
+            if is_legacy:
+                request = adopt_legacy_resume_under_lease(output_dir, inspection, lease=lease)
+                current = revalidate_confirmed_resume(
+                    output_dir, inspect_resume(output_dir),
+                    proposed_relocations=relocations, lease=lease,
+                )
+                digest = request["request_digest"]
+            else:
+                current = revalidate_confirmed_resume(
+                    output_dir, inspection, proposed_relocations=relocations, lease=lease,
+                )
             self._append_analysis_log("[ANALYSIS-RESUME] schema/digest load; request revalidated")
             self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
             persist_confirmed_resume(
@@ -12463,7 +12482,10 @@ class AnalysisPage(QWidget):
             )
             clear_stop_request(output_dir, "analysis")
             self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
-            transition_resume_state(output_dir, "running", request_digest=digest, lease=lease)
+            transition_resume_state(
+                output_dir, "running", request_digest=digest, lease=lease,
+                confirmed_resume=True,
+            )
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
             self._analysis_output_lease = lease
             self._frozen_single_request = read_frozen_request(output_dir)
@@ -12472,6 +12494,7 @@ class AnalysisPage(QWidget):
             self.run_button.setText("继续分析")
             self.run_button.setEnabled(False)
             self.stop_analysis_button.setEnabled(True)
+            self._restore_frozen_request_controls(self._frozen_single_request)
             self._set_resume_scientific_controls_locked(True)
             self._start_frozen_single_analysis()
         except Exception as exc:
@@ -13487,6 +13510,37 @@ class AnalysisPage(QWidget):
             setter = getattr(control, "setEnabled", None)
             if callable(setter):
                 setter(not locked)
+
+    def _restore_frozen_request_controls(self, request: Mapping[str, object]) -> None:
+        """Load effective frozen presentation values before locking widgets."""
+        values = request.get("request", {})
+        if not isinstance(values, Mapping):
+            raise ValueError("frozen request controls are invalid")
+        scalar_widgets = {
+            "start_ns": "start_ns", "end_ns": "end_ns",
+            "max_analysis_frames": "max_analysis_frames",
+            "analysis_cpu_threads": "analysis_cpu_threads",
+            "animation_max_frames": "animation_max_frames",
+            "animation_fps": "animation_fps",
+        }
+        for key, name in scalar_widgets.items():
+            control = getattr(self, name, None)
+            setter = getattr(control, "setValue", None)
+            if callable(setter) and values.get(key) is not None:
+                setter(values[key])
+        for key, name in {
+            "generate_complex_only": "generate_complex_only",
+            "multimer_mode": "multimer_mode",
+        }.items():
+            control = getattr(self, name, None)
+            setter = getattr(control, "setChecked", None)
+            if callable(setter) and key in values:
+                setter(bool(values[key]))
+        if "end_enabled" in values:
+            control = getattr(self, "use_end", None)
+            setter = getattr(control, "setChecked", None)
+            if callable(setter):
+                setter(bool(values["end_enabled"]))
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)
