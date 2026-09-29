@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from .safe_inputs import WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
+
 from workflow.buffer_library import buffer_form_template
 
 
@@ -19,10 +21,10 @@ class _FormEditor(QGroupBox):
         self.enabled_box = QCheckBox("启用该形态")
         self.enabled_box.setChecked(index <= 2)
         self.label = QLineEdit("质子化/酸式形态" if index == 1 else "去质子化/碱式形态")
-        self.charge = QSpinBox()
+        self.charge = WheelSafeSpinBox()
         self.charge.setRange(-8, 8)
         self.charge.setValue(0 if index == 1 else -1)
-        self.fraction = QDoubleSpinBox()
+        self.fraction = WheelSafeDoubleSpinBox()
         self.fraction.setRange(0, 100)
         self.fraction.setDecimals(3)
         self.fraction.setSuffix(" %")
@@ -105,20 +107,20 @@ class ExplicitBufferPanel(QWidget):
         self.title = QLabel("请选择需要显式装箱的缓冲液。")
         self.title.setWordWrap(True)
         self.title.setObjectName("Hint")
-        self.parameterization = QComboBox()
+        self.parameterization = WheelSafeComboBox()
         self.parameterization.addItem("自动生成 GAFF2/AM1-BCC 参数（AMBER）", "acpype")
         self.parameterization.addItem("导入审定 ITP/GRO", "import")
-        self.ratio_mode = QComboBox()
+        self.ratio_mode = WheelSafeComboBox()
         self.ratio_mode.addItem("按目标 pH 与 pKa 计算两形态比例", "target-ph")
         self.ratio_mode.addItem("手动设置 1–4 种形态比例", "manual")
-        self.pka = QDoubleSpinBox()
+        self.pka = WheelSafeDoubleSpinBox()
         self.pka.setRange(0.01, 13.99)
         self.pka.setDecimals(3)
         self.pka.setValue(7.0)
-        self.counter_cation = QComboBox()
+        self.counter_cation = WheelSafeComboBox()
         self.counter_cation.addItem("Na+", "NA")
         self.counter_cation.addItem("K+", "K")
-        self.counter_anion = QComboBox()
+        self.counter_anion = WheelSafeComboBox()
         self.counter_anion.addItem("Cl-", "CL")
         self.summary = QLabel()
         self.summary.setWordWrap(True)

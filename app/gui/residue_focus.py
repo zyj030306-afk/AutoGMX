@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .safe_inputs import WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
+
 from analysis.residue_dynamics import ReferenceFrameRequest
 from analysis.residue_selection import (
     MAX_SELECTED_RESIDUES,
@@ -136,17 +138,17 @@ class ResidueFocusPanel(QWidget):
         reference_layout = QGridLayout(reference_widget)
         reference_layout.setContentsMargins(0, 0, 0, 0)
         reference_layout.setHorizontalSpacing(6)
-        self.reference_mode = QComboBox()
+        self.reference_mode = WheelSafeComboBox()
         self.reference_mode.addItem("第一帧", "first")
         self.reference_mode.addItem("帧编号（从 1 开始）", "frame")
         self.reference_mode.addItem("时间（ns，映射到最近帧）", "time_ns")
         self.reference_combo = self.reference_mode
-        self.reference_frame = QSpinBox()
+        self.reference_frame = WheelSafeSpinBox()
         self.reference_frame.setRange(1, 999_999_999)
         self.reference_frame.setValue(1)
         self.reference_frame.setPrefix("第 ")
         self.reference_frame.setSuffix(" 帧")
-        self.reference_time = QDoubleSpinBox()
+        self.reference_time = WheelSafeDoubleSpinBox()
         self.reference_time.setRange(0.0, 1_000_000_000.0)
         self.reference_time.setDecimals(6)
         self.reference_time.setSuffix(" ns")

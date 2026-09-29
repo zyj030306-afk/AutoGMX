@@ -12,6 +12,7 @@ try:
         QCheckBox, QColorDialog, QComboBox, QGroupBox, QHBoxLayout, QLabel,
         QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
     )
+    from .safe_inputs import WheelSafeComboBox
 except ImportError:  # pragma: no cover
     class AnalysisComparisonPanel:  # type: ignore[no-redef]
         """Qt-free import placeholder."""
@@ -73,7 +74,7 @@ else:
 
             ref_box = QGroupBox("Reference")
             ref_layout = QVBoxLayout(ref_box)
-            self.reference_combo = QComboBox()
+            self.reference_combo = WheelSafeComboBox()
             self.reference_combo.currentIndexChanged.connect(self._on_reference_changed)
             ref_layout.addWidget(self.reference_combo)
             self.reference_color_button = QPushButton("参考体系颜色")

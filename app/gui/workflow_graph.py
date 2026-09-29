@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QSplitter, QVBoxLayout, QWidget,
 )
 
+from .safe_inputs import WheelSafeComboBox
+
 from workflow.state_machine.compiler import compile_workflow_definition
 from workflow.state_machine.schema import NodeDefinition, NodeStatus, WorkflowDefinition
 from workflow.state_machine.store import WorkflowStore
@@ -187,7 +189,7 @@ class WorkflowGraphEditor(QWidget):
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_definition)
 
-        self.library_kind = QComboBox()
+        self.library_kind = WheelSafeComboBox()
         for label, kind in (
             ("外部命令", "external_command"),
             ("人工审核门", "manual_review"),

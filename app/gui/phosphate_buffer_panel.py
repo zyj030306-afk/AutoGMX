@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QWidget,
 )
 
+from .safe_inputs import WheelSafeComboBox, WheelSafeDoubleSpinBox
+
 from workflow.phosphate_buffer import PHOSPHATE_SMILES
 
 
@@ -16,13 +18,13 @@ class PhosphateBufferPanel(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.target_ph = 7.4
-        self.parameterization = QComboBox()
+        self.parameterization = WheelSafeComboBox()
         self.parameterization.addItem("自动生成 GAFF2/AM1-BCC 参数（AMBER）", "acpype")
         self.parameterization.addItem("导入审定 ITP/GRO", "import")
-        self.ratio_mode = QComboBox()
+        self.ratio_mode = WheelSafeComboBox()
         self.ratio_mode.addItem("按目标 pH 与 pKa2=7.20 自动计算", "target-ph")
         self.ratio_mode.addItem("手动指定 K2HPO4 摩尔分数", "manual")
-        self.manual_fraction = QDoubleSpinBox()
+        self.manual_fraction = WheelSafeDoubleSpinBox()
         self.manual_fraction.setRange(0, 100)
         self.manual_fraction.setDecimals(2)
         self.manual_fraction.setValue(50)

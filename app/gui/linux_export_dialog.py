@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .safe_inputs import WheelSafeComboBox, WheelSafeSpinBox
+
 from server.portable_bundle import (
     BundleError,
     canonical_server_profile,
@@ -60,7 +62,7 @@ class LinuxExportDialog(QDialog):
         profile_row.addWidget(self.profile_path_edit, 1)
         profile_row.addWidget(profile_browse)
 
-        self.scheduler = QComboBox()
+        self.scheduler = WheelSafeComboBox()
         self.scheduler.addItem("Auto Detect", "auto")
         self.scheduler.addItem("Slurm", "slurm")
         self.scheduler.addItem("Local Linux", "local")
@@ -78,22 +80,22 @@ class LinuxExportDialog(QDialog):
         self.memory_edit.setPlaceholderText("例如 16G 或 16384M")
         self.walltime_edit = QLineEdit()
         self.walltime_edit.setPlaceholderText("例如 24:00:00")
-        self.gpu_style = QComboBox()
+        self.gpu_style = WheelSafeComboBox()
         for label, value in (
             ("GRES（默认）", "gres"), ("--gpus", "gpus"),
             ("--gpus-per-node", "gpus-per-node"), ("Custom", "custom"),
         ):
             self.gpu_style.addItem(label, value)
-        self.nodes = QSpinBox()
+        self.nodes = WheelSafeSpinBox()
         self.nodes.setRange(1, 1024)
         self.nodes.setValue(1)
-        self.mpi_ranks = QSpinBox()
+        self.mpi_ranks = WheelSafeSpinBox()
         self.mpi_ranks.setRange(1, 4096)
         self.mpi_ranks.setValue(1)
-        self.openmp_threads = QSpinBox()
+        self.openmp_threads = WheelSafeSpinBox()
         self.openmp_threads.setRange(1, 4096)
         self.openmp_threads.setValue(1)
-        self.gpu_count = QSpinBox()
+        self.gpu_count = WheelSafeSpinBox()
         self.gpu_count.setRange(0, 256)
         self.bootstrap_edit = QPlainTextEdit()
         self.bootstrap_edit.setPlaceholderText(

@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QSplitter, QVBoxLayout, QWidget, QWizard, QWizardPage,
 )
 
+from .safe_inputs import WheelSafeComboBox
+
 from installer.install_progress import parse_progress_line
 from app.paths import script_process_command
 
@@ -211,7 +213,7 @@ class ModePage(QWizardPage):
         )
         label.setObjectName("InstallerIntro")
         label.setWordWrap(True)
-        self.mode = QComboBox()
+        self.mode = WheelSafeComboBox()
         self.mode.addItems(["auto", "existing", "source", "micromamba", "system", "wsl", "docker"])
         self.registerField("mode", self.mode, "currentText", self.mode.currentTextChanged)
         location = QLabel(
@@ -233,7 +235,7 @@ class ModePage(QWizardPage):
             "GROMACS 版本：auto 安装最新兼容版本；也可选择或输入 2020+ 的具体版本。"
         )
         version_label.setWordWrap(True)
-        self.gromacs_version = QComboBox()
+        self.gromacs_version = WheelSafeComboBox()
         self.gromacs_version.setEditable(True)
         self.gromacs_version.addItems(["auto", "2026.3", "2026.0", "2025.4", "2025.3", "2025.2", "2024.5"])
         self.registerField(
@@ -245,7 +247,7 @@ class ModePage(QWizardPage):
             "本机 CUDA Toolkit 不可用时自动回退 CPU。"
         )
         acceleration_label.setWordWrap(True)
-        self.gromacs_acceleration = QComboBox()
+        self.gromacs_acceleration = WheelSafeComboBox()
         self.gromacs_acceleration.addItems(["auto", "cuda", "cpu"])
         self.registerField(
             "gromacs_acceleration", self.gromacs_acceleration,
