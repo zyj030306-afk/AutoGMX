@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtTest import QSignalSpy
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QSpinBox
 
 from app.gui.restart_support import control_value, set_control_value
@@ -46,9 +46,11 @@ def test_spin_controls_ignore_focused_and_unfocused_wheel_input(control_type, in
     for focused in (True, False):
         if focused:
             control.setFocus()
+            QTest.qWait(0)
             assert control.hasFocus()
         else:
             control.clearFocus()
+            QTest.qWait(0)
             assert not control.hasFocus()
         for case in cases:
             for _ in range(50):
@@ -75,9 +77,11 @@ def test_combo_control_ignores_wheel_input_without_selection_signals(keep_qappli
     for focused in (True, False):
         if focused:
             control.setFocus()
+            QTest.qWait(0)
             assert control.hasFocus()
         else:
             control.clearFocus()
+            QTest.qWait(0)
             assert not control.hasFocus()
         for case in cases:
             event = send_wheel(control, **case)
