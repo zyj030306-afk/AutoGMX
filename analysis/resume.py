@@ -1053,6 +1053,28 @@ def adopt_legacy_resume_under_lease(
     return request
 
 
+def confirmed_resume_relocations(
+    inspection: ResumeInspection, *, proposed_relocations: Mapping[str, Path] | None,
+) -> dict[str, str]:
+    """Project the exact verified execution paths without mutating resume state.
+
+    Both worker preparation and persistence use this projection; neither may
+    accumulate mappings from an earlier resume or accept key-only matches.
+    The caller obtains the inspection through lease-held revalidation.
+    """
+    request = inspection.request
+    if request is None:
+        raise ValueError("resume relocation projection requires a frozen request")
+    relocations = {str(key): str(Path(value).resolve()) for key, value in (proposed_relocations or {}).items()}
+    checks = {input_relocation_key(InputIdentity(**raw)): check for raw, check in zip(request["inputs"], inspection.input_checks, strict=True)}
+    for key, path in relocations.items():
+        if key not in checks or checks[key].status not in {_INPUT_RELOCATED, _INPUT_EXACT}:
+            raise ValueError("unverified input relocation")
+        if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
+            raise ValueError("relocation changed after input verification")
+    return {key: path for key, path in relocations.items() if checks[key].status == _INPUT_RELOCATED}
+
+
 def persist_confirmed_resume(
     output_dir: str | Path,
     inspection: ResumeInspection,
@@ -1073,19 +1095,12 @@ def persist_confirmed_resume(
             raise ValueError("resume state changed after locked revalidation")
         state = read_resume_state(root)
         relocations = {str(key): str(Path(value).resolve()) for key, value in (proposed_relocations or {}).items()}
-        checks = {input_relocation_key(InputIdentity(**raw)): check for raw, check in zip(request["inputs"], inspection.input_checks, strict=True)}
-        for key, path in relocations.items():
-            if key not in checks or checks[key].status not in {_INPUT_RELOCATED, _INPUT_EXACT}:
-                raise ValueError("unverified input relocation")
-            if checks[key].matched_path is None or Path(checks[key].matched_path).resolve() != Path(path).resolve():
-                raise ValueError("relocation changed after input verification")
         updated = dict(state)
         # Persist only paths validated by this confirmation.  A prior relocation
         # is deliberately pruned when the original path becomes valid again.
-        updated["approved_relocations"] = {
-            key: path for key, path in relocations.items()
-            if checks[key].status == _INPUT_RELOCATED
-        }
+        updated["approved_relocations"] = confirmed_resume_relocations(
+            inspection, proposed_relocations=proposed_relocations,
+        )
         updated["resume_history"] = [*updated.get("resume_history", []), {
             "at": _utc_now(), "request_digest": request["request_digest"],
             "relocations": dict(relocations),

@@ -195,3 +195,113 @@ The eight warnings arise from the pre-existing MDAnalysis `XTCReader` destructor
 in the focused suite. No real GROMACS run or Windows crash-restart validation
 was performed. Legacy adoption remains unavailable until Task 11 supplies a
 complete evidence builder.
+
+## Review round 5 fixes
+
+Round 5 addressed the two remaining load-bearing issues without changing the
+scientific request, worker algorithm, GROMACS commands, sampling, result
+definitions, or `ANALYSIS_IMPLEMENTATION_GENERATION`.
+
+### Frozen selected-residue identity
+
+- The confirmed GUI path now decodes the complete immutable `ResidueCatalog`
+  from `residue_request.catalog`, including every entry's key, chain, residue
+  identity, atom indices, names/masses, dihedrals, topology atom count, chain
+  source, warning, and topology fingerprint.
+- It replaces the live `ResidueFocusPanel` catalog through its real
+  `set_catalog()` and `restore_draft()` APIs before restoring the selection.
+  Selection keys are checked against that frozen catalog, not merely against a
+  current page catalog with overlapping `residue:N` keys. The restored panel
+  snapshot, catalog equality, selected entries, reference, and fingerprint are
+  compared exactly before confirmation can proceed.
+- Missing catalog data, duplicate/non-string selection keys, malformed catalog
+  data, unsupported reference modes, `first` references with a non-null value,
+  non-finite/negative values, boolean frame values, non-integral frame values,
+  and non-numeric time values now fail closed with an actionable error. No
+  malformed value is silently normalized or discarded.
+
+### Worker/thread setup boundary
+
+- Added a shared `confirmed_resume_relocations()` projection so the exact
+  lease-verified relocation set is used both for persistence and worker
+  construction; stale mappings are still pruned when originals return.
+- Added `_prepare_frozen_single_analysis()` and `_launch_prepared_single_analysis()`.
+  Decode, relocation, worker construction, signal wiring, thread creation, and
+  worker/thread affinity setup all complete before the confirmed handler clears
+  the stop marker or publishes `running`.
+- If persistence or any preparation step fails, request/state/stop-marker bytes
+  remain untouched and the lease is released. If `QThread.start()` fails or
+  returns without a running/finished thread after the durable boundary, the
+  handler recreates a safe stop request and transitions `running` back to
+  `cancelled` while retaining a resumable history; an already-started thread is
+  allowed to finish under the existing terminal callbacks.
+- Legacy adoption uses the same preparation callback and remains fail-closed
+  unless Task 11 supplies a complete evidence builder.
+
+### Added regression coverage
+
+The confirmation test module now includes real Qt widget tests for overlapping
+catalog keys, exact frozen catalog restoration, malformed `first`/`frame`/
+`time_ns` reference values, and fault injection for decode, worker construction,
+thread construction, and thread-start failures. The existing production handler
+test still executes two disk-backed stop/resume cycles and asserts the exact
+eight-event ordering, immutable request bytes/digest, and `resume_count == 2`.
+
+Exact verification command:
+
+```
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider --basetemp .pytest-tmp-task8-round5-focused1 tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py -q
+```
+
+Complete output:
+
+```
+.................................
+............................... [ 70%]
+..............................                                           [100%]
+============================== warnings summary ===============================
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[trusted]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[tampered]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[missing]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[failed]
+tests/test_analysis_persistent_resume_v0627.py::test_terminal_gui_handlers_persist_before_owner_release[cancelled]
+tests/test_analysis_persistent_resume_v0627.py::test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline
+tests/test_analysis_resume_gui_v0627.py::test_only_real_trusted_complete_cache_classifies_completed
+tests/test_analysis_resume_gui_v0627.py::test_cancel_during_real_output_hash_joins_readonly_worker[artifact]
+  C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\_pytest\unraisableexception.py:67: PytestUnraisableExceptionWarning: Exception ignored while calling deallocator <function ReaderBase.__del__ at 0x000001B130AC2610>: None
+
+  Traceback (most recent call last):
+    File "C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\MDAnalysis\coordinates\base.py", line 1533, in __del__
+      self.close()
+      ~~~~~~~~~~^^
+    File "C:\Users\name is zyj\AppData\Local\Python\pythoncore-3.14-64\Lib\site-packages\MDAnalysis\coordinates\XDR.py", line 204, in close
+      self._xdr.close()
+      ^^^^^^^^^
+  AttributeError: 'XTCReader' object has no attribute '_xdr'
+
+    warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+102 passed, 8 warnings in 51.93s
+```
+
+Additional syntax verification:
+
+```
+python -m py_compile analysis/resume.py app/gui/main_window.py app/gui/analysis_resume_worker.py tests/test_analysis_resume_confirmation_v0627.py
+```
+
+`git diff --check` passed. The eight warnings are the same pre-existing
+MDAnalysis `XTCReader` destructor warnings; no focused-suite failures occurred.
+No real GROMACS execution or Windows crash/restart validation was performed.
+
+The fault-injection parametrization exercised decode failure, worker
+construction failure, `QThread` construction failure, `QThread.start()` raising,
+and a no-op thread start. All five cases passed: the pre-boundary cases kept
+state and stop-marker bytes unchanged; post-boundary start cases recreated the
+stop marker and ended in `cancelled`, never stranded at `running`. The one
+legitimate residual window is a thread that successfully starts and then fails
+asynchronously: it is intentionally owned by the existing worker terminal
+callbacks, which issue the stop-aware cancellation/failure transition and
+release the lease after `thread.finished`; the handler does not dispose a live
+thread synchronously.

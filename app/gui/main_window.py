@@ -71,7 +71,7 @@ from analysis.comparison import ComparisonDatasetResult, ComparisonRequest
 from analysis.scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 from analysis.resume import (
     acquire_output_lease, read_frozen_request, read_resume_state,
-    revalidate_confirmed_resume, persist_confirmed_resume,
+    revalidate_confirmed_resume, persist_confirmed_resume, confirmed_resume_relocations,
     adopt_legacy_resume_under_lease,
     inspect_resume, confirm_resume_state,
     transition_resume_state,
@@ -12457,13 +12457,25 @@ class AnalysisPage(QWidget):
             return
         self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
         lease = None
+        prepared = None
+        stop_boundary_started = False
         try:
             lease = acquire_output_lease(output_dir, digest)
             self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
             if is_legacy:
+                # Task 11 must supply a complete request with resolved inputs.
+                # Do not adopt anything if its execution still needs inference.
+                if relocations:
+                    raise ValueError("legacy input relocations must be resolved by the complete evidence builder before adoption")
+
+                def prepare_legacy_request(frozen):
+                    nonlocal prepared
+                    self._restore_frozen_request_controls(frozen)
+                    prepared = self._prepare_frozen_single_analysis(frozen, {})
+
                 request = adopt_legacy_resume_under_lease(
                     output_dir, inspection, lease=lease,
-                    prepare_request=self._restore_frozen_request_controls,
+                    prepare_request=prepare_legacy_request,
                 )
                 transition_resume_state(
                     output_dir, "preparing_environment",
@@ -12482,6 +12494,21 @@ class AnalysisPage(QWidget):
             self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
             if not is_legacy:
                 self._restore_frozen_request_controls(current.request)
+                approved = confirmed_resume_relocations(
+                    current, proposed_relocations=relocations,
+                )
+                prepared = self._prepare_frozen_single_analysis(current.request, approved)
+            # All fallible decoding, relocation and QObject wiring precedes the
+            # durable continuation boundary. Launch uses these exact objects.
+            self._analysis_output_lease = lease
+            self._frozen_single_request = current.request
+            self._output_dir = output_dir
+            self._analysis_cancel_requested = False
+            self._stage_prepared_single_analysis(prepared)
+            self.run_button.setText("继续分析")
+            self.run_button.setEnabled(False)
+            self.stop_analysis_button.setEnabled(True)
+            self._set_resume_scientific_controls_locked(True)
             persist_confirmed_resume(
                 output_dir, current, proposed_relocations=relocations, lease=lease,
             )
@@ -12489,26 +12516,47 @@ class AnalysisPage(QWidget):
                 f"[ANALYSIS-RESUME] reusable checkpoint count: {len(current.checkpoint_evidence)}; "
                 f"pending operation count: {len(current.pending_work)}"
             )
+            stop_boundary_started = True
             clear_stop_request(output_dir, "analysis")
             self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
             confirm_resume_state(
                 output_dir, request_digest=digest, lease=lease, proof=current,
             )
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
-            self._analysis_output_lease = lease
-            self._frozen_single_request = read_frozen_request(output_dir)
-            self._output_dir = output_dir
-            self._analysis_cancel_requested = False
-            self.run_button.setText("继续分析")
-            self.run_button.setEnabled(False)
-            self.stop_analysis_button.setEnabled(True)
-            self._set_resume_scientific_controls_locked(True)
-            self._start_frozen_single_analysis()
+            self._launch_prepared_single_analysis(prepared)
         except Exception as exc:
+            started = prepared is not None and self._prepared_single_thread_started(prepared)
+            recovery_errors = []
+            if stop_boundary_started:
+                # A launch attempt is not a scientific failure. Recreate the
+                # cooperative stop before publishing cancellation. If start()
+                # raised after spawning, keep ownership until the real exit.
+                self._analysis_cancel_requested = True
+                try:
+                    legacy_request_stop(output_dir, scope="analysis", reason=f"Resume launch did not complete: {exc}")
+                except Exception as recovery_exc:
+                    recovery_errors.append(f"could not restore stop request: {recovery_exc}")
+                if not started:
+                    try:
+                        state = read_resume_state(output_dir)
+                        if state["state"] in {"preparing_environment", "running"}:
+                            transition_resume_state(
+                                output_dir, "cancelled", request_digest=digest, lease=lease,
+                            )
+                    except Exception as recovery_exc:
+                        recovery_errors.append(f"could not restore resumable state: {recovery_exc}")
+            if started:
+                # Existing worker callbacks own terminal state and lease release.
+                QMessageBox.warning(self, "无法继续分析", f"{exc}\n已请求安全停止，正在等待工作线程退出。" + "\n".join(recovery_errors))
+                return
+            if prepared is not None:
+                self._discard_prepared_single_analysis(prepared)
+            if self._analysis_output_lease is lease and lease is not None:
+                self._analysis_finished()
             if lease is not None:
                 lease.close()
             self._analysis_output_lease = None
-            QMessageBox.warning(self, "无法继续分析", str(exc))
+            QMessageBox.warning(self, "无法继续分析", str(exc) + ("\n" + "\n".join(recovery_errors) if recovery_errors else ""))
 
     def _run(self) -> None:
         if self._residue_dynamics_thread is not None:
@@ -12787,14 +12835,34 @@ class AnalysisPage(QWidget):
             self._frozen_single_request = None
             return
         output_dir = Path(request["output_dir"])
+        prepared = None
         try:
-            decoded = decode_frozen_request(read_frozen_request(output_dir))
             state = read_resume_state(output_dir)
+            prepared = self._prepare_frozen_single_analysis(
+                read_frozen_request(output_dir), state.get("approved_relocations", {}),
+            )
+            self._stage_prepared_single_analysis(prepared)
+            if state["state"] != "running":
+                transition_resume_state(
+                    output_dir, "running", request_digest=request["request_digest"],
+                    lease=self._analysis_output_lease,
+                )
+            self._launch_prepared_single_analysis(prepared)
+        except Exception as exc:
+            if prepared is not None and not self._prepared_single_thread_started(prepared):
+                self._discard_prepared_single_analysis(prepared)
+            self._on_single_freeze_failed(str(exc))
+
+    def _prepare_frozen_single_analysis(self, request, approved):
+        """Decode, relocate, construct and wire the existing worker without writes/start."""
+        output_dir = Path(request["output_dir"])
+        worker = thread = None
+        try:
+            decoded = decode_frozen_request(request)
             # Relocations are execution-only presentation state.  The frozen
             # request remains byte-for-byte immutable; rebuild domain inputs
             # with the approved paths before handing them to the existing
             # worker.
-            approved = state.get("approved_relocations", {})
             if approved:
                 input_values = decoded["inputs"]
                 updates = {}
@@ -12803,8 +12871,8 @@ class AnalysisPage(QWidget):
                 for raw_key, raw_path in approved.items():
                     try:
                         role, original = json.loads(raw_key)
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        continue
+                    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                        raise ValueError("invalid verified input relocation key") from exc
                     replacement = Path(raw_path)
                     relocation_map[original] = replacement
                     for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
@@ -12828,11 +12896,6 @@ class AnalysisPage(QWidget):
                                     request_updates[field_name] = relocation_map[str(value)]
                             if request_updates:
                                 decoded[request_key] = replace(domain_request, **request_updates)
-            if state["state"] != "running":
-                transition_resume_state(
-                    output_dir, "running", request_digest=request["request_digest"],
-                    lease=self._analysis_output_lease,
-                )
             worker = StandaloneAnalysisWorker(
                 decoded["inputs"], output_dir, decoded["selection"],
                 decoded["start_ns"], decoded["end_ns"], decoded["gmx"],
@@ -12847,33 +12910,66 @@ class AnalysisPage(QWidget):
                 aggregate_fingerprint=decoded["aggregate_fingerprint"],
             )
             thread = QThread(self)
-        except Exception as exc:
-            self._on_single_freeze_failed(str(exc))
-            return
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.started.connect(self._on_analysis_worker_started)
-        worker.progress.connect(self._on_progress)
-        worker.timing.connect(self._on_analysis_timing)
-        worker.finished.connect(self._on_done)
-        worker.failed.connect(self._on_failed)
-        worker.cancelled.connect(self._on_analysis_cancelled)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        worker.cancelled.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        worker.failed.connect(worker.deleteLater)
-        worker.cancelled.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._analysis_finished)
+            thread.started.connect(worker.run)
+            worker.started.connect(self._on_analysis_worker_started)
+            worker.progress.connect(self._on_progress)
+            worker.timing.connect(self._on_analysis_timing)
+            worker.finished.connect(self._on_done)
+            worker.failed.connect(self._on_failed)
+            worker.cancelled.connect(self._on_analysis_cancelled)
+            worker.finished.connect(thread.quit)
+            worker.failed.connect(thread.quit)
+            worker.cancelled.connect(thread.quit)
+            worker.finished.connect(worker.deleteLater)
+            worker.failed.connect(worker.deleteLater)
+            worker.cancelled.connect(worker.deleteLater)
+            thread.finished.connect(worker.deleteLater)
+            thread.finished.connect(thread.deleteLater)
+            thread.finished.connect(self._analysis_finished)
+            if worker.moveToThread(thread) is False:
+                raise RuntimeError("analysis worker could not move to its prepared thread")
+            return worker, thread
+        except Exception:
+            self._discard_prepared_single_analysis((worker, thread))
+            raise
+
+    @staticmethod
+    def _prepared_single_thread_started(prepared) -> bool:
+        thread = prepared[1]
+        return thread is not None and (thread.isRunning() or thread.isFinished())
+
+    def _discard_prepared_single_analysis(self, prepared) -> None:
+        """Dispose only objects whose thread never started (no concurrent events)."""
+        from shiboken6 import delete
+        worker, thread = prepared
+        if self._prepared_single_thread_started(prepared):
+            raise RuntimeError("cannot discard a started analysis thread")
+        # deleteLater cannot run on a thread which never entered its event loop.
+        if worker is not None:
+            delete(worker)
+        if thread is not None:
+            thread.deleteLater()
+        if self._thread is thread:
+            self._thread = None
+            self._analysis_worker = None
+
+    def _stage_prepared_single_analysis(self, prepared) -> None:
+        worker, thread = prepared
         self._thread = thread
         self._update_manual_comparison_button()
         # Keep a Python-side strong reference.  Without it PySide may collect
         # the worker before QThread emits started(), leaving the UI at 0%.
         self._analysis_worker = worker
+        self._analysis_worker_has_started = False
         self._update_vmd_buttons()
-        thread.start()
         QTimer.singleShot(5000, self._verify_analysis_worker_started)
+
+    @staticmethod
+    def _launch_prepared_single_analysis(prepared) -> None:
+        thread = prepared[1]
+        thread.start()
+        if not (thread.isRunning() or thread.isFinished()):
+            raise RuntimeError("analysis thread did not start; the saved analysis remains resumable")
 
     def _stop_analysis(self) -> None:
         if self._analysis_resume_io_thread is not None and self._thread is None:
@@ -13572,23 +13668,52 @@ class AnalysisPage(QWidget):
         residue_panel = getattr(self, "residue_focus_panel", None)
         if values.get("residue_request") is not None:
             from .residue_focus import ResidueFocusDraft
+            from .analysis_resume_worker import _decode_residue_request
+            import math
             raw = values["residue_request"]
             if not isinstance(raw, Mapping):
                 raise ValueError("frozen residue presentation state is invalid")
             restore = getattr(residue_panel, "restore_draft", None)
             if not callable(restore):
                 raise ValueError("residue controls are unavailable for frozen request restoration")
-            reference = raw.get("reference") or {}
-            if not isinstance(reference, Mapping):
-                raise ValueError("frozen residue reference is invalid")
-            mode = str(reference.get("mode", "first"))
-            value = reference.get("value")
-            if mode in {"frame", "time_ns"} and value is None:
-                raise ValueError(f"frozen residue reference {mode} has no value")
-            if mode == "frame" and (not isinstance(value, (int, float)) or int(value) != value):
-                raise ValueError("frozen residue reference frame is not an integer")
+            reference = raw.get("reference")
+            if not isinstance(reference, Mapping) or set(reference) != {"mode", "value"}:
+                raise ValueError("frozen residue reference must contain exactly mode and value; reload the original request")
+            mode, value = reference["mode"], reference["value"]
+            if mode not in ("first", "frame", "time_ns"):
+                raise ValueError(f"frozen residue reference mode {mode!r} is unsupported")
+            if mode == "first":
+                if value is not None:
+                    raise ValueError("frozen residue reference first requires a null value; refusing to discard the saved value")
+            elif (isinstance(value, bool) or not isinstance(value, (int, float))
+                  or not math.isfinite(value) or value < 0):
+                raise ValueError(f"frozen residue reference {mode} requires a finite non-negative number")
+            elif mode == "frame" and (value < 1 or int(value) != value):
+                raise ValueError("frozen residue reference frame requires a positive integer")
+            if not isinstance(raw.get("catalog"), Mapping):
+                raise ValueError("frozen residue catalog is missing; reload the original request")
+            try:
+                residue = _decode_residue_request(raw)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "frozen residue catalog data is malformed; reload the original request"
+                ) from exc
+            if _analysis_request_json(residue.catalog) != raw["catalog"]:
+                raise ValueError("frozen residue catalog cannot be restored exactly by this version")
+            if _analysis_request_json(residue.topology_fingerprint) != raw.get("topology_fingerprint"):
+                raise ValueError("frozen residue catalog fingerprint cannot be restored exactly")
+            keys = raw.get("selected_keys")
+            if (not isinstance(keys, (list, tuple)) or not all(isinstance(key, str) for key in keys)
+                    or len(set(keys)) != len(keys)):
+                raise ValueError("frozen residue selection must contain unique catalog keys")
+            # Keys are local ordinals, not residue identity. Always replace the
+            # page's catalog with the complete immutable catalog before selection.
+            residue_panel.set_catalog(residue.catalog)
+            self._residue_catalog = residue.catalog
+            self._residue_catalog_fingerprint = residue.topology_fingerprint
+            self._residue_catalog_topology = residue.topology
             draft = ResidueFocusDraft(
-                table_checked_keys=tuple(sorted(raw.get("selected_keys", ()))),
+                table_checked_keys=tuple(sorted(keys)),
                 manual_expression="",
                 reference_mode=mode,
                 reference_frame=int(value) if mode == "frame" and value is not None else 1,
@@ -13597,10 +13722,18 @@ class AnalysisPage(QWidget):
             )
             missing = restore(draft)
             if missing:
-                raise ValueError(f"frozen residue keys are absent from the loaded catalog: {', '.join(missing)}")
+                raise ValueError(f"frozen residue keys are absent from the frozen catalog: {', '.join(missing)}")
             restored = residue_panel.export_draft()
             if restored != draft:
                 raise ValueError("frozen residue reference or selection cannot be represented by this panel")
+            expected_entries = tuple(sorted(
+                (entry for entry in residue.catalog.entries if entry.key in keys),
+                key=lambda entry: entry.residue_index,
+            ))
+            snapshot = residue_panel.snapshot()
+            if (residue_panel.catalog != residue.catalog or snapshot.entries != expected_entries
+                    or snapshot.reference != residue.reference):
+                raise ValueError("frozen residue catalog identity or reference was not restored exactly")
 
     def _write_analysis_failure_log(self, detail: str) -> Path | None:
         output_dir = getattr(self, "_output_dir", None)

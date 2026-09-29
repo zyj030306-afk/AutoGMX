@@ -1,6 +1,6 @@
 """Confirmed analysis resume ordering and immutable-request regressions."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import time
 
@@ -211,27 +211,44 @@ def test_legacy_partial_publication_is_fail_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(resume, "write_resume_state", original_write)
 
 
-@pytest.mark.parametrize("mode,value", [("frame", 17), ("time_ns", 2.75)])
-def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, mode, value):
-    from selected_residue_v0601_helpers import make_analysis_page, make_catalog
+@pytest.mark.parametrize("mode,value", [("first", None), ("frame", 17), ("time_ns", 2.75)])
+def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, tmp_path, mode, value):
+    from selected_residue_v0601_helpers import make_analysis_page, make_catalog, make_workflow_request
+    from app.gui.main_window import _analysis_request_json
+    from analysis.residue_dynamics import ReferenceFrameRequest
     page = make_analysis_page(monkeypatch)
-    page.residue_focus_panel.set_catalog(make_catalog())
+    original_catalog = make_catalog()
+    # Same keys, different scientific and displayed identity in the current page.
+    other_catalog = replace(original_catalog, entries=tuple(
+        replace(entry, resname="TYR", resid=101 + index, chain_label="Z",
+                atom_indices=tuple(atom + 100 for atom in entry.atom_indices))
+        for index, entry in enumerate(original_catalog.entries)
+    ))
+    page.residue_focus_panel.set_catalog(other_catalog)
+    residue = make_workflow_request(
+        tmp_path, selected_keys=("residue:0", "residue:1"),
+        reference=ReferenceFrameRequest(mode, value), analyze_interactions=True,
+    )
     frozen = {"request": {
         "start_ns": 1.5, "end_ns": 4.0, "end_enabled": True,
         "max_analysis_frames": 500, "analysis_cpu_threads": 3,
         "animation_max_frames": 100, "animation_fps": 24,
         "generate_complex_only": True, "multimer_mode": True,
         "report_language": "zh", "rmsd_reference_mode": "tpr",
-        "residue_request": {"selected_keys": ["residue:0", "residue:1"],
-                            "reference": {"mode": mode, "value": value},
-                            "analyze_interactions": True},
+        "residue_request": _analysis_request_json(residue),
     }}
     try:
         page._restore_frozen_request_controls(frozen)
         draft = page.residue_focus_panel.export_draft()
         assert draft.table_checked_keys == ("residue:0", "residue:1")
         assert draft.reference_mode == mode
-        assert (draft.reference_frame if mode == "frame" else draft.reference_time_ns) == value
+        if mode != "first":
+            assert (draft.reference_frame if mode == "frame" else draft.reference_time_ns) == value
+        assert page.residue_focus_panel.catalog == original_catalog
+        assert page.residue_focus_panel.snapshot().entries == original_catalog.entries
+        assert page.residue_focus_panel.snapshot().reference == residue.reference
+        assert page._residue_catalog == original_catalog
+        assert page._residue_catalog_fingerprint == residue.topology_fingerprint
         assert draft.analyze_interactions
         assert page.report_language.currentData() == "zh"
         assert page.rmsd_reference_mode.currentData() == "tpr"
@@ -240,24 +257,45 @@ def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, mode, 
         page.deleteLater()
 
 
-def test_real_frozen_restore_rejects_missing_catalog_key_and_language(monkeypatch):
-    from selected_residue_v0601_helpers import make_analysis_page, make_catalog
+def test_real_frozen_restore_rejects_missing_catalog_key_and_language(monkeypatch, tmp_path):
+    from selected_residue_v0601_helpers import make_analysis_page, make_workflow_request
+    from app.gui.main_window import _analysis_request_json
     page = make_analysis_page(monkeypatch)
+    raw = _analysis_request_json(make_workflow_request(tmp_path))
     try:
-        with pytest.raises(RuntimeError, match="catalog"):
+        with pytest.raises(ValueError, match="catalog"):
             page._restore_frozen_request_controls({"request": {
-                "residue_request": {"selected_keys": ["residue:1"]},
+                "residue_request": {**raw, "catalog": None},
             }})
-        page.residue_focus_panel.set_catalog(make_catalog())
-        with pytest.raises(ValueError, match="absent from the loaded catalog"):
+        with pytest.raises(ValueError, match="absent from the frozen catalog"):
             page._restore_frozen_request_controls({"request": {
-                "residue_request": {"selected_keys": ["missing:key"]},
+                "residue_request": {**raw, "selected_keys": ["missing:key"]},
             }})
         count = page.report_language.count()
         with pytest.raises(ValueError, match="report_language.*unsupported"):
             page._restore_frozen_request_controls({"request": {"report_language": "en"}})
         assert page.report_language.count() == count
         assert page.report_language.currentData() == "zh"
+    finally:
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("reference", [
+    {"mode": "first", "value": 1}, {"mode": "first", "value": 0},
+    {"mode": "first", "value": False}, {"mode": "first", "value": "ignored"},
+    {"mode": "other", "value": None}, {"mode": "frame", "value": True},
+    {"mode": "frame", "value": 1.5}, {"mode": "time_ns", "value": "2.75"},
+    {"mode": "time_ns", "value": float("inf")}, {}, None, [],
+])
+def test_real_frozen_residue_reference_refuses_normalization(monkeypatch, tmp_path, reference):
+    from selected_residue_v0601_helpers import make_analysis_page, make_workflow_request
+    from app.gui.main_window import _analysis_request_json
+    page = make_analysis_page(monkeypatch)
+    raw = _analysis_request_json(make_workflow_request(tmp_path))
+    raw["reference"] = reference
+    try:
+        with pytest.raises(ValueError, match="frozen residue reference"):
+            page._restore_frozen_request_controls({"request": {"residue_request": raw}})
     finally:
         page.deleteLater()
 
@@ -406,4 +444,62 @@ def test_restore_failure_preserves_running_boundary_and_stop_marker(monkeypatch,
         assert marker.read_bytes() == before_marker
         assert page._thread is None
     finally:
+        page.deleteLater()
+
+
+@pytest.mark.parametrize("failure", ["decode", "worker", "thread", "thread_start", "thread_start_noop"])
+def test_resume_setup_failure_keeps_stop_and_resumable_state(monkeypatch, tmp_path, failure):
+    from selected_residue_v0601_helpers import make_analysis_page
+    from app.gui import main_window as gui
+
+    root, request, _ = _fixture(tmp_path)
+    marker = request_stop(root, scope="analysis", reason="prior stop")
+    before_state = (root / "state.json").read_bytes()
+    before_marker = marker.read_bytes()
+    before_request = (root / "request.json").read_bytes()
+    page = make_analysis_page(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: warnings.append(args[-1]))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"injected {failure} failure")
+
+    original_thread = gui.QThread
+    if failure == "decode":
+        monkeypatch.setattr(gui, "decode_frozen_request", fail)
+    elif failure == "worker":
+        monkeypatch.setattr(gui, "StandaloneAnalysisWorker", fail)
+    elif failure == "thread":
+        monkeypatch.setattr(gui, "QThread", fail)
+    else:
+        class UnstartedThread(original_thread):
+            def start(self):
+                if failure == "thread_start":
+                    fail()
+        monkeypatch.setattr(gui, "QThread", UnstartedThread)
+    try:
+        page._on_resume_preview_action("resume", resume.inspect_resume(root), {})
+        assert warnings
+        assert stop_requested(marker), "resume setup must never consume the user's safe stop"
+        assert resume.read_resume_state(root)["state"] == "cancelled"
+        assert resume.inspect_resume(root).status is resume.ResumeStatus.RESUMABLE_EXACT
+        assert (root / "request.json").read_bytes() == before_request
+        if failure in {"decode", "worker", "thread"}:
+            assert (root / "state.json").read_bytes() == before_state
+            assert marker.read_bytes() == before_marker
+        else:
+            assert [entry["state"] for entry in resume.read_resume_state(root)["history"]][-2:] == [
+                "running", "cancelled",
+            ]
+        assert page._thread is None
+        assert page._analysis_worker is None
+        assert page._analysis_output_lease is None
+        assert not getattr(page, "_resume_scientific_controls_locked", False)
+        assert page.run_button.isEnabled()
+        with resume.acquire_output_lease(root, request["request_digest"]):
+            pass
+    finally:
+        if page._analysis_output_lease is not None:
+            page._analysis_output_lease.close()
         page.deleteLater()
