@@ -359,7 +359,7 @@ def test_gui_source_wires_auto_step_without_reintroducing_thread_bug() -> None:
     )
     startup = source[startup_start:startup_end]
 
-    assert "self.vmd_frame_step = QSpinBox()" in source
+    assert "self.vmd_frame_step = WheelSafeSpinBox()" in source
     assert "self.vmd_frame_step.setRange(0, 10000)" in source
     assert 'self.vmd_frame_step.setSpecialValueText("自动（推荐）")' in source
     assert "self.vmd_frame_step.setEnabled(not busy)" in source

@@ -248,10 +248,17 @@ class RunProvenance:
             raise ValueError(f"Unsupported run provenance schema version: {self.schema_version}")
         for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory"):
             value = getattr(self, name)
+            if value is None and name != "input_structure":
+                raise ValueError(f"{name} provenance is required")
             if value is not None and not isinstance(value, FileProvenance):
                 if not isinstance(value, Mapping):
                     raise TypeError(f"{name} must be FileProvenance or a mapping")
                 object.__setattr__(self, name, FileProvenance.from_dict(value))
+        if self.schema_version == 1 and any(
+            record is not None and record.path_scope != "root"
+            for record in (self.input_structure, self.tpr, self.source_trajectory, self.analysis_trajectory)
+        ):
+            raise ValueError("Schema-1 run provenance cannot contain external input scope")
         if self.analysis_trajectory.path_scope != "root":
             raise ValueError("analysis_trajectory provenance must be root-scoped")
 

@@ -2821,10 +2821,9 @@ def run_standalone_analysis(
         "aggregate_group": aggregate_group,
     }
     provenance = build_run_provenance(
-        # Inputs commonly live beside (rather than inside) the output tree.
-        # Use their common parent solely for path normalization; manifests and
-        # artifacts remain rooted at output_dir and contain no absolute paths.
-        root=output_dir.parent, project_id=output_dir.name,
+        # The output directory is the generated-artifact containment root.
+        # Input roles may independently carry explicit external-input scope.
+        root=output_dir, project_id=output_dir.name,
         workflow_version=__version__, analysis_version=__version__,
         tpr=Path(inputs.topology),
         source_trajectory=Path(inputs.trajectory or coordinates),

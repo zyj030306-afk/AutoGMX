@@ -100,3 +100,21 @@ source call sites were inspected in `analysis/provenance.py`,
 and `app/gui/main_window.py`.  At audit time, `git diff --` for those source
 files was empty and `git diff --check` was clean; this audit changes no
 production behavior.
+
+## Post-repair implementation disposition
+
+The source repair now scopes the standalone publication root to `output_dir`.
+Run provenance schema 2 records `input_structure`, `tpr`, and
+`source_trajectory` as `external_input` when they resolve outside that root;
+the records contain exact SHA-256 and byte size plus a sanitized basename hint,
+not an absolute path. `analysis_trajectory` remains root-scoped. The trusted
+publication loader accepts run-provenance schemas 1 and 2, validates the
+nested provenance model, and continues requiring results snapshots to remain
+schema 1. Schema-1 file records without a scope continue to mean `root`.
+
+`normalize_relative_path`, artifact-manifest path validation, the artifact
+manifest schema, pipeline root selection, `build_run_id`, and scientific
+algorithms are unchanged. The final release-gate results and any remaining
+limitations are recorded in `COMPARISON_PROVENANCE_V16_REPORT.md` after the
+test and compilation gates complete; the archive still cannot establish
+source input hashes or a real Windows/GROMACS replay.

@@ -488,10 +488,15 @@ def _verified_publication(root, manifest=None):
         payload = _json(path)
         if (payload['run_id'], payload['execution_id']) != (manifest.run_id, manifest.execution_id):
             raise ValueError('Publication snapshot lineage mismatch')
-        if payload['schema_version'] != 1:
+        supported_versions = {1, 2} if relative == manifest.run_manifest_relative_path else {1}
+        if payload['schema_version'] not in supported_versions:
             raise ValueError('Unsupported snapshot schema')
         payloads.append(payload)
     run, results = payloads
+    # New run provenance (schema 2) adds explicit role scopes.  Validate the
+    # nested records before using their hashes for scientific run identity;
+    # schema-1 records without scopes remain root-scoped via the legacy reader.
+    RunProvenance.from_dict(run)
     computed_run = build_run_id(tpr_sha256=run['tpr']['sha256'],
         source_trajectory_sha256=run['source_trajectory']['sha256'],
         analysis_trajectory_sha256=run['analysis_trajectory']['sha256'],

@@ -219,7 +219,7 @@ def _release_python_sources(root: Path):
     excluded = {
         "build", "dist", ".build-venv-exe", ".test-venv", ".audit-venv", "vendor",
         "tests", ".git", "__pycache__", ".pytest_cache",
-        ".autogmx_preview_sessions",
+        ".autogmx_preview_sessions", ".superpowers",
     }
     scratch_prefixes = (
         ".pytest", "pytest-tmp-", ".test-", ".task", ".tmp", ".review",
@@ -242,10 +242,13 @@ def _release_python_sources(root: Path):
 def test_source_scan_skips_ignored_workspaces_but_keeps_active_source(tmp_path: Path) -> None:
     active = tmp_path / "analysis" / "active.py"
     ignored = tmp_path / ".pytest-old" / "stale.py"
+    tool_scratch = tmp_path / ".superpowers" / "sdd" / "run" / "stale.py"
     active.parent.mkdir()
     ignored.parent.mkdir()
+    tool_scratch.parent.mkdir(parents=True)
     active.write_text("pass\n", encoding="utf-8")
     ignored.write_text("import imp\n", encoding="utf-8")
+    tool_scratch.write_text("import imp\n", encoding="utf-8")
     assert list(_release_python_sources(tmp_path)) == [active]
 
 

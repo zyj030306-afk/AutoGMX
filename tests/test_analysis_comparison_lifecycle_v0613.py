@@ -86,6 +86,12 @@ def lifecycle(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main_window, "QThread", make_thread)
     monkeypatch.setattr(main_window, "ComparisonWorker", make_worker)
+    # This fixture exercises thread replacement/teardown, not durable-request
+    # trust restoration.  Cross-tree integration tests cover the real trust gate.
+    monkeypatch.setattr(
+        main_window, "restore_comparison_request",
+        lambda *_args, **_kwargs: SimpleNamespace(state="runnable", request=None, message=""),
+    )
     page.comparison_panel.auto_compare_checkbox.setChecked(True)
     request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
     page._start_comparison(request, {"old": object()})

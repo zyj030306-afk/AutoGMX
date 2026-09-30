@@ -94,6 +94,8 @@ def test_external_input_identity_is_content_based_and_legacy_records_default_to_
     })
     assert legacy_run.schema_version == 1
     assert legacy_run.tpr.path_scope == "root"
+    with pytest.raises(ValueError, match="Schema-1.*external input scope"):
+        RunProvenance.from_dict({**first.to_dict(), "schema_version": 1})
 
 
 def test_external_inputs_fail_closed_when_missing_or_changed_while_hashing(tmp_path, monkeypatch):

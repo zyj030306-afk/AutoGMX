@@ -698,13 +698,15 @@ def test_standalone_multimer_mode_reaches_index_and_preprocessor(
         output.mkdir(parents=True, exist_ok=True)
         clustered = output / "md_cluster.xtc"
         clustered.write_bytes(inputs.trajectory.read_bytes())
+        fitted = output / "md_fitted.xtc"
+        fitted.write_bytes(inputs.trajectory.read_bytes())
         geometry_hash = hashlib.sha256(inputs.trajectory.read_bytes()).hexdigest()
         result = {
-            "fitted": inputs.trajectory,
-            "geometry": inputs.trajectory,
+            "fitted": fitted,
+            "geometry": fitted,
             "geometry_reference": inputs.coordinates,
             "trajectory_roles": {"geometry": {
-                "role": "geometry", "path": str(inputs.trajectory.resolve()),
+                "role": "geometry", "path": str(fitted.resolve()),
                 "sha256": geometry_hash,
             }, "aligned": {}},
             "reference": inputs.coordinates,
@@ -722,7 +724,7 @@ def test_standalone_multimer_mode_reaches_index_and_preprocessor(
         standalone_module,
         "prepare_heavy_analysis_trajectory",
         lambda *_a, **_k: {
-            "trajectory": inputs.trajectory,
+            "trajectory": tmp_path / "out" / "processed" / "md_fitted.xtc",
             "frame_stride": 1,
             "estimated_output_frames": 1,
             "shared": False,

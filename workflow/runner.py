@@ -607,10 +607,6 @@ class CommandRunner:
                 False, None, None, ("expected_outputs_required",),
             ), None
 
-        candidates = (checkpoint_path, *(
-            path for path in self.command_checkpoints.glob("*.json")
-            if path != checkpoint_path
-        ))
         current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
         if any(
             item.get("missing") or int(item.get("size", 0)) <= 0
@@ -621,27 +617,43 @@ class CommandRunner:
             ), None
         portable_current = self._portable_command_identity(checkpoint_identity)
         rejection_reasons: list[str] = []
-        for candidate in candidates:
+
+        def matching_checkpoint(candidate: Path) -> Mapping[str, object] | None:
             if not candidate.is_file():
-                continue
+                return None
             try:
                 checkpoint = json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, ValueError, json.JSONDecodeError):
                 rejection_reasons.append("checkpoint_unreadable")
-                continue
+                return None
             if not isinstance(checkpoint, Mapping):
                 rejection_reasons.append("checkpoint_not_an_object")
-                continue
+                return None
             if self._portable_command_identity(checkpoint.get("identity")) != portable_current:
                 rejection_reasons.append("checkpoint_identity_mismatch")
-                continue
+                return None
             recorded = checkpoint.get("output_fingerprints")
             if recorded != current_outputs and not _same_output_content(recorded, current_outputs):
                 rejection_reasons.append("checkpoint_output_fingerprint_mismatch")
-                continue
+                return None
+            return checkpoint
+
+        # The exact content-addressed checkpoint is the normal case.  Avoid a
+        # directory scan unless it is absent or stale; history search exists
+        # only for verified cross-version migration.
+        checkpoint = matching_checkpoint(checkpoint_path)
+        if checkpoint is not None:
             return CheckpointInspection(
-                True, checkpoint_path.stem, candidate, (),
+                True, checkpoint_path.stem, checkpoint_path, (),
             ), checkpoint
+        for candidate in self.command_checkpoints.glob("*.json"):
+            if candidate == checkpoint_path:
+                continue
+            checkpoint = matching_checkpoint(candidate)
+            if checkpoint is not None:
+                return CheckpointInspection(
+                    True, checkpoint_path.stem, candidate, (),
+                ), checkpoint
         if not rejection_reasons:
             rejection_reasons.append("checkpoint_not_found")
         return CheckpointInspection(
@@ -1113,6 +1125,37 @@ class CommandRunner:
                     resume_notice = "[AutoGMX] 已从命令断点复用已验证输出。"
                     if not diagnostics_available:
                         resume_notice += "\n[AutoGMX] COMMAND_DIAGNOSTICS_UNAVAILABLE"
+                    recorded_identity = checkpoint.get("identity")
+                    recorded_version = (
+                        recorded_identity.get("autogmx_version")
+                        if isinstance(recorded_identity, Mapping) else None
+                    )
+                    current_version = checkpoint_identity.get("autogmx_version")
+                    if (
+                        checkpoint_path is not None
+                        and checkpoint_identity is not None
+                        and inspection.source_path is not None
+                        and inspection.source_path != checkpoint_path
+                        and isinstance(recorded_version, str)
+                        and isinstance(current_version, str)
+                        and recorded_version != current_version
+                    ):
+                        # Preserve same-version legacy markers byte-for-byte;
+                        # only an actual version transition creates a new
+                        # content-addressed marker for the current version.
+                        migrated_checkpoint: dict[str, object] = {
+                            "schema_version": 2,
+                            "completed_utc": checkpoint.get("completed_utc")
+                            or datetime.now(timezone.utc).isoformat(),
+                            "identity": checkpoint_identity,
+                            "output_fingerprints": current_outputs,
+                            "migrated_from": str(inspection.source_path),
+                        }
+                        for field in ("stdout", "stderr"):
+                            value = checkpoint.get(field)
+                            if isinstance(value, str):
+                                migrated_checkpoint[field] = value
+                        self._write_json_atomic(checkpoint_path, migrated_checkpoint)
                     result = CommandResult(
                         argv, 0, f"{resume_notice}\n{original_stdout}", original_stderr, cwd,
                         diagnostics_available=diagnostics_available,
