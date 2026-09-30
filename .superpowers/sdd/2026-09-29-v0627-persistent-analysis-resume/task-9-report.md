@@ -80,3 +80,22 @@ $env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider tests/tes
 ```
 
 The six warnings are the pre-existing MDAnalysis XTC reader finalizer warning in persistent-resume fixtures.
+
+## Round 3 relocated confirmation regression
+
+Added an end-to-end confirmed-resume regression with a selected-residue request:
+
+- freezes the original TPR identity, copies it to a relocated pathname, then removes the historical TPR;
+- runs the actual `_on_resume_preview_action` confirmation path with the verified relocation;
+- asserts the GUI restoration argument and `StandaloneAnalysisWorker` `residue_request` are the **same object**, including the same reconstructed catalog instance;
+- asserts the effective topology is the relocated verified path.
+
+Command and complete result:
+
+```text
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider tests/test_analysis_resume_confirmation_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_requests_v0627.py --basetemp .test-tmp-r3d -q
+..................................................                       [100%]
+50 passed, 6 warnings in 23.86s
+```
+
+Warnings remain the existing MDAnalysis XTC reader finalizer warning in persistent-resume fixtures.

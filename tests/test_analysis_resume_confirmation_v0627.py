@@ -416,6 +416,74 @@ def test_two_real_confirmed_resume_cycles_and_production_order(monkeypatch, tmp_
         page.deleteLater()
 
 
+def test_relocated_selected_residue_confirmation_shares_verified_request_with_gui_and_worker(
+    monkeypatch, tmp_path, keep_qapplication_alive,
+):
+    """A missing historical TPR must never be reopened after relocation."""
+    import hashlib
+    from PySide6.QtCore import QObject, Signal, Slot
+    from selected_residue_v0601_helpers import make_analysis_page, make_catalog
+    from app.gui import main_window as gui
+    from analysis.resume import selected_residue_request_json
+    from analysis.residue_dynamics import ReferenceFrameRequest
+    from analysis.residue_workflow import SelectedResidueWorkflowRequest
+
+    root, request, original = _fixture(tmp_path)
+    moved = tmp_path / "relocated.tpr"
+    moved.write_bytes(original.read_bytes())
+    fingerprint = (str(original.resolve()), original.stat().st_size,
+                   hashlib.sha256(original.read_bytes()).hexdigest())
+    selected = SelectedResidueWorkflowRequest(
+        topology=original, trajectory=tmp_path / "a.xtc", coordinates=None,
+        ligand_resnames=(), catalog=make_catalog(), selected_keys=("residue:1",),
+        reference=ReferenceFrameRequest(), topology_fingerprint=fingerprint,
+        active_vmd_pid=None, active_vmd_mode=None, active_vmd_signature=None,
+        active_vmd_manifest=None, active_vmd_topology_fingerprint=None,
+        output_dir=root / "selected_residues", gmx="gmx", multimer_mode=False,
+        detected_protein_chain_count=1, multimer_detection_source="test",
+        metrics=("rmsd",), start_ns=0.0, end_ns=None, max_analysis_frames=10,
+        analyze_interactions=False,
+    )
+    request["request"]["residue_request"] = selected_residue_request_json(selected)
+    request["request_digest"] = resume.canonical_request_digest(request)
+    # This fixture initially froze a request without the selected-residue
+    # extension; replace only its test-owned immutable bundle before setup.
+    (root / "request.json").unlink()
+    (root / "state.json").unlink()
+    (root / ".analysis_cache" / "resume" / "owner.json").unlink()
+    resume.write_frozen_request(root, request)
+    with resume.acquire_output_lease(root, request["request_digest"]) as lease:
+        resume.write_resume_state(root, resume.initial_resume_state(request), lease=lease)
+        resume.transition_resume_state(root, "preparing_environment", request_digest=request["request_digest"], lease=lease)
+        resume.transition_resume_state(root, "running", request_digest=request["request_digest"], lease=lease)
+        resume.transition_resume_state(root, "cancelled", request_digest=request["request_digest"], lease=lease)
+    original.unlink()
+    relocation_key = resume.input_relocation_key(resume.InputIdentity(**request["inputs"][0]))
+    inspection = resume.inspect_resume(root, proposed_relocations={relocation_key: moved})
+    assert inspection.status is resume.ResumeStatus.RESUMABLE_RELOCATED_INPUTS
+    page, captured = make_analysis_page(monkeypatch), {}
+    monkeypatch.setattr("analysis.residue_selection.build_residue_catalog", lambda _path: make_catalog())
+    monkeypatch.setattr(page, "_restore_frozen_request_controls", lambda _request, **kwargs: captured.setdefault("gui", kwargs["verified_residue"]))
+
+    class Worker(QObject):
+        started = Signal(); progress = Signal(str, float); timing = Signal(object)
+        finished = Signal(object); failed = Signal(str); cancelled = Signal(str)
+        def __init__(self, *args, **kwargs):
+            super().__init__(); captured["worker"] = kwargs["residue_request"]
+        @Slot()
+        def run(self): self.cancelled.emit("done")
+    monkeypatch.setattr(gui, "StandaloneAnalysisWorker", Worker)
+    try:
+        page._on_resume_preview_action("resume", inspection, {relocation_key: moved})
+        _wait_for_qt(keep_qapplication_alive, lambda: "worker" in captured)
+        assert captured["gui"] is captured["worker"]
+        assert captured["worker"].topology == moved.resolve()
+        assert captured["worker"].catalog is captured["gui"].catalog
+    finally:
+        if page._analysis_output_lease is not None: page._analysis_output_lease.close()
+        page.deleteLater()
+
+
 def test_restore_failure_preserves_running_boundary_and_stop_marker(monkeypatch, tmp_path):
     from selected_residue_v0601_helpers import make_analysis_page
     from app.gui import main_window as gui
