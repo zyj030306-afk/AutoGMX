@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunProvenance v2",
+  "description": "run_id retains the v1 content-based identity contract. File path scope and logical hints are trace metadata only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "project_id", "workflow_version", "analysis_version", "input_structure", "tpr", "source_trajectory", "analysis_trajectory", "system_atom_count", "trajectory_frames", "start_ps", "end_ps", "object_registry_digest", "execution_id", "generation_timestamp"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "run_id": {"$ref": "#/$defs/sha256"},
+    "project_id": {"type": "string"},
+    "workflow_version": {"type": "string"},
+    "analysis_version": {"type": "string"},
+    "input_structure": {"anyOf": [{"$ref": "#/$defs/file"}, {"type": "null"}]},
+    "tpr": {"$ref": "#/$defs/file"},
+    "source_trajectory": {"$ref": "#/$defs/file"},
+    "analysis_trajectory": {"$ref": "#/$defs/root_file"},
+    "system_atom_count": {"type": "integer", "minimum": 0},
+    "trajectory_frames": {"type": ["integer", "null"], "minimum": 0},
+    "start_ps": {"type": ["number", "null"]},
+    "end_ps": {"type": ["number", "null"]},
+    "object_registry_digest": {"$ref": "#/$defs/sha256"},
+    "execution_id": {"type": "string"},
+    "generation_timestamp": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "metadata": {
+      "type": "object",
+      "required": ["path_scope", "sha256", "size"],
+      "properties": {
+        "path_scope": {"type": "string"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 0}
+      }
+    },
+    "root_file": {
+      "allOf": [{"$ref": "#/$defs/metadata"}],
+      "additionalProperties": false,
+      "required": ["path_scope", "relative_path", "sha256", "size"],
+      "properties": {
+        "path_scope": {"const": "root"},
+        "relative_path": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(?:/|$)).+$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 0}
+      }
+    },
+    "external_file": {
+      "allOf": [{"$ref": "#/$defs/metadata"}],
+      "additionalProperties": false,
+      "required": ["path_scope", "logical_path", "sha256", "size"],
+      "properties": {
+        "path_scope": {"const": "external_input"},
+        "logical_path": {"type": "string", "minLength": 1, "pattern": "^(?![A-Za-z]:)(?!\\.{1,2}$)[^/\\\\:\\x00-\\x1f]+$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "size": {"type": "integer", "minimum": 0}
+      }
+    },
+    "file": {"oneOf": [{"$ref": "#/$defs/root_file"}, {"$ref": "#/$defs/external_file"}]}
+  }
+}

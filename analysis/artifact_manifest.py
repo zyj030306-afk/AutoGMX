@@ -436,7 +436,7 @@ def _publish_locked(root, directory, provenance, artifacts, results, state, *, a
     prefix = f'manifest/history/{provenance.execution_id}/revision-{revision:04d}'
     run_path = _safe_path(root, prefix + '.run-manifest.json')
     results_path = _safe_path(root, prefix + '.results.json')
-    run_payload = asdict(provenance)
+    run_payload = provenance.to_dict()
     ordered_results = sorted(
         results,
         key=lambda item: (str(item.get('analysis_id', '')), str(item.get('object_id', ''))),

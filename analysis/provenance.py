@@ -1,11 +1,12 @@
 """Deterministic, Qt-free run identity and full-file input provenance."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 from uuid import uuid4
 
 from analysis.result_model import freeze_json, thaw_json
@@ -171,9 +172,56 @@ def build_run_id(*, identity_schema_version: int = 1, tpr_sha256: str,
 
 @dataclass(frozen=True)
 class FileProvenance:
-    relative_path: str
+    """A file identity plus a safe, role-scoped location hint.
+
+    The original three positional fields remain in their historical order so
+    schema-1 callers can still construct root-scoped records directly.
+    """
+
+    relative_path: str | None
     sha256: str
     size: int
+    path_scope: str = "root"
+    logical_path: str | None = None
+
+    def __post_init__(self):
+        if self.path_scope not in {"root", "external_input"}:
+            raise ValueError(f"Unknown file provenance path scope: {self.path_scope}")
+        if not isinstance(self.sha256, str) or re.fullmatch(r"[0-9a-f]{64}", self.sha256) is None:
+            raise ValueError("File provenance sha256 must be a lowercase SHA-256 digest")
+        if type(self.size) is not int or self.size < 0:
+            raise ValueError("File provenance size must be a non-negative integer")
+        if self.path_scope == "root":
+            if not isinstance(self.relative_path, str) or not self.relative_path:
+                raise ValueError("Root-scoped provenance requires a relative_path")
+            _validate_safe_relative_path(self.relative_path)
+            if self.logical_path is not None:
+                raise ValueError("Root-scoped provenance cannot carry logical_path")
+        else:
+            if self.relative_path is not None:
+                raise ValueError("External input provenance cannot carry relative_path")
+            _validate_logical_basename(self.logical_path)
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> "FileProvenance":
+        """Read schema-1 records as root-scoped and reject unknown scopes."""
+        data = dict(value)
+        data.setdefault("path_scope", "root")
+        data.setdefault("relative_path", None)
+        data.setdefault("logical_path", None)
+        return cls(**data)
+
+    def to_dict(self) -> dict[str, object]:
+        value: dict[str, object] = {
+            "path_scope": self.path_scope,
+            "sha256": self.sha256,
+            "size": self.size,
+        }
+        if self.path_scope == "root":
+            value["relative_path"] = self.relative_path
+        else:
+            value["logical_path"] = self.logical_path
+        return value
 
 
 @dataclass(frozen=True)
@@ -195,6 +243,43 @@ class RunProvenance:
     execution_id: str
     generation_timestamp: str
 
+    def __post_init__(self):
+        if self.schema_version not in {1, 2}:
+            raise ValueError(f"Unsupported run provenance schema version: {self.schema_version}")
+        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, FileProvenance):
+                if not isinstance(value, Mapping):
+                    raise TypeError(f"{name} must be FileProvenance or a mapping")
+                object.__setattr__(self, name, FileProvenance.from_dict(value))
+        if self.analysis_trajectory.path_scope != "root":
+            raise ValueError("analysis_trajectory provenance must be root-scoped")
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> "RunProvenance":
+        return cls(**dict(value))
+
+    def to_dict(self) -> dict[str, object]:
+        value = {field.name: getattr(self, field.name) for field in fields(self)}
+        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory"):
+            record = value[name]
+            value[name] = None if record is None else record.to_dict()
+        return value
+
+
+def _validate_safe_relative_path(value: str) -> None:
+    parts = value.split("/")
+    if (value.startswith("/") or "\\" in value or ":" in value
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError(f"Unsafe root-relative provenance path: {value}")
+
+
+def _validate_logical_basename(value: object) -> None:
+    if (not isinstance(value, str) or not value or value in {".", ".."}
+            or "/" in value or "\\" in value or ":" in value
+            or any(ord(char) < 32 for char in value)):
+        raise ValueError("External input logical_path must be a sanitized basename")
+
 
 def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
                          analysis_version: str, tpr: Path, source_trajectory: Path,
@@ -211,15 +296,37 @@ def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
     """
     root = Path(root).resolve()
 
-    def file_provenance(path: Path) -> FileProvenance:
-        relative = normalize_relative_path(root, path)
+    def file_provenance(path: Path, *, allow_external: bool) -> FileProvenance:
+        path = Path(path)
+        resolved = (path if path.is_absolute() else root / path).resolve()
+        try:
+            relative = normalize_relative_path(root, resolved)
+        except ValueError:
+            if not allow_external:
+                raise
+            before = resolved.stat()
+            digest = hash_file_sha256(resolved)
+            after = resolved.stat()
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise OSError(f"File changed during provenance hashing: {resolved}")
+            return FileProvenance(
+                None, digest, after.st_size, path_scope="external_input",
+                logical_path=resolved.name,
+            )
         resolved = root / relative
-        return FileProvenance(relative, hash_file_sha256(resolved), resolved.stat().st_size)
+        before = resolved.stat()
+        digest = hash_file_sha256(resolved)
+        after = resolved.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise OSError(f"File changed during provenance hashing: {resolved}")
+        return FileProvenance(relative, digest, after.st_size)
 
-    structure_file = file_provenance(input_structure) if input_structure is not None else None
-    tpr_file = file_provenance(tpr)
-    source_file = file_provenance(source_trajectory)
-    analysis_file = file_provenance(analysis_trajectory)
+    structure_file = file_provenance(input_structure, allow_external=True) if input_structure is not None else None
+    tpr_file = file_provenance(tpr, allow_external=True)
+    source_file = file_provenance(source_trajectory, allow_external=True)
+    analysis_file = file_provenance(analysis_trajectory, allow_external=False)
     registry_digest = digest_json(object_registry)
     run_id = build_run_id(
         identity_schema_version=1, tpr_sha256=tpr_file.sha256,
@@ -229,7 +336,7 @@ def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
         object_registry_digest=registry_digest,
     )
     return RunProvenance(
-        schema_version=1, run_id=run_id, project_id=project_id,
+        schema_version=2, run_id=run_id, project_id=project_id,
         workflow_version=workflow_version, analysis_version=analysis_version,
         input_structure=structure_file, tpr=tpr_file, source_trajectory=source_file,
         analysis_trajectory=analysis_file, system_atom_count=system_atom_count,

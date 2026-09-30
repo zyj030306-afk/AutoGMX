@@ -32,6 +32,7 @@ def test_v0614_trust_assets_and_release_notes_are_packaged():
         "analysis/result_model.py", "analysis/provenance.py", "analysis/artifact_manifest.py",
         "analysis/result_registry.py", "analysis/legacy_result_adapter.py", "analysis/report_consistency.py",
         "docs/schemas/analysis-results-v1.schema.json", "docs/schemas/run-provenance-v1.schema.json",
+        "docs/schemas/run-provenance-v2.schema.json",
         "docs/schemas/artifact-manifest-v1.schema.json", "docs/schemas/report-consistency-v1.schema.json",
         "docs/updates/v0.6.14.md", "tests/test_analysis_comparison_color_gui_v0614.py",
         "tests/test_windows_safe_stop_v0614.py", "docs/updates/MODIFIED_FILES_V0614.md", "docs/updates/PYTHON_TEST_REPORT_V0614.md",
