@@ -12,6 +12,8 @@ The artifact boundary is separately enforced: `analysis.artifact_manifest._safe_
 
 `build_run_id` currently depends on full SHA-256 values for the TPR, source trajectory, and analysis trajectory plus time range, atom count, and object-registry digest; it does not consume file paths, timestamps, or output names. This identity contract remains unchanged.
 
+The user-provided `any.rar` corroborates the failure on a real run: the Comparator failure log reports 83.1% progress and the exact outside-root exception for `wt/06_em/em.gro`; the batch summary records both datasets as failed (zero succeeded) with provenance-path messages, with generated outputs under sibling `any/` directories. The archive contains no Reference/Comparator result publication or comparison result files, consistent with the comparison not reaching publication; the batch summary does not preserve whether auto-compare was enabled, so that detail is not independently established by this bundle. The archive has 26 command-checkpoint metadata files per dataset, each with output fingerprints; these are candidates for reuse, not proof that the current trust validator will accept them. The same log also records a one-frame GROMACS clustering process failure, which is independent of the terminal provenance exception and remains a follow-up item.
+
 ## Design
 
 Treat the `root` argument to `build_run_provenance` as the publication/output containment root. Define file provenance by semantic role:
