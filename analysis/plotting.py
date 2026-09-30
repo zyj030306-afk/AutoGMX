@@ -402,7 +402,7 @@ def derive_figure_insight(path: Path) -> dict[str, Any]:
         x_values = [item[0] for item in pairs]
         y_values = [item[1] for item in pairs]
         mean = statistics.fmean(y_values)
-        sd = statistics.stdev(y_values) if len(y_values) > 1 else 0.0
+        sd = statistics.stdev(y_values) if len(y_values) > 1 else None
         x_mean = statistics.fmean(x_values)
         denominator = sum((value - x_mean) ** 2 for value in x_values)
         slope = (
@@ -414,8 +414,9 @@ def derive_figure_insight(path: Path) -> dict[str, Any]:
             else 0.0
         )
         span_change = slope * (max(x_values) - min(x_values))
-        threshold = max(abs(sd) * 0.25, abs(mean) * 0.01, 1e-12)
+        threshold = max(abs(sd or 0.0) * 0.25, abs(mean) * 0.01, 1e-12)
         trend = (
+            "not_applicable" if len(y_values) == 1 else
             "increasing" if span_change > threshold
             else "decreasing" if span_change < -threshold
             else "flat"
@@ -438,6 +439,26 @@ def derive_figure_insight(path: Path) -> dict[str, Any]:
         raise ValueError(f"No finite Y series in {path}")
 
     primary = series[0]
+    if any(item["n"] == 1 for item in series) and any(item["n"] > 1 for item in series):
+        return {
+            "schema_version": 1,
+            "source": str(path), "title": data["title"],
+            "x_label": data["xlabel"], "y_label": data["ylabel"],
+            "x_points": len(x), "series": series,
+            "temporal_semantics": "MIXED_SERIES_LENGTHS",
+            "key_result": "各序列有效点数不同；单点序列只报告数值，不判断其时间趋势或波动。",
+            "interpretation_scope": "Per-series sample counts differ; one-point series have no temporal statistics.",
+        }
+    if primary["n"] == 1:
+        return {
+            "schema_version": 1,
+            "source": str(path), "title": data["title"],
+            "x_label": data["xlabel"], "y_label": data["ylabel"],
+            "x_points": len(x), "series": series,
+            "temporal_semantics": "SNAPSHOT" if re.search(r"\btime\b|\bps\b|\bns\b", data["xlabel"], re.I) else "SINGLE_POINT",
+            "key_result": f"单点结构描述值 {primary['first']:.4g}（n=1）；没有时间趋势或波动统计。",
+            "interpretation_scope": "One observed value only; temporal statistics, trend and stability are not applicable.",
+        }
     trend_zh = {
         "increasing": "随横轴总体上升",
         "decreasing": "随横轴总体下降",
@@ -526,18 +547,22 @@ def write_figure_insight(
         "- 重复：当前文件按 1 条轨迹描述；未把逐帧点当作独立生物学重复",
         "- 统计检验：未执行；多重比较校正和 p 值不适用",
         "",
-        "## 描述性统计",
-        "",
-        "| 序列 | n | 均值 | SD | 中位数 | 最小值 | 最大值 | 趋势 |",
-        "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for item in payload.get("series", []):
-        rows.append(
-            f"| {item['name']} | {item['n']} | {item['mean']:.6g} | "
-            f"{item['standard_deviation']:.6g} | {item['median']:.6g} | "
-            f"{item['minimum']:.6g} | {item['maximum']:.6g} | "
-            f"{item['trend']} |"
-        )
+    if payload.get("temporal_semantics") in {"SNAPSHOT", "SINGLE_POINT"}:
+        rows.extend(["", "## 单点数值", "", "| 序列 | n | 数值 | 时间统计 |", "|---|---:|---:|---|"])
+        for item in payload.get("series", []):
+            rows.append(f"| {item['name']} | {item['n']} | {item['first']:.6g} | 不适用 |")
+    else:
+        rows.extend(["", "## 描述性统计", "", "| 序列 | n | 均值 | SD | 中位数 | 最小值 | 最大值 | 趋势 |", "|---|---:|---:|---:|---:|---:|---:|---|"])
+        for item in payload.get("series", []):
+            sd = item["standard_deviation"]
+            sd_text = f"{sd:.6g}" if sd is not None else "不适用"
+            rows.append(
+                f"| {item['name']} | {item['n']} | {item['mean']:.6g} | "
+                f"{sd_text} | {item['median']:.6g} | "
+                f"{item['minimum']:.6g} | {item['maximum']:.6g} | "
+                f"{item['trend']} |"
+            )
     rows.extend([
         "",
         "> 说明：以上为图中数据的描述性分析。不能仅凭单张曲线断言体系收敛、"
@@ -546,6 +571,31 @@ def write_figure_insight(
     ])
     markdown_path.write_text("\n".join(rows), encoding="utf-8")
     return {"json": str(json_path), "markdown": str(markdown_path)}
+
+
+def render_series(ax: Any, x_values: list[float], values: list[float], *,
+                  color: str, label: str | None = None) -> int:
+    """Render only observed finite samples: none, marker, or line."""
+    import numpy as np
+
+    rendered = 0
+    labelled = False
+    for segment_x, segment_y in split_nonmonotonic_x(x_values, values):
+        finite_mask = np.isfinite(segment_x) & np.isfinite(segment_y)
+        starts = np.flatnonzero(finite_mask & ~np.r_[False, finite_mask[:-1]])
+        ends = np.flatnonzero(finite_mask & ~np.r_[finite_mask[1:], False]) + 1
+        for start, end in zip(starts, ends):
+            valid_x, valid_y = segment_x[start:end], segment_y[start:end]
+            rendered += int(valid_x.size)
+            legend = label if not labelled else None
+            labelled = True
+            if valid_x.size == 1:
+                ax.scatter(valid_x, valid_y, s=38, marker="o", color=color,
+                           zorder=4, label=legend)
+            else:
+                ax.plot(valid_x, valid_y, linewidth=1.05, alpha=0.72,
+                        color=color, label=legend)
+    return rendered
 
 
 def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list[Path]:
@@ -566,6 +616,7 @@ def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list
         or "rmsd" in data["ylabel"].casefold()
     )
     fig, ax = plt.subplots(figsize=(7.2047, 4.65), constrained_layout=True)
+    rendered_points = 0
     for index, values in enumerate(columns[1:]):
         label = (
             "RMSD (nm)" if is_rmsd and len(columns) == 2
@@ -574,19 +625,11 @@ def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list
         )
         color = COLORBLIND[index % len(COLORBLIND)]
         segments = split_nonmonotonic_x(x_values, values)
-        for segment_index, (segment_x, segment_y) in enumerate(segments):
-            ax.plot(
-                segment_x,
-                segment_y,
-                linewidth=1.05,
-                alpha=0.72,
-                color=color,
-                label=label if segment_index == 0 else None,
-            )
+        rendered_points += render_series(ax, x_values, values, color=color, label=label)
         if not is_rmsd:
             finite = np.asarray(values, dtype=float)
             finite = finite[np.isfinite(finite)]
-            if finite.size:
+            if finite.size > 1:
                 mean_label = f"{label} mean" if label else "Mean"
                 ax.axhline(float(finite.mean()), color=color, linewidth=0.85, linestyle="--",
                            alpha=0.85, label=mean_label if len(columns) <= 3 else None)
@@ -596,11 +639,23 @@ def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list
                 smooth = smooth[:len(smooth_x)]
                 ax.plot(smooth_x, smooth, linewidth=1.65, color=color,
                         label=f"{label or 'Series'} moving average")
+    if not rendered_points:
+        plt.close(fig)
+        raise ValueError(f"No valid data points in {path}")
+    snapshot = insight.get("temporal_semantics") in {"SNAPSHOT", "SINGLE_POINT"}
+    mixed = insight.get("temporal_semantics") == "MIXED_SERIES_LENGTHS"
+    if snapshot or mixed:
+        ax.text(0.02, 0.98, "Mixed series; one-point values marked" if mixed else
+                "Single-frame result (n=1)" if snapshot and insight.get("temporal_semantics") == "SNAPSHOT" else
+                "Single-point result (n=1)",
+                transform=ax.transAxes, ha="left", va="top", fontsize=7,
+                bbox={"facecolor": "white", "edgecolor": "#B0BEC5", "alpha": 0.9})
     if is_rmsd:
         ax.set_xlabel("Time (ns)")
         ax.set_ylabel("RMSD (nm)")
         ax.set_title("RMSD")
-        ax.legend(loc="upper left", frameon=False, fontsize=6)
+        if ax.get_legend_handles_labels()[1]:
+            ax.legend(loc="upper left", frameon=False, fontsize=6)
     else:
         ax.set_xlabel(xlabel)
         ax.set_ylabel(data["ylabel"])
@@ -609,10 +664,15 @@ def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list
         ax.text(
             0.99,
             0.02,
-            "Key result\n"
-            f"n={primary['n']}; mean ± SD = "
-            f"{primary['mean']:.3g} ± {primary['standard_deviation']:.3g}\n"
-            f"descriptive trend: {primary['trend']}",
+            (
+                f"Single value = {primary['first']:.3g}; n=1\nTemporal statistics: N/A"
+                if snapshot else
+                "Mixed series lengths; see per-series sample counts" if mixed else
+                "Key result\n"
+                f"n={primary['n']}; mean ± SD = "
+                f"{primary['mean']:.3g} ± {primary['standard_deviation']:.3g}\n"
+                f"descriptive trend: {primary['trend']}"
+            ),
             transform=ax.transAxes,
             ha="right",
             va="bottom",
@@ -626,7 +686,8 @@ def plot_xvg(path: Path, output_base: Path, *, title: str | None = None) -> list
                 "linewidth": 0.6,
             },
         )
-        ax.legend(frameon=False, fontsize=6)
+        if ax.get_legend_handles_labels()[1]:
+            ax.legend(frameon=False, fontsize=6)
     outputs = _save_figure(fig, output_base)
     plt.close(fig)
     write_figure_insight(path, output_base, insight=insight)

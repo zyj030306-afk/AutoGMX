@@ -76,6 +76,10 @@ from .provenance import (
 )
 from .scientific_validation import validate_scientific_evidence
 from .scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
+from .trajectory_capability import (
+    apply_capability_to_standard_outcomes,
+    build_trajectory_capability_profile,
+)
 from .result_model import AnalysisResult, AnalysisStatus
 from .result_registry import FrozenAnalysisResultRegistry, write_frozen_registry
 from .provenance import digest_json
@@ -203,6 +207,7 @@ def choose_analysis_sampling(
     start_ps: float | None = None,
     end_ps: float | None = None,
     cache_path: Path | None = None,
+    cache_identity: bool = True,
 ) -> dict[str, Any]:
     """Choose a uniform stride from frames inside the requested time interval.
 
@@ -217,9 +222,9 @@ def choose_analysis_sampling(
         raise StandaloneAnalysisError("分析起始时间不能小于 0 ps。")
     if end is not None and end < 0:
         raise StandaloneAnalysisError("分析结束时间不能小于 0 ps。")
-    if start is not None and end is not None and start >= end:
+    if start is not None and end is not None and start > end:
         raise StandaloneAnalysisError(
-            f"分析起始时间 {start:g} ps 必须早于结束时间 {end:g} ps。"
+            f"分析起始时间 {start:g} ps 不能晚于结束时间 {end:g} ps。"
         )
     from workflow.file_identity import exact_sha256
 
@@ -227,16 +232,14 @@ def choose_analysis_sampling(
     topology_path = Path(topology).expanduser().resolve()
     trajectory_identity = (
         {"path": str(trajectory_path), "sha256": exact_sha256(trajectory_path)}
-        if trajectory_path.is_file()
-        else {"path": str(trajectory_path), "missing": True}
-    )
+        if trajectory_path.is_file() else {"path": str(trajectory_path), "missing": True}
+    ) if cache_identity else {"path": str(trajectory_path), "inspection_only": True}
     topology_identity = (
         {"path": str(topology_path), "sha256": exact_sha256(topology_path)}
-        if topology_path.is_file()
-        else {"path": str(topology_path), "missing": True}
-    )
+        if topology_path.is_file() else {"path": str(topology_path), "missing": True}
+    ) if cache_identity else {"path": str(topology_path), "inspection_only": True}
     cache_key = fingerprint({
-        "schema_version": 3,
+        "schema_version": 4,
         "trajectory": trajectory_identity,
         "topology": topology_identity,
         "requested_max_frames": target,
@@ -301,6 +304,8 @@ def choose_analysis_sampling(
             reader = universe.trajectory
             result["inspection_method"] = "MDAnalysis Universe fallback"
         total = int(len(reader))
+        if total == 0:
+            raise StandaloneAnalysisError("所选时间范围内没有轨迹帧。")
         selected = total
         # Frame count alone is enough when the user selected the complete time
         # range; do not touch trajectory frames merely to populate diagnostics.
@@ -338,21 +343,48 @@ def choose_analysis_sampling(
                         and (end is None or first_time <= end)
                     )
                 else:
-                    dt = float(getattr(reader, "dt", 0.0) or 0.0)
-                    if not math.isfinite(dt) or dt <= 0:
-                        dt = abs(last_time - first_time) / (total - 1)
-                    if not math.isfinite(dt) or dt <= 0:
-                        raise ValueError("trajectory has no usable positive time step")
-                    lower = max(first_time, start if start is not None else first_time)
-                    upper = min(last_time, end if end is not None else last_time)
-                    first_index = max(
-                        0, math.ceil((lower - first_time) / dt - 1e-9)
+                    # XTC timestamps need not be uniformly spaced.  Indexed
+                    # binary searches read O(log N) frame metadata, not all
+                    # coordinates, and count the actual selected interval.
+                    if not first_time < last_time:
+                        raise ValueError("trajectory timestamps are not increasing")
+
+                    # Native indexed readers expose __getitem__. A few legacy
+                    # in-memory readers expose only an already-materialized
+                    # ``times`` array; use that fallback without asking an XTC
+                    # reader to expand all timestamps into another scan.
+                    fallback_times = (
+                        reader.times if not hasattr(reader, "__getitem__") else None
                     )
-                    last_index = min(
-                        total - 1,
-                        math.floor((upper - first_time) / dt + 1e-9),
-                    )
-                    selected = max(0, last_index - first_index + 1)
+
+                    def frame_time(index: int) -> float:
+                        value = float(
+                            fallback_times[index] if fallback_times is not None
+                            else reader[index].time
+                        )
+                        if not math.isfinite(value):
+                            raise ValueError("trajectory timestamp is not finite")
+                        return value
+
+                    def boundary(value: float, *, upper: bool) -> int:
+                        lo, hi = 0, total
+                        tolerance = max(1e-6, abs(value) * 1e-9)
+                        while lo < hi:
+                            mid = (lo + hi) // 2
+                            timestamp = frame_time(mid)
+                            before = (
+                                timestamp <= value + tolerance if upper
+                                else timestamp < value - tolerance
+                            )
+                            if before:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        return lo
+
+                    first_index = 0 if start is None else boundary(start, upper=False)
+                    after_last = total if end is None else boundary(end, upper=True)
+                    selected = max(0, after_last - first_index)
             if selected == 0:
                 observed = (
                     f"{result['trajectory_start_ps']:g}–"
@@ -1987,13 +2019,29 @@ def run_standalone_analysis(
             progress(message)
 
     chosen = normalize_selection(selection)
-    if end_ns is not None and float(start_ns) >= float(end_ns):
+    if end_ns is not None and float(start_ns) > float(end_ns):
         raise StandaloneAnalysisError(
-            f"分析起始时间 {float(start_ns):g} ns 必须早于"
+            f"分析起始时间 {float(start_ns):g} ns 不能晚于"
             f"结束时间 {float(end_ns):g} ns。"
         )
     start_ps = max(0.0, float(start_ns) * 1000.0)
     end_ps = None if end_ns is None else float(end_ns) * 1000.0
+    # Stage A precedes topology conversion, capability probes and trajectory
+    # preprocessing.  It reads indexed frame metadata, not all coordinates.
+    sampling = choose_analysis_sampling(
+        inputs.topology,  # type: ignore[arg-type]
+        inputs.trajectory if inputs.trajectory is not None else inputs.coordinates,  # type: ignore[arg-type]
+        0 if heavy_analysis_sampling_mode == "full" else max_analysis_frames,
+        start_ps=start_ps, end_ps=end_ps,
+        cache_path=output_dir / ".analysis_cache" / "sampling.json",
+    )
+    preflight_profile = build_trajectory_capability_profile(
+        sampling.get("selected_interval_frames"), chosen,
+        reference_mode=rmsd_reference_mode,
+        selected_start_ps=start_ps, selected_end_ps=end_ps,
+    )
+    if preflight_profile.is_single_frame:
+        note("轨迹能力预检：所选区间仅 1 帧；动态分析不适用，静态指标继续。")
     aggregate_group = "Multimer_Aggregate" if multimer_mode else None
     aggregate_fingerprint: str | None = None
     if multimer_mode:
@@ -2131,14 +2179,7 @@ def run_standalone_analysis(
     )
 
     note("准备坐标与索引…")
-    sampling = choose_analysis_sampling(
-        inputs.topology,  # type: ignore[arg-type]
-        inputs.trajectory if inputs.trajectory is not None else coordinates,
-        0 if heavy_analysis_sampling_mode == "full" else max_analysis_frames,
-        start_ps=start_ps,
-        end_ps=end_ps,
-        cache_path=output_dir / ".analysis_cache" / "sampling.json",
-    )
+    sampling["trajectory_capability_preflight"] = preflight_profile.as_dict()
     sampling["requested_sampling"] = {
         "requested_max_frames": max(0, int(max_analysis_frames)),
         "time_window_ps": {"start": start_ps, "end": end_ps},
@@ -2237,6 +2278,7 @@ def run_standalone_analysis(
             or (
                 "rmsd" in chosen
                 and options["rmsd_reference_mode"] == "first_analyzed_frame"
+                and preflight_profile.decisions["rmsd"].runnable
             )
         ),
         generate_complex_only=bool(generate_complex_only),
@@ -2391,11 +2433,60 @@ def run_standalone_analysis(
     })
     plan_path = write_analysis_plan(plan_path, plan)
 
+    # Stage B uses the actual materialized numerical trajectories.  Heavy
+    # sampling can turn a multi-frame selected interval into one frame.
+    role_counts: dict[str, int] = {}
+    for role, record in (processed.get("trajectory_roles") or {}).items():
+        if isinstance(record, Mapping) and isinstance(record.get("frame_count"), int):
+            role_counts[str(role)] = int(record["frame_count"])
+    heavy_actual_record = (sampling.get("heavy_analyses") or {}).get("actual_sampling") or {}
+    if isinstance(heavy_actual_record.get("frame_count"), int):
+        role_counts["heavy"] = int(heavy_actual_record["frame_count"])
+    aligned_actual_record = sampling.get("actual_sampling") or {}
+    realized_selected_count = aligned_actual_record.get("frame_count")
+    if not isinstance(realized_selected_count, int):
+        realized_selected_count = sampling.get("selected_interval_frames")
+    try:
+        capability_profile = build_trajectory_capability_profile(
+            realized_selected_count, chosen,
+            reference_mode=options["rmsd_reference_mode"],
+            selected_start_ps=start_ps, selected_end_ps=end_ps,
+            role_frame_counts=role_counts, stage="realized",
+        )
+    except ValueError as exc:
+        raise StandaloneAnalysisError(str(exc)) from exc
+    realized_selection = capability_profile.realized_selection(chosen)
+    blocked_selection = {
+        name: decision.as_dict()
+        for name, decision in capability_profile.decisions.items()
+        if not decision.runnable
+    }
+    for name in blocked_selection:
+        options[name] = False
+    options["trajectory_capability_profile"] = capability_profile.as_dict()
+    sampling["trajectory_capability_realized"] = capability_profile.as_dict()
+    plan["trajectory_capability"] = capability_profile.as_dict()
+    plan["requested_analyses"] = list(chosen)
+    plan["realized_analyses"] = list(realized_selection)
+    plan["not_applicable_analyses"] = blocked_selection
+    for task in plan.get("analysis_tasks", []):
+        name = task.get("analysis") if isinstance(task, dict) else None
+        if name in blocked_selection:
+            task["capability_status"] = blocked_selection[name]["status"]
+            task["capability_reason"] = blocked_selection[name]["reason"]
+    plan_path = write_analysis_plan(plan_path, plan)
+    sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
+    if blocked_selection:
+        note("轨迹能力门控：" + "、".join(
+            f"{name}({item['reason']})" for name, item in blocked_selection.items()
+        ))
+
     note("运行所选分析…")
     standard = run_standard_analyses(
         gmx, inputs.topology, processed["fitted"], inputs.energy, index,  # type: ignore[arg-type]
         output_dir / "analysis", groups, options, runner,
     )
+    apply_capability_to_standard_outcomes(standard, capability_profile)
     pbc_reference_path = Path(str(processed.get("pbc_reference", "")))
     try:
         pbc_reference_hash = hash_file_sha256(pbc_reference_path) if pbc_reference_path.is_file() else None
@@ -2498,7 +2589,7 @@ def run_standalone_analysis(
 
     animation: dict[str, Any] = {}
     animation_warnings: list[str] = []
-    if "trajectory_animation" in chosen:
+    if "trajectory_animation" in chosen and "trajectory_animation" in realized_selection:
         note("生成覆盖完整时间范围的整体轨迹动画…")
         from .animation import AnimationUnavailable, generate_trajectory_animation
 
@@ -2539,6 +2630,19 @@ def run_standalone_analysis(
             )
             animation_warnings.append(warning)
             note(warning)
+    elif "trajectory_animation" in chosen:
+        decision = capability_profile.decisions["trajectory_animation"]
+        animation = {
+            "status": "NOT_APPLICABLE", "reason": decision.reason,
+            "frame_count": decision.frame_count,
+        }
+        standard.setdefault("analysis_outcomes", []).append({
+            "id": "trajectory_animation:capability-gate",
+            "analysis": "trajectory_animation", "target": "capability-gate",
+            "status": "not-applicable", "outputs": [],
+            "reason": decision.reason, "capability_status": decision.status,
+            "frame_count": decision.frame_count,
+        })
 
     # Plots + CSV exports for every produced XVG (never overwrite the raw XVG).
     note("绘图与导出 CSV…")
@@ -2652,7 +2756,9 @@ def run_standalone_analysis(
     def record_derived(
         analysis: str, outputs: Sequence[str], reason: str | None = None,
     ) -> None:
+        decision = capability_profile.decisions.get(analysis)
         status = (
+            "not-applicable" if decision is not None and not decision.runnable else
             "upstream-missing" if not pca_usable else
             "failed" if reason else
             "produced"
@@ -2665,9 +2771,13 @@ def run_standalone_analysis(
             "status": status,
             "outputs": [str(item) for item in outputs],
             "reason": (
+                decision.reason if status == "not-applicable" else
                 "PCA projection was not produced or failed scientific validation"
                 if not pca_usable else reason
             ),
+            "capability_status": decision.status if decision else None,
+            "frame_count": decision.frame_count if decision else None,
+            "temporal_semantics": "SNAPSHOT" if decision and decision.frame_count == 1 else "TIME_SERIES",
         })
         for output in outputs:
             standard.setdefault("provenance", {})[str(output)] = {
@@ -2694,7 +2804,7 @@ def run_standalone_analysis(
     # so each result has one unambiguous artifact owner.
     if 'free_energy_landscape' in chosen:
         pc12 = output_dir / 'analysis' / 'pca' / 'pc1_pc2.xvg'
-        if pca_usable:
+        if pca_usable and "free_energy_landscape" in realized_selection:
           try:
             outputs = free_energy_landscape(
                 pc12, output_dir / 'analysis' / 'free_energy_landscape' / 'pc1_pc2_fes',
@@ -2719,7 +2829,7 @@ def run_standalone_analysis(
     if "free_energy_basins" in chosen:
         note("分析自由能盆地…")
         pc12 = output_dir / "analysis" / "pca" / "pc1_pc2.xvg"
-        if pca_usable:
+        if pca_usable and "free_energy_basins" in realized_selection:
             try:
                 from .energy_landscape import analyze_energy_landscape
                 basins = analyze_energy_landscape(
@@ -2881,6 +2991,9 @@ def run_standalone_analysis(
                     + plot_warnings
                 ),
                 "sampling": sampling,
+                "trajectory_capability": capability_profile.as_dict(),
+                "requested_analyses": list(chosen),
+                "realized_analyses": list(realized_selection),
                 "multimer_mode": multimer_mode,
                 "aggregate_group": aggregate_group,
                 "aggregate_fingerprint": aggregate_fingerprint,
@@ -2980,6 +3093,10 @@ def run_standalone_analysis(
     summary = {
         "inputs": inputs.as_dict(),
         "selected_analyses": chosen,
+        "requested_analyses": list(chosen),
+        "realized_analyses": list(realized_selection),
+        "not_applicable_analyses": blocked_selection,
+        "trajectory_capability": capability_profile.as_dict(),
         "time_range_ns": {"start": start_ns, "end": end_ns},
         "sampling": sampling,
         "sampling_record": str(sampling_path),

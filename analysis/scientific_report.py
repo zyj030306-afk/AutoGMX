@@ -64,17 +64,25 @@ def _snapshot_report_rows(snapshot, records, output_root):
         diagnostic = result.status is AnalysisStatus.SUSPECT
         stats = thaw_json(result.statistics) if usable or diagnostic else {}
         warning_text = '; '.join(f'{w.code}: {w.message}' for w in result.warnings)
-        reason = (result.failure.message if result.failure else result.details.get('reason'))
+        reason = (result.failure.message if result.failure else
+                  result.details.get('reason') or result.details.get('capability_reason'))
         if not reason and not usable:
             reason = LEGACY_REPORT_WARNING if result.status is AnalysisStatus.LEGACY_UNVERIFIED else 'No usable scientific result recorded.'
         label = '诊断值（不用于科学结论）' if diagnostic else '冻结结果统计'
         evidence = f'{label}: {json.dumps(stats, ensure_ascii=False)}' if stats else ''
         # Cached narrative may embed stale numbers: derive prose only from the
         # canonical statistics, never from old figure sidecars or caller records.
+        source_stats = stats.get('by_source') if isinstance(stats, Mapping) else None
+        snapshot_stats = stats.get('temporal_semantics') == 'SNAPSHOT' or (
+            isinstance(source_stats, Mapping) and bool(source_stats) and
+            all(isinstance(value, Mapping) and value.get('temporal_semantics') == 'SNAPSHOT'
+                for value in source_stats.values())
+        )
         analysis = {
             'result_key': key, 'status': result.status.value,
             'title': f'{result.analysis_id} / {result.object_id} [{result.status.value}]',
-            'kind': result.analysis_id, 'statistical_basis': 'frozen_result',
+            'kind': result.analysis_id,
+            'statistical_basis': 'snapshot' if snapshot_stats else 'frozen_result',
             'stats': stats if usable else {}, 'diagnostic_statistics': stats if diagnostic else {},
             'stability': None, 'caption': f'{key} — {result.status.value}',
             'analysis': evidence if usable else str(reason or ''),
@@ -1260,6 +1268,7 @@ def _series_profiles(data: Mapping[str, Any]) -> list[dict[str, Any]]:
         fitted_change = slope * (max(x_values) - min(x_values))
         scale = max(float(stats["std"]), abs(float(stats["mean"])) * 0.01, 1e-12)
         trend = (
+            "不适用（单点）" if len(y_values) == 1 else
             "总体上升" if fitted_change > 0.25 * scale
             else "总体下降" if fitted_change < -0.25 * scale
             else "未见明显单调变化"
@@ -1503,6 +1512,13 @@ def _data_observation(
     y_unit = str(_mapping(metadata.get("units")).get("y") or _axis_unit(str(data.get("ylabel", ""))))
     unit_suffix = "" if y_unit in {"", "XVG 未单独标注", "无量纲索引"} else f" {y_unit}"
     n = int(float(stats.get("n_frames", 0)))
+    if n == 1 and _is_time_axis(str(data.get("xlabel", ""))):
+        value = primary["y"][0]
+        return (
+            f"单帧结构描述值 {_format(value)}{unit_suffix}（n=1）。"
+            "没有时间维度，均值、标准差、占有率、趋势和稳定性判断均不适用。",
+            "snapshot", {"value": value, "n_frames": 1},
+        )
 
     if kind == "rmsf":
         points = sorted(
@@ -1730,6 +1746,7 @@ def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
                         "free_energy_landscape", "clustering",
                     }
                     and not histogram_source
+                    and len(profiles[0]["y"]) >= 2
                 ):
                     stability = stability_estimate(
                         data["columns"][0], data["columns"][1], xlabel
@@ -1789,6 +1806,14 @@ def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
         kind, source, data, profiles, stability, metadata, record,
         distribution=distribution,
     )
+    if statistical_basis == "snapshot" and profiles:
+        stats = {
+            "value": float(profiles[0]["y"][0]),
+            "n_frames": 1,
+            "n_points": 1,
+            "temporal_semantics": "SNAPSHOT",
+        }
+        metadata["temporal_semantics"] = "SNAPSHOT"
     narrative_stats = (
         stats if statistical_basis in {"time_series"} else None
     )
@@ -2366,6 +2391,7 @@ def generate_scientific_report(
     fieldnames = [
         'result_key', 'status', 'warnings', 'reason', 'statistics', 'sampling',
         "figure", "kind", "statistical_basis", "n_points",
+        "value", "temporal_semantics",
         "object_a", "object_a_component_id", "object_b", "object_b_component_id",
         "atom_selection", "time_range", "x_unit", "y_unit", "question",
         "mean", "median", "std", "iqr", "min", "max",
@@ -2401,6 +2427,8 @@ def generate_scientific_report(
             "kind": analysis["kind"],
             "statistical_basis": basis,
             "n_points": stats.get("n_points", stats.get("n_frames", "")),
+            "value": stats.get("value", ""),
+            "temporal_semantics": stats.get("temporal_semantics", ""),
             "object_a": object_a.get("name", ""),
             "object_a_component_id": object_a.get("component_id", ""),
             "object_b": object_b.get("name", ""),
@@ -2425,7 +2453,11 @@ def generate_scientific_report(
     capabilities = [{
         'analysis': item['result_key'], 'status': item['status'],
         'missing_or_reason': item['reason'] or item['warnings'],
-        'how_to_fix': '' if result_snapshot.get(item['result_key']).allows_scientific_interpretation else '重新运行分析并验证来源',
+        'how_to_fix': (
+            '' if result_snapshot.get(item['result_key']).allows_scientific_interpretation else
+            '选择至少两帧的 MD 轨迹区间' if item['status'] == AnalysisStatus.NOT_APPLICABLE.value else
+            '重新运行分析并验证来源'
+        ),
         'impact': '' if result_snapshot.get(item['result_key']).allows_scientific_interpretation else '不作正常科学解释',
     } for item in analyses]
     capabilities.extend(row for row in _capability_rows(inputs, [], [], [], [])
@@ -2544,6 +2576,21 @@ def generate_scientific_report(
                 **{key: str(value).replace("|", "/") for key, value in row.items()}
             )
         )
+    trajectory_capability = standard.get("trajectory_capability")
+    if isinstance(trajectory_capability, Mapping):
+        lines.extend(["", "### 轨迹能力", ""])
+        selected_count = trajectory_capability.get("selected_frame_count")
+        lines.append(f"- 所选区间实际帧数：{selected_count if selected_count is not None else '未能确定'}。")
+        if trajectory_capability.get("is_single_frame"):
+            lines.append("- STATIC_SNAPSHOT_ONLY：这是一个静态构象，不是正常 MD 时间序列；动态统计不可用。")
+        capabilities_map = trajectory_capability.get("capabilities")
+        if isinstance(capabilities_map, Mapping):
+            for name, item in capabilities_map.items():
+                if isinstance(item, Mapping):
+                    lines.append(
+                        f"- {name}：{item.get('status')}；帧数 "
+                        f"{item.get('frame_count', '未知')}；原因 {item.get('reason') or '无'}。"
+                    )
     if warnings:
         lines.extend(["", "### 运行警告", ""])
         lines.extend(f"- {warning}" for warning in warnings)
@@ -2667,6 +2714,11 @@ def generate_scientific_report(
                 f"- 自相关修正 95% CI：{_format(stats.get('ci95_low'))}–{_format(stats.get('ci95_high'))}",
                 f"- 有效独立样本数估计：{_format(stats.get('effective_samples'))} / "
                 f"{int(stats.get('n_frames', 0))} 帧",
+            ])
+        elif stats and basis == "snapshot":
+            lines.extend([
+                f"- 单帧数值：{_format(stats.get('value'))}",
+                "- n=1；模式=SNAPSHOT；时间统计、SD、趋势与稳定性判断不适用。",
             ])
         elif stats and basis == "residue_or_atom_positions":
             lines.extend([
@@ -2798,11 +2850,18 @@ def generate_scientific_report(
         lines.append("未得到可报告的自由能盆地；不会用最后一帧冒充代表结构。")
         if basins:
             lines.append("源文件未提供时间列；代表帧时间保持未验证，不显示伪造时间值。")
+    convergence_lines = (
+        ["- 当前仅有单帧静态构象；没有时间变化证据，不判断平衡、稳定性或收敛。"]
+        if isinstance(trajectory_capability, Mapping) and trajectory_capability.get("is_single_frame")
+        else [
+            "- “相对稳定”由滑动窗口斜率、窗口均值变化和方差变化联合判断。",
+            "- 该判断描述轨迹内部行为，不等同热力学完全收敛。",
+            "- 若无独立重复，无法把逐帧波动当作体系间生物学重复。",
+        ]
+    )
     lines.extend([
         "", f"## {6 + section_shift}. 收敛性总结", "",
-        "- “相对稳定”由滑动窗口斜率、窗口均值变化和方差变化联合判断。",
-        "- 该判断描述轨迹内部行为，不等同热力学完全收敛。",
-        "- 若无独立重复，无法把逐帧波动当作体系间生物学重复。",
+        *convergence_lines,
         "", f"## {7 + section_shift}. 主要局限性", "",
         "- 经典 MD 的几何变化不能证明发生化学反应。",
         "- 单条轨迹中的偶然事件不能自动推广为普遍机制。",

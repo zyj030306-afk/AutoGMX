@@ -12691,6 +12691,42 @@ class AnalysisPage(QWidget):
 
         start_ns = float(self.start_ns.value())
         end_ns = float(self.end_ns.value()) if self.use_end.isChecked() else None
+        # Preflight before freezing/launching the scientific worker.  Unknown
+        # metadata is left to the backend's realized gate, never guessed.
+        if selection and self._inputs.trajectory is not None:
+            try:
+                from analysis.standalone import choose_analysis_sampling
+                from analysis.trajectory_capability import build_trajectory_capability_profile
+
+                preview_sampling = choose_analysis_sampling(
+                    Path(self._inputs.topology), Path(self._inputs.trajectory),
+                    0, start_ps=start_ns * 1000,
+                    end_ps=None if end_ns is None else end_ns * 1000,
+                    cache_identity=False,
+                )
+                preview_profile = build_trajectory_capability_profile(
+                    preview_sampling.get("selected_interval_frames"), selection,
+                    reference_mode=rmsd_reference_mode,
+                    selected_start_ps=start_ns * 1000,
+                    selected_end_ps=None if end_ns is None else end_ns * 1000,
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "轨迹能力检查", str(exc))
+                return
+            if preview_profile.is_single_frame:
+                static_names = [name for name, decision in preview_profile.decisions.items() if decision.runnable]
+                blocked_names = [name for name, decision in preview_profile.decisions.items() if not decision.runnable]
+                message = (
+                    "当前分析区间仅包含 1 帧。动态统计分析不可用。\n\n"
+                    + "可运行的静态项目：" + ("、".join(static_names) or "无") + "\n"
+                    + "不适用的项目：" + ("、".join(blocked_names) or "无")
+                    + "\n\n是否仅运行可用的静态分析？"
+                )
+                if QMessageBox.question(
+                    self, "轨迹能力检查：单帧静态结构", message,
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) != QMessageBox.Yes:
+                    return
 
         self._analysis_cancel_requested = False
         self.log.clear()

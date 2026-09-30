@@ -181,6 +181,19 @@ SOURCE_FILES = (
     "docs/updates/ANALYSIS_CLOSURE_V15_REPORT.md",
     "docs/updates/RELEASE_NOTES_v0.6.26.md",
     "docs/updates/v0.6.26.md",
+    # v0.6.27 combined wheel safety, persistent resume, provenance and V17.
+    "docs/updates/GUI_WHEEL_SAFETY_V15_PRE_REPAIR_AUDIT.md",
+    "docs/updates/GUI_WHEEL_SAFETY_V15_REPORT.md",
+    "docs/updates/ANALYSIS_RESUME_V16_PRE_REPAIR_AUDIT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_PRE_REPAIR_AUDIT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_REPORT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_FOLLOWUP_FINDINGS.md",
+    "docs/updates/TRAJECTORY_CAPABILITY_V17_PRE_REPAIR_AUDIT.md",
+    "docs/updates/TRAJECTORY_CAPABILITY_V17_REPORT.md",
+    "docs/updates/SINGLE_FRAME_PLOTTING_V17_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.27.md",
+    "docs/updates/v0.6.27.md",
+    "tests/test_trajectory_capability_v17.py",
     "tests/test_analysis_v15_closure.py",
     "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V6_REPORT.md",
     "CONTINUE_MODIFICATION_PROMPT_V0533.md", "pyproject.toml", "README.md", "requirements-build.txt",
@@ -199,6 +212,11 @@ WINDOWS_FILES = (
     # MODIFICATION_NOTES remains available in the source archive/payload.
     "INSTALLATION.md", "README.md", "USER_GUIDE.md",
 )
+LOCAL_ONLY_DESIGN_DRAFTS = {
+    "docs/superpowers/plans/2026-09-29-v0627-gui-wheel-safe-controls.md",
+    "docs/superpowers/plans/2026-09-29-v0627-persistent-analysis-resume.md",
+    "docs/superpowers/plans/2026-09-30-comparison-provenance-p0.md",
+}
 
 
 def sha256(path: Path) -> str:
@@ -252,6 +270,7 @@ def source_paths() -> list[Path]:
         # not distributable runtime source.
         and not path.is_relative_to(ROOT / "runtime" / "install")
         and not ignored_parts.intersection(path.relative_to(ROOT).parts)
+        and path.relative_to(ROOT).as_posix() not in LOCAL_ONLY_DESIGN_DRAFTS
         and not any(
             part.lower().startswith(transient_prefixes)
             for part in path.relative_to(ROOT).parts

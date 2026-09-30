@@ -324,6 +324,70 @@ def test_animation_xdr_failure_keeps_numeric_report_pipeline_running(tmp_path, m
     assert summary["produced"]
 
 
+def test_single_frame_capability_skips_dynamic_commands_but_keeps_rg(tmp_path, monkeypatch):
+    original_sampling = sa.choose_analysis_sampling
+
+    def one_frame_sampling(*args, **kwargs):
+        result = original_sampling(*args, **kwargs)
+        result.update({
+            "selected_interval_frames": 1,
+            "source_interval_frame_count": 1,
+            "estimated_analyzed_frames": 1,
+            "estimated_output_frames": 1,
+        })
+        return result
+
+    class OneFrameRunner(_FakeRunner):
+        def run(self, command, **kwargs):
+            result = super().run(command, **kwargs)
+            for output in kwargs.get("expected_outputs", ()):
+                path = Path(output)
+                if path.suffix.lower() == ".xvg":
+                    path.write_text('@ xaxis  label "Time (ps)"\n1 1.989\n', encoding="utf-8")
+            return result
+
+    def fake_plot(_source, output_base, **_kwargs):
+        output = Path(output_base).with_suffix(".png")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"png")
+        return [output]
+
+    monkeypatch.setattr(sa, "choose_analysis_sampling", one_frame_sampling)
+    monkeypatch.setattr(sa, "plot_xvg", fake_plot)
+    monkeypatch.setattr(sa, "generate_scientific_report", _fake_trusted_report)
+    monkeypatch.setattr(sa, "probe_analysis_features", lambda *_a, **_k: {
+        "features": {"gyrate_backend": "legacy", "gyrate_command": "gyrate", "gromacs_version": "2020.3"},
+    })
+    gro = tmp_path / "system.gro"
+    gro.write_text(_synthetic_gro(), encoding="utf-8")
+    tpr = tmp_path / "system.tpr"
+    tpr.write_bytes(b"x")
+    xtc = tmp_path / "traj.xtc"
+    xtc.write_bytes(b"x")
+    runner = OneFrameRunner()
+    selected = [
+        "rmsd", "rmsf", "gyration", "pca", "clustering", "dccm",
+        "free_energy_landscape", "free_energy_basins", "trajectory_animation",
+    ]
+    summary = sa.run_standalone_analysis(
+        sa.discover_inputs([tpr, xtc, gro]), tmp_path / "out", selected,
+        runner=runner, rmsd_reference_mode="first_analyzed_frame",
+        max_analysis_frames=0,
+    )
+    subcommands = [call[1] for call in runner.calls if len(call) > 1]
+    assert "gyrate" in subcommands, subcommands
+    assert not {"rms", "rmsf", "covar", "anaeig", "cluster"} & set(subcommands)
+    assert summary["trajectory_animation"]["status"] == "NOT_APPLICABLE"
+    assert summary["not_applicable_analyses"]["pca"]["reason"] == "INSUFFICIENT_TEMPORAL_FRAMES"
+    assert summary["not_applicable_analyses"]["rmsd"]["reason"] == "SINGLE_FRAME_TRIVIAL_SELF_REFERENCE"
+    assert "gyration" in summary["realized_analyses"]
+    assert any(item["analysis"] == "gyration" and item["status"] == "produced"
+               for item in summary["analysis_outcomes"])
+    assert any(item["analysis"] == "pca" and item["status"] == "not-applicable"
+               for item in summary["analysis_outcomes"])
+    assert summary["produced"]
+
+
 def test_run_standalone_rejects_incomplete_inputs(tmp_path):
     (tmp_path / "only.xtc").write_bytes(b"x")
     inputs = sa.discover_inputs([tmp_path])

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,7 +172,17 @@ def _atomic_write_ascii(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        # Tcl/VMD may briefly hold the destination open on Windows while it
+        # polls the state file. Keep the atomic replacement contract and retry
+        # only that transient sharing denial; do not erase a persistent error.
+        for attempt in range(8):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
     finally:
         try:
             temporary.unlink()

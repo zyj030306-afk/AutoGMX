@@ -229,6 +229,18 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
         inherited_warnings = ()
         if aid in _CHAIN[1:]:
             dependencies = (dependency_key(aid, obj),)
+            # A capability gate is a deliberate mathematical non-applicability,
+            # not an execution failure inherited from the unavailable PCA.
+            if entries and entries[0][0].get('status') == 'not-applicable':
+                registry.register(AnalysisResult(
+                    **identity, status=AnalysisStatus.NOT_APPLICABLE,
+                    dependencies=dependencies,
+                    details={'capability_status': entries[0][0].get('capability_status'),
+                             'capability_reason': entries[0][0].get('capability_reason'),
+                             'frame_count': entries[0][0].get('frame_count'),
+                             'temporal_semantics': entries[0][0].get('temporal_semantics')},
+                ))
+                continue
             decision = registry.dependency(dependencies[0])
             if not decision.allows_scientific_interpretation:
                 registry.register(registry.blocked_from_dependency(**dict(analysis_id=aid, object_id=obj), dependency=decision))
@@ -260,7 +272,15 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                 or f'Current outcome: {raw_status}',
             )
         if status is not AnalysisStatus.SUCCESS:
-            registry.register(AnalysisResult(**identity, status=status, failure=failure, dependencies=dependencies))
+            registry.register(AnalysisResult(
+                **identity, status=status, failure=failure, dependencies=dependencies,
+                details={
+                    'capability_status': first.get('capability_status'),
+                    'capability_reason': first.get('capability_reason'),
+                    'frame_count': first.get('frame_count'),
+                    'temporal_semantics': first.get('temporal_semantics'),
+                } if status is AnalysisStatus.NOT_APPLICABLE else {},
+            ))
             continue
 
         validated = []

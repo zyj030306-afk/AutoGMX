@@ -1,6 +1,6 @@
 [project]
 name = "autogmx-workflow"
-version = "0.6.26"
+version = "0.6.27"
 description = "Safe, resumable Python + GROMACS molecular dynamics workflow"
 requires-python = ">=3.10"
 dependencies = [

@@ -91,6 +91,17 @@ ROOT_FILES = (
     "docs/updates/ANALYSIS_CLOSURE_V15_REPORT.md",
     "docs/updates/RELEASE_NOTES_v0.6.26.md",
     "docs/updates/v0.6.26.md",
+    "docs/updates/GUI_WHEEL_SAFETY_V15_PRE_REPAIR_AUDIT.md",
+    "docs/updates/GUI_WHEEL_SAFETY_V15_REPORT.md",
+    "docs/updates/ANALYSIS_RESUME_V16_PRE_REPAIR_AUDIT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_PRE_REPAIR_AUDIT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_REPORT.md",
+    "docs/updates/COMPARISON_PROVENANCE_V16_FOLLOWUP_FINDINGS.md",
+    "docs/updates/TRAJECTORY_CAPABILITY_V17_PRE_REPAIR_AUDIT.md",
+    "docs/updates/TRAJECTORY_CAPABILITY_V17_REPORT.md",
+    "docs/updates/SINGLE_FRAME_PLOTTING_V17_REPORT.md",
+    "docs/updates/RELEASE_NOTES_v0.6.27.md",
+    "docs/updates/v0.6.27.md",
 )
 IGNORED_PARTS = {
     "runtime", "dist", "__pycache__", ".pytest_cache", ".git",
@@ -100,6 +111,11 @@ IGNORED_SUFFIXES = {
     ".pyc", ".pyo", ".exe", ".dll", ".xtc", ".trr", ".edr", ".tpr",
     ".cpt", ".log", ".tmp", ".bak", ".bat", ".ps1", ".iss", ".nsi",
     ".spec",
+}
+LOCAL_ONLY_DESIGN_DRAFTS = {
+    "docs/superpowers/plans/2026-09-29-v0627-gui-wheel-safe-controls.md",
+    "docs/superpowers/plans/2026-09-29-v0627-persistent-analysis-resume.md",
+    "docs/superpowers/plans/2026-09-30-comparison-provenance-p0.md",
 }
 FIXED_ZIP_TIME = (2026, 9, 9, 0, 0, 0)
 
@@ -139,6 +155,8 @@ def _included_files(root: Path) -> list[Path]:
         if not path.is_file():
             continue
         relative = path.relative_to(root)
+        if relative.as_posix() in LOCAL_ONLY_DESIGN_DRAFTS:
+            continue
         if IGNORED_PARTS.intersection(relative.parts):
             continue
         if path.suffix.lower() in IGNORED_SUFFIXES:

@@ -96,6 +96,20 @@ def test_source_paths_exclude_generated_runtime_install_state(tmp_path: Path, mo
     assert local_state not in selected
 
 
+def test_local_untracked_design_drafts_are_not_in_source_or_linux_payload() -> None:
+    server_archives = _load_packaging_module("build_server_release")
+
+    source = {path.relative_to(ROOT).as_posix() for path in archives.source_paths()}
+    linux = {path.relative_to(ROOT).as_posix() for path in server_archives._included_files(ROOT)}
+    drafts = {
+        "docs/superpowers/plans/2026-09-29-v0627-gui-wheel-safe-controls.md",
+        "docs/superpowers/plans/2026-09-29-v0627-persistent-analysis-resume.md",
+        "docs/superpowers/plans/2026-09-30-comparison-provenance-p0.md",
+    }
+    assert not drafts & source
+    assert not drafts & linux
+
+
 def test_active_release_identity_is_synchronized() -> None:
     current = versioning.authoritative_version(ROOT)
     assert versioning.check_version_consistency(ROOT).ok

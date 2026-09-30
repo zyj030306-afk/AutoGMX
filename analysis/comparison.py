@@ -332,6 +332,26 @@ class ComparisonEngine:
             )
         reference_status = _source_status(reference)
         comparator_status = _source_status(comparator)
+        if reference_status == "not_applicable" and comparator_status == "not_applicable":
+            return self._diagnostic_result(
+                reference.key, reference_id, comparator_id,
+                "not_applicable_both", "Both metrics are not applicable to their trajectories",
+                reference=reference, comparator=comparator,
+            )
+        if reference_status == "not_applicable":
+            return self._diagnostic_result(
+                reference.key, reference_id, comparator_id,
+                "reference_not_applicable" if _is_capability_not_applicable(reference) else "not_applicable",
+                str(reference.provenance.get("warning") or "Reference metric is not applicable"),
+                reference=reference, comparator=comparator,
+            )
+        if comparator_status == "not_applicable":
+            return self._diagnostic_result(
+                reference.key, reference_id, comparator_id,
+                "comparator_not_applicable" if _is_capability_not_applicable(comparator) else "not_applicable",
+                str(comparator.provenance.get("warning") or "Comparator metric is not applicable"),
+                reference=reference, comparator=comparator,
+            )
         if reference_status != "ok":
             return self._diagnostic_result(
                 reference.key,
@@ -374,6 +394,12 @@ class ComparisonEngine:
                 compatibility_error,
                 reference=reference,
                 comparator=comparator,
+            )
+        if _temporal_semantics(reference) == "SNAPSHOT":
+            return self._diagnostic_result(
+                reference.key, reference_id, comparator_id,
+                "snapshot_only", "Two snapshot values are not a temporal comparison",
+                reference=reference, comparator=comparator,
             )
 
         try:
@@ -1067,7 +1093,10 @@ def _metric_level_diagnostics(
         status = _source_status(source)
         if (
             status in {"invalid", "unavailable", "not_applicable", "legacy_unverified"}
-            and source.key.target in {"invalid", "unavailable", "not_applicable", "legacy_unverified"}
+            and (
+                source.key.target in {"invalid", "unavailable", "not_applicable", "legacy_unverified"}
+                or status == "not_applicable" and _is_capability_not_applicable(source)
+            )
             and source.key.output_kind is None
         ):
             diagnostics[source.key.identity] = source
@@ -1138,6 +1167,13 @@ def _compatibility(reference: SeriesSource, comparator: SeriesSource) -> tuple[s
     comparator_x = _x_semantic(comparator.series.x_unit)
     if reference_x != comparator_x:
         return None, f"x semantic differs: {reference_x} vs {comparator_x}"
+    left_temporal = _temporal_semantics(reference)
+    right_temporal = _temporal_semantics(comparator)
+    if left_temporal != right_temporal:
+        return None, (
+            "SNAPSHOT_VS_DYNAMIC_INCOMPATIBLE: temporal semantics differ: "
+            f"{left_temporal} vs {right_temporal}"
+        )
 
     ref_provenance = reference.provenance
     cmp_provenance = comparator.provenance
@@ -1268,6 +1304,35 @@ def _compatibility(reference: SeriesSource, comparator: SeriesSource) -> tuple[s
             f"{comparator_mode or 'unspecified'}"
         )
     return _join_warnings(warnings), None
+
+
+def _temporal_semantics(source: SeriesSource) -> str:
+    """Use recorded frame provenance, never assume a legacy RMSF row is time."""
+    direct = str(source.provenance.get("temporal_semantics") or "").upper()
+    if direct in {"SNAPSHOT", "TIME_SERIES"}:
+        return direct
+    parameters = source.provenance.get("parameters")
+    if isinstance(parameters, Mapping):
+        recorded = str(parameters.get("temporal_semantics") or "").upper()
+        if recorded in {"SNAPSHOT", "TIME_SERIES"}:
+            return recorded
+        count = parameters.get("frame_count")
+        if isinstance(count, int) and count > 0:
+            return "SNAPSHOT" if count == 1 else "TIME_SERIES"
+    if _x_semantic(source.series.x_unit) == "time":
+        count = len(source.series.y)
+        if count > 0:
+            return "SNAPSHOT" if count == 1 else "TIME_SERIES"
+    return "LEGACY_TEMPORAL_SEMANTICS_UNKNOWN"
+
+
+def _is_capability_not_applicable(source: SeriesSource) -> bool:
+    parameters = source.provenance.get("parameters")
+    return bool(
+        source.provenance.get("capability_status") in {"NOT_APPLICABLE", "NOT_APPLICABLE_DEPENDENCY"}
+        or isinstance(parameters, Mapping)
+        and parameters.get("capability_status") in {"NOT_APPLICABLE", "NOT_APPLICABLE_DEPENDENCY"}
+    )
 
 
 def tpr_reference_key(provenance: Mapping[str, object]) -> str | None:
@@ -2257,6 +2322,10 @@ def discover_metric_sources(
                 "unit": trace.get("unit"),
                 "warnings": warnings,
                 "trust_status": result.status.value,
+                "capability_status": result.details.get("capability_status"),
+                "capability_reason": result.details.get("capability_reason"),
+                "frame_count": result.details.get("frame_count"),
+                "temporal_semantics": result.details.get("temporal_semantics"),
             }
             key = MetricSeriesKey(metric, _target_from_provenance(provenance, result.object_id, metric),
                                   output_kind, str(trace["unit"]) if trace.get("unit") is not None else None)

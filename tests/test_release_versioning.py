@@ -474,10 +474,10 @@ def test_docs_release_workflow_contract_is_explicit() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     release_notes = (ROOT / "docs" / "updates" / "v0.6.17.md").read_text(encoding="utf-8")
     current_commands = (
-        "python packaging/versioning.py set 0.6.26",
+        "python packaging/versioning.py set 0.6.27",
         "python packaging/versioning.py check",
         "python packaging/build_release_archives.py --source-only",
-        "python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.26 --release-version 0.6.26",
+        "python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.27 --release-version 0.6.27",
     )
     historical_commands = (
         "python packaging/versioning.py set 0.6.18",

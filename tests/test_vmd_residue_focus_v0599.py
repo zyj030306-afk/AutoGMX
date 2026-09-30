@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -271,6 +272,50 @@ def test_oversized_wire_integers_stay_inside_protocol_error_boundary(
         initialize_focus_session(
             tmp_path, _focus(atom_indices=(1_000_000_000,))
         )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing denial only")
+def test_atomic_focus_state_retries_transient_windows_sharing_denial(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    path = tmp_path / "selected_residues.state"
+    path.write_text("old", encoding="ascii")
+    real_replace = focus_protocol.os.replace
+    attempts = 0
+
+    def temporarily_locked(source, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("transient sharing denial")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(focus_protocol.os, "replace", temporarily_locked)
+    focus_protocol._atomic_write_ascii(path, "new")
+    assert attempts == 3
+    assert path.read_text(encoding="ascii") == "new"
+    assert not path.with_suffix(".state.tmp").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing denial only")
+def test_atomic_focus_state_preserves_old_bytes_when_lock_persists(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    path = tmp_path / "selected_residues.state"
+    path.write_text("old", encoding="ascii")
+    attempts = 0
+
+    def persistently_locked(_source, _target):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("persistent sharing denial")
+
+    monkeypatch.setattr(focus_protocol.os, "replace", persistently_locked)
+    with pytest.raises(PermissionError, match="persistent"):
+        focus_protocol._atomic_write_ascii(path, "new")
+    assert attempts == 8
+    assert path.read_text(encoding="ascii") == "old"
+    assert not path.with_suffix(".state.tmp").exists()
 
 
 def test_python_and_tcl_bound_state_reads_to_four_mib(

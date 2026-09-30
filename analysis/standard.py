@@ -27,6 +27,7 @@ from analysis.scientific_validation import (
 from analysis.sasa_validation_runtime import SASAValidationRuntimeContext
 from analysis.sasa_surface import audit_sasa_surface, validate_sasa_output_subset
 from analysis.trajectory_roles import AnalysisTrajectoryRouter
+from analysis.trajectory_capability import decision_for_role
 from analysis.scientific_identity import (
     GEOMETRY_UNFITTED_METRICS,
     SASA_COMPONENT_IMAGE_REFERENCE,
@@ -1975,6 +1976,29 @@ def run_standard_analyses(
             provenance[str(path)] = item
         return outcome
 
+    def role_capability(analysis: str, role: str):
+        profile = options.get("trajectory_capability_profile")
+        return (
+            decision_for_role(profile, analysis, role)
+            if isinstance(profile, Mapping) else None
+        )
+
+    def record_role_not_applicable(analysis: str, target: str, role: str) -> bool:
+        decision = role_capability(analysis, role)
+        if decision is None or decision.runnable:
+            return False
+        outcome = record_outcome(
+            analysis, target, "not-applicable", reason=decision.reason,
+        )
+        outcome.update({
+            "capability_status": decision.status,
+            "capability_reason": decision.reason,
+            "frame_count": decision.frame_count,
+            "temporal_semantics": "SNAPSHOT" if decision.frame_count == 1 else "UNKNOWN",
+            "trajectory_role": role,
+        })
+        return True
+
     def run_optional(
         command: ResolvedAnalysisCommand,
         *,
@@ -2133,6 +2157,9 @@ def run_standard_analyses(
             for label, fit, measure in specs:
                 ligand_pose = str(measure).startswith("Ligand") and fit == "Backbone"
                 if ligand_pose:
+                    decision = role_capability("rmsd", "ReceptorRelativeLigandTrajectory")
+                    if decision is not None and not decision.runnable:
+                        continue
                     candidate = trajectory_router.receptor_relative_ligand
                     if (
                         candidate is None
@@ -2162,6 +2189,10 @@ def run_standard_analyses(
                 else ("complex" if measure == "Complex" else "receptor")
             )
             ligand_pose = str(measure).startswith("Ligand") and fit == "Backbone"
+            if ligand_pose and record_role_not_applicable(
+                "rmsd", label, "ReceptorRelativeLigandTrajectory"
+            ):
+                continue
             image_definition = dict(options.get("ligand_image_definition") or {}) if ligand_pose else None
             metric_trajectory = (
                 trajectory_router.receptor_relative_ligand
@@ -2281,6 +2312,10 @@ def run_standard_analyses(
         for label, group, residue, object_role in rmsf_specs:
             out = root / "rmsf" / f"{label}.xvg"
             positional_ligand = object_role == "ligand"
+            if positional_ligand and record_role_not_applicable(
+                "rmsf", label, "ReceptorRelativeLigandTrajectory"
+            ):
+                continue
             rmsf_trajectory = (
                 trajectory_router.receptor_relative_ligand
                 if positional_ligand else Path(fitted_xtc)
@@ -2361,6 +2396,10 @@ def run_standard_analyses(
         for ligand_group in ligand_groups:
             label = ligand_label(ligand_group)
             out = root / "rmsf" / f"{label}_positional_atoms.xvg"
+            if record_role_not_applicable(
+                "rmsf", f"{label}_positional_atoms", "ReceptorRelativeLigandTrajectory"
+            ):
+                continue
             image_definition = dict(options.get("ligand_image_definition") or {})
             relative_trajectory = trajectory_router.receptor_relative_ligand
             if relative_trajectory is None or image_definition.get("status") != "VALID":

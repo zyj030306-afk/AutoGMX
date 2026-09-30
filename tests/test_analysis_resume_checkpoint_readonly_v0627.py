@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from workflow.runner import CheckpointInspection, CommandRunner
+from version import __version__
 
 
 def _counter_command(output_name: str) -> list[str]:
@@ -24,8 +25,8 @@ def _legacy_checkpoint(runner: CommandRunner, command: list[str], cwd: Path, out
     runner.run(command, cwd=cwd, expected_outputs=[output])
     current = next(runner.command_checkpoints.glob("*.json"))
     payload = json.loads(current.read_text(encoding="utf-8"))
-    payload["identity"]["autogmx_version"] = "0.6.26"
-    legacy = current.with_name("legacy-v0626.json")
+    payload["identity"]["autogmx_version"] = __version__
+    legacy = current.with_name("legacy-same-version.json")
     legacy.write_text(json.dumps(payload), encoding="utf-8")
     current.unlink()
     return legacy

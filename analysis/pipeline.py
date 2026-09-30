@@ -36,6 +36,10 @@ from .scientific_validation import validate_scientific_evidence
 from .result_model import AnalysisStatus
 from .result_registry import write_frozen_registry
 from .scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
+from .trajectory_capability import (
+    apply_capability_to_standard_outcomes,
+    build_trajectory_capability_profile,
+)
 
 from .free_energy import run_mmpbsa
 from .capabilities import probe_analysis_features, scientific_backend_fingerprint
@@ -951,6 +955,12 @@ def _analyze_replica(
         end_ps=end_ps,
         cache_path=analysis_root / ".analysis_cache" / "sampling.json",
     )
+    preflight_profile = build_trajectory_capability_profile(
+        sampling.get("selected_interval_frames"), selected_analyses,
+        reference_mode=str(analysis_options.get("rmsd_reference_mode") or "first_analyzed_frame"),
+        selected_start_ps=start_ps, selected_end_ps=end_ps,
+    )
+    sampling["trajectory_capability_preflight"] = preflight_profile.as_dict()
     sampling_path = analysis_root / "analysis_sampling.json"
     sampling_path.parent.mkdir(parents=True, exist_ok=True)
     sampling_path.write_text(
@@ -1095,6 +1105,10 @@ def _analyze_replica(
         end_ps=end_ps,
         capture_effective_reference=(
             analysis_options["rmsd_reference_mode"] == "first_analyzed_frame"
+            and (
+                "rmsd" not in preflight_profile.decisions
+                or preflight_profile.decisions["rmsd"].runnable
+            )
         ),
         generate_complex_only=bool(
             analysis_options.get("generate_complex_only_trajectory", False)
@@ -1255,10 +1269,42 @@ def _analyze_replica(
         ) if isinstance(spatial_analysis.get(key), Mapping)
     })
     plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    role_counts: dict[str, int] = {}
+    for role, record in (processed.get("trajectory_roles") or {}).items():
+        if isinstance(record, Mapping) and isinstance(record.get("frame_count"), int):
+            role_counts[str(role)] = int(record["frame_count"])
+    heavy_actual_record = (sampling.get("heavy_analyses") or {}).get("actual_sampling") or {}
+    if isinstance(heavy_actual_record.get("frame_count"), int):
+        role_counts["heavy"] = int(heavy_actual_record["frame_count"])
+    selected_count = (sampling.get("actual_sampling") or {}).get("frame_count")
+    if not isinstance(selected_count, int):
+        selected_count = sampling.get("selected_interval_frames")
+    capability_profile = build_trajectory_capability_profile(
+        selected_count, selected_analyses,
+        reference_mode=str(analysis_options.get("rmsd_reference_mode") or "first_analyzed_frame"),
+        selected_start_ps=start_ps, selected_end_ps=end_ps,
+        role_frame_counts=role_counts, stage="realized",
+    )
+    realized_selection = capability_profile.realized_selection(selected_analyses)
+    blocked_selection = {
+        name: decision.as_dict() for name, decision in capability_profile.decisions.items()
+        if not decision.runnable
+    }
+    for name in blocked_selection:
+        analysis_options[name] = False
+    analysis_options["trajectory_capability_profile"] = capability_profile.as_dict()
+    analysis_plan["trajectory_capability"] = capability_profile.as_dict()
+    analysis_plan["requested_analyses"] = list(selected_analyses)
+    analysis_plan["realized_analyses"] = list(realized_selection)
+    analysis_plan["not_applicable_analyses"] = blocked_selection
+    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    sampling["trajectory_capability_realized"] = capability_profile.as_dict()
+    sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
     standard = run_standard_analyses(
         gmx, tpr, processed["fitted"], edr, index, analysis_root, groups,
         analysis_options, runner,  # type: ignore[arg-type]
     )
+    apply_capability_to_standard_outcomes(standard, capability_profile)
     pbc_reference_path = Path(str(processed.get("pbc_reference", "")))
     try:
         pbc_reference_hash = hash_file_sha256(pbc_reference_path) if pbc_reference_path.is_file() else None
@@ -1341,7 +1387,7 @@ def _analyze_replica(
         len(standard.get("warnings", [])),
     )
     animation: dict[str, Any] = {}
-    if config.get("analysis", {}).get("trajectory_animation", False):
+    if config.get("analysis", {}).get("trajectory_animation", False) and "trajectory_animation" not in blocked_selection:
         runner.raise_if_cancelled()
         from .animation import generate_trajectory_animation
 
@@ -1355,6 +1401,14 @@ def _analyze_replica(
             fps=int(config.get("analysis", {}).get("animation_fps", 20)),
             cancel_check=runner.raise_if_cancelled,
         )
+    elif "trajectory_animation" in blocked_selection:
+        decision = capability_profile.decisions["trajectory_animation"]
+        animation = {"status": "NOT_APPLICABLE", "reason": decision.reason, "frame_count": decision.frame_count}
+        standard.setdefault("analysis_outcomes", []).append({
+            "id": "trajectory_animation:capability-gate", "analysis": "trajectory_animation",
+            "target": "capability-gate", "status": "not-applicable",
+            "outputs": [], "reason": decision.reason,
+        })
     plots: list[str] = []
     figure_records: list[dict[str, Any]] = []
     if animation.get("preview"):
@@ -1438,15 +1492,22 @@ def _analyze_replica(
     ) != AnalysisStatus.INVALID.value
 
     def record_derived(analysis: str, outputs: list[str], reason: str | None = None) -> None:
-        status = "upstream-missing" if not pca_usable else "failed" if reason else "produced"
+        decision = capability_profile.decisions.get(analysis)
+        status = (
+            "not-applicable" if decision is not None and not decision.runnable else
+            "upstream-missing" if not pca_usable else "failed" if reason else "produced"
+        )
         outcome_id = f"{analysis}:pc1-pc2-projection"
         standard.setdefault("analysis_outcomes", []).append({
             "id": outcome_id, "analysis": analysis, "target": "pc1-pc2-projection",
             "status": status, "outputs": outputs,
             "reason": (
+                decision.reason if status == "not-applicable" else
                 "PCA projection was not produced or failed scientific validation"
                 if not pca_usable else reason
             ),
+            "capability_status": decision.status if decision else None,
+            "frame_count": decision.frame_count if decision else None,
         })
         for output in outputs:
             standard.setdefault("provenance", {})[output] = {
@@ -1463,7 +1524,7 @@ def _analyze_replica(
                 "PCAConfidenceAssessment": pca_confidence_assessment,
             }
 
-    if config.get("analysis", {}).get("free_energy_landscape", True) and pca_usable:
+    if config.get("analysis", {}).get("free_energy_landscape", True) and pca_usable and "free_energy_landscape" not in blocked_selection:
         runner.raise_if_cancelled()
         try:
             landscape = [
@@ -1491,7 +1552,7 @@ def _analyze_replica(
     # locate geometric FEL basins and map each to a representative frame. Purely
     # post-processing — it never alters the standard analysis flow above.
     basin_analysis: dict[str, Any] = {}
-    if config.get("analysis", {}).get("free_energy_basins", True) and pca_usable:
+    if config.get("analysis", {}).get("free_energy_basins", True) and pca_usable and "free_energy_basins" not in blocked_selection:
         runner.raise_if_cancelled()
         try:
             from analysis.energy_landscape import analyze_energy_landscape
@@ -1754,6 +1815,9 @@ def _analyze_replica(
                 **standard,
                 "warnings": standard.get("warnings", []) + plot_warnings,
                 "sampling": sampling,
+                "trajectory_capability": capability_profile.as_dict(),
+                "requested_analyses": list(selected_analyses),
+                "realized_analyses": list(realized_selection),
                 "multimer_mode": multimer_mode,
                 "aggregate_group": aggregate_group,
                 "aggregate_fingerprint": aggregate_fingerprint,
@@ -1799,6 +1863,10 @@ def _analyze_replica(
             "trajectory_roles": dict(processed.get("trajectory_roles") or {}),
             "spatial_analysis": dict(processed.get("spatial_analysis") or {}),
             "sampling": sampling,
+            "trajectory_capability": capability_profile.as_dict(),
+            "requested_analyses": list(selected_analyses),
+            "realized_analyses": list(realized_selection),
+            "not_applicable_analyses": blocked_selection,
             "sampling_record": str(sampling_path),
             "analysis_plan": str(plan_path),
             "gromacs_capabilities": capabilities,
