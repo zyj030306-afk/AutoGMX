@@ -50,3 +50,33 @@ python -m pytest tests/test_analysis_persistent_resume_v0627.py --basetemp .test
 ```
 
 The complete six-file focused invocation was run after the repair; its first attempt exposed only stale serialized-catalog assertions, which were migrated above. The final persistent and focused adapter suites pass; the remaining warning is the pre-existing MDAnalysis XTC reader finalizer warning and pytest cache permissions warning.
+
+## Controller verification after the final test-fixture migration
+
+Command:
+
+```text
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider --basetemp .pytest-tmp-task9-controller-focused tests/test_analysis_resume_manifest_v0627.py tests/test_analysis_resume_checkpoint_readonly_v0627.py tests/test_analysis_persistent_resume_v0627.py tests/test_analysis_resume_gui_v0627.py tests/test_analysis_resume_confirmation_v0627.py tests/test_analysis_resume_requests_v0627.py -q
+```
+
+Complete result: `105 passed, 8 warnings in 33.41s`.
+
+Warnings were the pre-existing MDAnalysis `XTCReader.__del__` / `_xdr` teardown warning in eight fixture cases; no failures occurred.
+
+## Round 2 regression coverage
+
+Added targeted adapter/gate regression coverage without changing production code:
+
+- selected-residue reconstruction keeps a single rebuilt catalog request, rejects a topology change that occurs during catalog construction, and rejects duplicate stable keys;
+- comparison restore reports `pending` for missing and untrusted datasets, `runnable` for trusted datasets without a complete comparison, and `reused` only when the matching request plus summary/report are present;
+- existing persistent-resume coverage continues to verify the primitive-only request and rebuilt catalog contract.
+
+Command and full result:
+
+```text
+$env:QT_QPA_PLATFORM='offscreen'; python -m pytest -p no:cacheprovider tests/test_analysis_resume_requests_v0627.py tests/test_analysis_persistent_resume_v0627.py --basetemp .test-tmp-r2 -q
+...................                                                      [100%]
+19 passed, 6 warnings in 17.11s
+```
+
+The six warnings are the pre-existing MDAnalysis XTC reader finalizer warning in persistent-resume fixtures.
