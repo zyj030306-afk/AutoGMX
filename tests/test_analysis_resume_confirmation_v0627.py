@@ -214,7 +214,7 @@ def test_legacy_partial_publication_is_fail_closed(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode,value", [("first", None), ("frame", 17), ("time_ns", 2.75)])
 def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, tmp_path, mode, value):
     from selected_residue_v0601_helpers import make_analysis_page, make_catalog, make_workflow_request
-    from app.gui.main_window import _analysis_request_json
+    from analysis.resume import selected_residue_request_json
     from analysis.residue_dynamics import ReferenceFrameRequest
     page = make_analysis_page(monkeypatch)
     original_catalog = make_catalog()
@@ -235,10 +235,10 @@ def test_real_frozen_residue_widgets_restore_exact_reference(monkeypatch, tmp_pa
         "animation_max_frames": 100, "animation_fps": 24,
         "generate_complex_only": True, "multimer_mode": True,
         "report_language": "zh", "rmsd_reference_mode": "tpr",
-        "residue_request": _analysis_request_json(residue),
+            "residue_request": selected_residue_request_json(residue),
     }}
     try:
-        page._restore_frozen_request_controls(frozen)
+        page._restore_frozen_request_controls(frozen, verified_residue=residue)
         draft = page.residue_focus_panel.export_draft()
         assert draft.table_checked_keys == ("residue:0", "residue:1")
         assert draft.reference_mode == mode
@@ -263,11 +263,11 @@ def test_real_frozen_restore_rejects_missing_catalog_key_and_language(monkeypatc
     page = make_analysis_page(monkeypatch)
     raw = _analysis_request_json(make_workflow_request(tmp_path))
     try:
-        with pytest.raises(ValueError, match="catalog"):
+        with pytest.raises(ValueError, match="verified topology"):
             page._restore_frozen_request_controls({"request": {
                 "residue_request": {**raw, "catalog": None},
             }})
-        with pytest.raises(ValueError, match="absent from the frozen catalog"):
+        with pytest.raises(ValueError, match="verified topology"):
             page._restore_frozen_request_controls({"request": {
                 "residue_request": {**raw, "selected_keys": ["missing:key"]},
             }})

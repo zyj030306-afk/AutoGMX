@@ -40,7 +40,7 @@ from .phosphate_buffer_panel import PhosphateBufferPanel
 from .explicit_buffer_panel import ExplicitBufferPanel
 from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
-from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker
+from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
 from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
 from .analysis_resume_dialog import AnalysisResumeDialog
 from .residue_focus import (
@@ -12067,11 +12067,30 @@ class AnalysisPage(QWidget):
     def _start_comparison(self, request: ComparisonRequest, datasets=None) -> None:
         if request is None:
             return
+        available_datasets = dict(datasets or self._comparison_datasets)
+        decision = restore_comparison_request(
+            comparison_request_json(request), available_datasets,
+        )
+        if decision.state == "pending":
+            self._pending_comparison_request = request
+            self._comparison_status = "pending"
+            self._comparison_non_start_reason_code = "COMPARISON_PENDING_TRUST"
+            self.stage_label.setText(f"比较待处理：{decision.message}")
+            self._update_batch_report_buttons()
+            return
+        if decision.state == "reused":
+            self._pending_comparison_request = request
+            self._completed_comparison_root = Path(request.output_root)
+            self._completed_comparison_report = Path(request.output_root) / "COMPARISON_REPORT.md"
+            self._comparison_status = "succeeded"
+            self.stage_label.setText("比较已复用已验证的完整结果。")
+            self._update_batch_report_buttons()
+            return
         if self._comparison_thread is not None:
             # Do not discard a valid new request while an invalidated worker is
             # still shutting down.  The thread-finished path performs one retry.
             self._scheduled_comparison = (
-                request, dict(datasets or self._comparison_datasets),
+                request, available_datasets,
                 self._batch_generation, self._comparison_schedule_token,
             )
             return
@@ -12094,7 +12113,7 @@ class AnalysisPage(QWidget):
         thread = QThread(self)
         worker = ComparisonWorker(
             request,
-            dict(datasets or self._comparison_datasets),
+            available_datasets,
             self._comparison_cancel_event,
         )
         worker.moveToThread(thread)
@@ -12503,7 +12522,10 @@ class AnalysisPage(QWidget):
                     current, proposed_relocations=relocations,
                 )
                 prepared = self._prepare_frozen_single_analysis(current.request, approved)
-                self._restore_frozen_request_controls(current.request)
+                self._restore_frozen_request_controls(
+                    current.request,
+                    verified_residue=getattr(self, "_prepared_resume_residue_request", None),
+                )
             # All fallible decoding, relocation and QObject wiring precedes the
             # durable continuation boundary. Launch uses these exact objects.
             self._analysis_output_lease = lease
@@ -12898,6 +12920,7 @@ class AnalysisPage(QWidget):
                 if isinstance(fingerprint, list) and len(fingerprint) == 3 and topology_value:
                     fingerprint[0] = str(Path(topology_value).expanduser().resolve())
             decoded = decode_frozen_request(execution_request)
+            self._prepared_resume_residue_request = decoded.get("residue_request")
             worker = StandaloneAnalysisWorker(
                 decoded["inputs"], output_dir, decoded["selection"],
                 decoded["start_ns"], decoded["end_ns"], decoded["gmx"],
@@ -13616,7 +13639,9 @@ class AnalysisPage(QWidget):
             if callable(setter):
                 setter(not locked)
 
-    def _restore_frozen_request_controls(self, request: Mapping[str, object]) -> None:
+    def _restore_frozen_request_controls(
+        self, request: Mapping[str, object], *, verified_residue=None,
+    ) -> None:
         """Load effective frozen presentation values before locking widgets."""
         values = request.get("request", {})
         if not isinstance(values, Mapping):
@@ -13692,22 +13717,19 @@ class AnalysisPage(QWidget):
                 raise ValueError(f"frozen residue reference {mode} requires a finite non-negative number")
             elif mode == "frame" and (value < 1 or int(value) != value):
                 raise ValueError("frozen residue reference frame requires a positive integer")
-            snapshot = values.get("inputs_snapshot")
-            if not isinstance(snapshot, Mapping):
-                raise ValueError("frozen residue input snapshot is missing")
-            topology = snapshot.get("topology")
-            trajectory = snapshot.get("trajectory")
-            if not isinstance(topology, str) or not isinstance(trajectory, str):
-                raise ValueError("frozen residue request lacks topology or trajectory")
             try:
-                residue = _decode_residue_request(
-                    raw,
-                    SimpleNamespace(
+                residue = verified_residue
+                if residue is None:
+                    snapshot = values.get("inputs_snapshot")
+                    if not isinstance(snapshot, Mapping):
+                        raise ValueError("frozen residue input snapshot is missing")
+                    topology, trajectory = snapshot.get("topology"), snapshot.get("trajectory")
+                    if not isinstance(topology, str) or not isinstance(trajectory, str):
+                        raise ValueError("frozen residue request lacks topology or trajectory")
+                    residue = _decode_residue_request(raw, SimpleNamespace(
                         topology=Path(topology), trajectory=Path(trajectory),
-                        coordinates=Path(snapshot["coordinates"])
-                        if snapshot.get("coordinates") else None,
-                    ),
-                )
+                        coordinates=Path(snapshot["coordinates"]) if snapshot.get("coordinates") else None,
+                    ))
             except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
                     "frozen residue request cannot be rebuilt from the verified topology"

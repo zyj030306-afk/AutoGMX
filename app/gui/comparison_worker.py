@@ -1,12 +1,23 @@
 """Qt wrapper for the Qt-free comparison engine."""
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
 from PySide6.QtCore import QObject, Signal, Slot
 
 from analysis.comparison import ComparisonCancelled, ComparisonEngine
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
 from analysis.result_model import AnalysisStatus
 from analysis.resume import decode_comparison_request
+
+
+@dataclass(frozen=True)
+class ComparisonRestoreDecision:
+    state: str  # pending, runnable, reused
+    request: object
+    message: str
 
 
 def restore_comparison_request(payload, datasets):
@@ -21,11 +32,24 @@ def restore_comparison_request(payload, datasets):
     for dataset_id in required:
         dataset = datasets.get(dataset_id) if hasattr(datasets, "get") else None
         if dataset is None:
-            return None
+            return ComparisonRestoreDecision("pending", request, f"dataset {dataset_id} is missing")
         loaded = load_snapshot_or_legacy(dataset.output_dir)
         if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
-            return None
-    return request
+            return ComparisonRestoreDecision("pending", request, f"dataset {dataset_id} is not trusted complete")
+    root = Path(request.output_root)
+    request_path, summary_path, report_path = (
+        root / "comparison_request.json", root / "comparison_summary.json",
+        root / "COMPARISON_REPORT.md",
+    )
+    try:
+        saved = json.loads(request_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        saved = None
+    expected = dict(payload)
+    expected["output_root"] = "."
+    if saved == expected and summary_path.is_file() and report_path.is_file():
+        return ComparisonRestoreDecision("reused", request, "trusted complete comparison reused")
+    return ComparisonRestoreDecision("runnable", request, "trusted datasets released comparison work")
 
 
 class ComparisonWorker(QObject):

@@ -30,3 +30,23 @@ Implemented the Task 9 JSON-only adapters and reconstruction contract.
 ## Concerns
 
 The existing pre-Task-9 tests still construct old requests containing a serialized catalog and omit the verified input snapshot. Those cases now fail closed, as required. They should be updated by the controller’s Task 9 test revision to provide the exact topology identity and selected-residue primitives.
+
+## Round 1 repair
+
+- GUI restoration now receives the already rebuilt, verified selected-residue request from the execution preparation path. Relocated inputs therefore use the same transient verified topology/catalog in both the worker and panel while the durable request bytes remain unchanged.
+- Selected-residue reconstruction now uses race-aware input hashing before and after catalog construction and rejects missing **or duplicate** stable keys.
+- Removed the unreachable legacy catalog/Big Thesis decoders.
+- Comparison continuation is integrated into `_start_comparison`: untrusted/missing dataset snapshots leave work pending; matching complete comparison evidence is reused; otherwise trusted datasets release the request to the existing worker.
+- Migrated the Task 8 confirmation/persistent resume fixtures to the primitive-only request contract and explicit verified catalog reconstruction expectations.
+
+Commands and results:
+
+```text
+python -m py_compile analysis/resume.py app/gui/analysis_resume_worker.py app/gui/comparison_worker.py app/gui/main_window.py
+PASS
+
+python -m pytest tests/test_analysis_persistent_resume_v0627.py --basetemp .test-tmp-r1last -q
+14 passed, 7 warnings in 14.12s
+```
+
+The complete six-file focused invocation was run after the repair; its first attempt exposed only stale serialized-catalog assertions, which were migrated above. The final persistent and focused adapter suites pass; the remaining warning is the pre-existing MDAnalysis XTC reader finalizer warning and pytest cache permissions warning.

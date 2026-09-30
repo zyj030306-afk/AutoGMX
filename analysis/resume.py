@@ -1510,8 +1510,8 @@ def decode_selected_residue_request(value, *, verified_topology: Path,
             or type(fingerprint[1]) is not int):
         raise ValueError("frozen selected-residue topology fingerprint is invalid")
     topology = Path(verified_topology).expanduser().resolve()
-    digest = hashlib.sha256(topology.read_bytes()).hexdigest()
-    actual_fingerprint = (str(topology), topology.stat().st_size, digest)
+    before = hash_input("topology", topology)
+    actual_fingerprint = (before.resolved_path, before.size_bytes, before.sha256)
     if tuple(fingerprint) != actual_fingerprint:
         raise ValueError("verified topology does not match frozen selected-residue fingerprint")
     catalog = build_residue_catalog(topology)
@@ -1520,9 +1520,14 @@ def decode_selected_residue_request(value, *, verified_topology: Path,
     keys = raw["selected_keys"]
     if not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys) or len(set(keys)) != len(keys):
         raise ValueError("frozen selected-residue keys are invalid")
-    catalog_keys = {entry.key for entry in catalog.entries}
-    if any(key not in catalog_keys for key in keys):
+    by_key: dict[str, list[object]] = {}
+    for entry in catalog.entries:
+        by_key.setdefault(entry.key, []).append(entry)
+    if any(len(by_key.get(key, ())) != 1 for key in keys):
         raise ValueError("frozen selected-residue key is missing or ambiguous in verified topology")
+    after = hash_input("topology", topology)
+    if (after.resolved_path, after.size_bytes, after.sha256) != actual_fingerprint:
+        raise ResumeInputRaceError(topology)
     reference = raw["reference"]
     if not isinstance(reference, Mapping) or set(reference) != {"mode", "value"}:
         raise ValueError("frozen selected-residue reference is invalid")

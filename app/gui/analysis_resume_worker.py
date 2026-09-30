@@ -84,80 +84,12 @@ def _decode_residue_request(value, inputs):
         value, verified_topology=inputs.topology, verified_trajectory=inputs.trajectory,
         verified_coordinates=inputs.coordinates,
     )
-    """Unreachable legacy decoder retained only in historical source."""
-    return None
-    from analysis.residue_dynamics import ReferenceFrameRequest
-    from analysis.residue_selection import (
-        DihedralDefinition, ResidueCatalog, ResidueCatalogEntry,
-    )
-    from analysis.residue_workflow import SelectedResidueWorkflowRequest
-    if not isinstance(value, Mapping):
-        raise ValueError("frozen residue request is invalid")
-    raw_catalog = value.get("catalog") or {}
-    entries = []
-    for raw in raw_catalog.get("entries", ()):
-        entries.append(ResidueCatalogEntry(
-            key=str(raw["key"]), chain_label=str(raw["chain_label"]),
-            segid=str(raw["segid"]), chain_id=str(raw["chain_id"]),
-            resid=int(raw["resid"]), insertion_code=str(raw["insertion_code"]),
-            resname=str(raw["resname"]), residue_index=int(raw["residue_index"]),
-            atom_indices=tuple(int(x) for x in raw["atom_indices"]),
-            heavy_atom_indices=tuple(int(x) for x in raw["heavy_atom_indices"]),
-            atom_names=tuple(str(x) for x in raw["atom_names"]),
-            atom_masses=tuple(x if x is None else float(x) for x in raw["atom_masses"]),
-            dihedrals=tuple(DihedralDefinition(
-                name=str(item["name"]),
-                atom_indices=tuple(int(x) for x in item["atom_indices"]),
-            ) for item in raw.get("dihedrals", ())),
-        ))
-    catalog = ResidueCatalog(
-        entries=tuple(entries),
-        topology_atom_count=int(raw_catalog.get("topology_atom_count", 0)),
-        chain_source=str(raw_catalog.get("chain_source", "unknown")),
-        warning=raw_catalog.get("warning"),
-    )
-    reference = value.get("reference") or {}
-    return SelectedResidueWorkflowRequest(
-        topology=Path(value["topology"]), trajectory=Path(value["trajectory"]),
-        coordinates=Path(value["coordinates"]) if value.get("coordinates") else None,
-        ligand_resnames=tuple(value.get("ligand_resnames", ())), catalog=catalog,
-        selected_keys=tuple(value.get("selected_keys", ())),
-        reference=ReferenceFrameRequest(str(reference.get("mode", "first")), reference.get("value")),
-        topology_fingerprint=_fingerprint_tuple(value.get("topology_fingerprint")),
-        active_vmd_pid=value.get("active_vmd_pid"), active_vmd_mode=value.get("active_vmd_mode"),
-        active_vmd_signature=value.get("active_vmd_signature"),
-        active_vmd_manifest=Path(value["active_vmd_manifest"]) if value.get("active_vmd_manifest") else None,
-        active_vmd_topology_fingerprint=_fingerprint_tuple(
-            value.get("active_vmd_topology_fingerprint")
-        ),
-        output_dir=Path(value["output_dir"]), gmx=str(value.get("gmx", "gmx")),
-        multimer_mode=bool(value.get("multimer_mode", False)),
-        detected_protein_chain_count=value.get("detected_protein_chain_count"),
-        multimer_detection_source=str(value.get("multimer_detection_source", "unavailable")),
-        metrics=tuple(value.get("metrics", ())), start_ns=float(value.get("start_ns", 0.0)),
-        end_ns=value.get("end_ns"), max_analysis_frames=int(value.get("max_analysis_frames", 0)),
-        analyze_interactions=bool(value.get("analyze_interactions", False)),
-    )
 
 
 def _decode_big_request(value):
     if value is None:
         return None
     return decode_big_thesis_request(value)
-    from analysis.big_thesis_plotting import BigThesisPlotRequest
-    if not isinstance(value, Mapping):
-        raise ValueError("frozen Big Thesis request is invalid")
-    return BigThesisPlotRequest(
-        output_dir=Path(value["output_dir"]),
-        standard_root=Path(value["standard_root"]) if value.get("standard_root") else None,
-        selected_residue_root=Path(value["selected_residue_root"]) if value.get("selected_residue_root") else None,
-        plot_standard_rmsd=bool(value.get("plot_standard_rmsd", False)),
-        plot_standard_rmsf=bool(value.get("plot_standard_rmsf", False)),
-        plot_selected_rmsd=bool(value.get("plot_selected_rmsd", False)),
-        plot_selected_rmsf=bool(value.get("plot_selected_rmsf", False)),
-        unit_mode=str(value.get("unit_mode", "angstrom")),
-        max_render_points=int(value.get("max_render_points", 100_000)),
-    )
 
 
 def _identity_json(identity: InputIdentity) -> dict[str, object]:

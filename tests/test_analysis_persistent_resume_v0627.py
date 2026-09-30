@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass, replace
+import hashlib
 import json
 import sys
 import time
@@ -15,6 +16,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from analysis.resume import (
     acquire_output_lease,
     read_frozen_request,
+    selected_residue_request_json,
     transition_resume_state,
 )
 from analysis.standalone import AnalysisInputs
@@ -114,12 +116,13 @@ def test_inspect_worker_is_read_only(tmp_path):
     assert not (output_dir / ".analysis_cache" / "resume" / "writer.lock").exists()
 
 
-def test_selected_residue_fingerprints_round_trip_as_tuples(tmp_path):
+def test_selected_residue_reconstruction_rejects_unreadable_verified_topology(tmp_path):
     topology = tmp_path / "topology.tpr"
     trajectory = tmp_path / "trajectory.xtc"
     topology.write_bytes(b"tpr")
     trajectory.write_bytes(b"xtc")
-    fingerprint = (str(topology.resolve()), topology.stat().st_size, "a" * 64)
+    import hashlib
+    fingerprint = (str(topology.resolve()), topology.stat().st_size, hashlib.sha256(b"tpr").hexdigest())
     selected = SelectedResidueWorkflowRequest(
         topology=topology, trajectory=trajectory, coordinates=None,
         ligand_resnames=(), catalog=ResidueCatalog((), 0, "test"),
@@ -138,14 +141,12 @@ def test_selected_residue_fingerprints_round_trip_as_tuples(tmp_path):
             "animation_fps": 20, "max_analysis_frames": 0,
             "analysis_cpu_threads": 1, "generate_complex_only": False,
             "rmsd_reference_mode": "first_analyzed_frame", "multimer_mode": False,
-            "residue_request": _analysis_request_json(selected),
+            "residue_request": selected_residue_request_json(selected),
             "big_thesis_request": None, "big_thesis_only": False,
         }
     }
-    decoded = decode_frozen_request(request)["residue_request"]
-    assert isinstance(decoded.topology_fingerprint, tuple)
-    assert decoded.topology_fingerprint == fingerprint
-    assert decoded.active_vmd_topology_fingerprint is None
+    with pytest.raises(ValueError, match="trusted residue catalog"):
+        decode_frozen_request(request)
 
 
 def _rich_page(tmp_path, end_enabled):
@@ -170,13 +171,13 @@ def _rich_page(tmp_path, end_enabled):
     catalog = replace(catalog, entries=(
         replace(catalog.entries[0], dihedrals=(DihedralDefinition("phi", (0, 1, 2, 3)),)),
         replace(catalog.entries[1], atom_masses=(14.0, 12.0, None)),
-    ), warning="catalog warning")
+    ), warning=None)
     page._frozen_residue_request = make_workflow_request(
         tmp_path, topology=page._inputs.topology, trajectory=page._inputs.trajectory,
         catalog=catalog,
         coordinates=page._inputs.coordinates, ligand_resnames=("L01", "L02"),
         reference=ReferenceFrameRequest("time_ns", 2.5),
-        topology_fingerprint=(str(page._inputs.topology), 3, "a" * 64),
+        topology_fingerprint=(str(page._inputs.topology), 3, hashlib.sha256(b"tpr").hexdigest()),
         active_vmd_pid=4321, active_vmd_mode="full", active_vmd_signature="vmd-signature",
         active_vmd_manifest=tmp_path / "vmd.json",
         active_vmd_topology_fingerprint=(str(page._inputs.topology), 3, "b" * 64),
@@ -230,11 +231,20 @@ def test_disk_only_reconstruction_preserves_every_effective_field(
     # No original page, worker, snapshot, or domain request remains available.
     del page, snapshot, worker, lease
     disk = read_frozen_request(output)
+    expected = _rich_page(tmp_path, end_enabled)
+    monkeypatch.setattr(
+        "analysis.residue_selection.build_residue_catalog",
+        lambda _topology: expected._frozen_residue_request.catalog,
+    )
     decoded = decode_frozen_request(disk)
     # Independently construct expected values; never reuse pre-freeze objects.
-    expected = _rich_page(tmp_path, end_enabled)
     _assert_typed_equal(decoded["inputs"], expected._inputs)
-    _assert_typed_equal(decoded["residue_request"], expected._frozen_residue_request)
+    expected_residue = replace(
+        expected._frozen_residue_request, active_vmd_pid=None,
+        active_vmd_mode=None, active_vmd_signature=None,
+        active_vmd_manifest=None, active_vmd_topology_fingerprint=None,
+    )
+    _assert_typed_equal(decoded["residue_request"], expected_residue)
     _assert_typed_equal(decoded["big_thesis_request"], expected._frozen_big_thesis_request)
     controls = {
         "selection": ["rmsd"], "start_ns": 1.5, "end_ns": 4.0 if end_enabled else None,
@@ -250,7 +260,7 @@ def test_disk_only_reconstruction_preserves_every_effective_field(
     assert disk["request"] == {
         **{("report_language" if key == "language" else key): value for key, value in controls.items()},
         "inputs_snapshot": _analysis_request_json(expected._inputs),
-        "residue_request": _analysis_request_json(expected._frozen_residue_request),
+        "residue_request": selected_residue_request_json(expected._frozen_residue_request),
         "big_thesis_request": _analysis_request_json(expected._frozen_big_thesis_request),
         "selected_flags": ["rmsd", "trajectory_animation"], "end_enabled": end_enabled,
         "sampling_mode": "balanced", "animation_enabled": True,
