@@ -165,7 +165,7 @@ _INPUT_RELOCATED = "relocated"
 @dataclass(frozen=True)
 class _CachedInput:
     identity: InputIdentity
-    stat_identity: tuple[int, int, int, int]
+    stat_identity: tuple
 
 
 def _input_stat_identity(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -208,37 +208,36 @@ def hash_input(
     path = Path(path)
     resolved_before, before = _validated_input_path(path)
     initial_size = before.st_size
-    digest = hashlib.sha256()
-    bytes_read = 0
+    from workflow.file_identity import _stamp, exact_sha256
+    initial_stamp = _stamp(path)
+
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ResumeCancelled("input identity hashing cancelled")
+
     try:
-        with path.open("rb") as source:
-            while True:
-                # Check before the next read, so cancellation never consumes
-                # another bounded chunk after a callback asks us to stop.
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ResumeCancelled("input identity hashing cancelled")
-                chunk = source.read(_INPUT_CHUNK_BYTES)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                bytes_read += len(chunk)
-                if progress is not None:
-                    progress(path, bytes_read, initial_size)
+        digest = exact_sha256(path, cancel_check=check_cancel,
+            progress_callback=(lambda done, total: progress(path, done, total)) if progress else None)
     except FileNotFoundError as exc:
         raise ResumeInputRaceError(path) from exc
     except OSError as exc:
+        try:
+            if _stamp(path) != initial_stamp:
+                raise ResumeInputRaceError(path) from exc
+        except FileNotFoundError:
+            raise ResumeInputRaceError(path) from exc
         raise ValueError(f"Unable to read input file: {path}") from exc
     try:
         resolved_after, after = _validated_input_path(path)
     except FileNotFoundError as exc:
         raise ResumeInputRaceError(path) from exc
     if (
-        bytes_read != initial_size
+        _stamp(path) != initial_stamp
         or resolved_after != resolved_before
         or _input_stat_identity(after) != _input_stat_identity(before)
     ):
         raise ResumeInputRaceError(path)
-    return InputIdentity(role, str(path), resolved_after, bytes_read, digest.hexdigest())
+    return InputIdentity(role, str(path), resolved_after, initial_size, digest)
 
 
 def _cached_hash_input(
@@ -252,16 +251,18 @@ def _cached_hash_input(
     """Return a cached digest only after revalidating the caller's path."""
     path = Path(path)
     resolved_path, observed = _validated_input_path(path)
+    from workflow.file_identity import _stamp
+    observed_stamp = _stamp(path)
     entry = cached.get(resolved_path)
     if entry is not None:
-        if entry.stat_identity != _input_stat_identity(observed):
+        if entry.stat_identity != observed_stamp:
             raise ResumeInputRaceError(path)
         return entry.identity
     identity = hash_input(role, path, cancel_event=cancel_event, progress=progress)
     final_path, final_stat = _validated_input_path(path)
-    if final_path != resolved_path or _input_stat_identity(final_stat) != _input_stat_identity(observed):
+    if final_path != resolved_path or _stamp(path) != observed_stamp:
         raise ResumeInputRaceError(path)
-    cached[resolved_path] = _CachedInput(identity, _input_stat_identity(final_stat))
+    cached[resolved_path] = _CachedInput(identity, observed_stamp)
     return identity
 
 
@@ -1275,15 +1276,30 @@ def _inspect_checkpoint_evidence(root, check_cancel, progress, relocations=None)
             _no_links(path)
         if not cwd.resolve().is_relative_to(root) or any(not path.resolve().is_relative_to(root) for path in outputs):
             raise ValueError(f"检查点输出不属于当前目录：{marker.name}")
-        if relocated_inputs != inputs:
+        scientific = identity.get("scientific_identity")
+        if relocated_inputs != inputs and not isinstance(scientific, Mapping):
             from workflow.checkpoint import _same_output_content
             current_outputs = runner.bounded_fingerprint_registry.fingerprints(outputs)
             if not outputs or any(item.get("missing") or not item.get("size") for item in current_outputs) or not _same_output_content(
                 payload.get("output_fingerprints"), current_outputs
             ):
                 raise ValueError(f"重新定位输入的检查点输出未通过验证：{marker.name}")
-        result = runner.inspect_resume_checkpoint(command, cwd=cwd, stdin=identity.get("stdin"),
-                                                  required_inputs=relocated_inputs, expected_outputs=outputs)
+        from contextlib import nullcontext
+        from workflow.file_identity import exact_analysis_command_scope
+        scope = nullcontext()
+        if isinstance(scientific, Mapping):
+            sources = {str(role): (relocations or {}).get(Path(path), Path(path))
+                       for role, path in (identity.get("source_paths") or {}).items()}
+            for path, projected in zip(relocated_inputs, scientific.get("inputs", []), strict=True):
+                for role in projected.get("source_roles", []):
+                    sources[str(role)] = path
+            replacements = {str(old): str(new) for old, new in zip(inputs, relocated_inputs, strict=True)}
+            replacements.update({str(old): str(new) for old, new in (relocations or {}).items()})
+            command = [replacements.get(token, token) for token in command]
+            scope = exact_analysis_command_scope(root, {}, sources)
+        with scope:
+            result = runner.inspect_resume_checkpoint(command, cwd=cwd, stdin=identity.get("stdin"),
+                                                      required_inputs=relocated_inputs, expected_outputs=outputs)
         if not result.reusable:
             if relocated_inputs != inputs:
                 # Paths participate in checkpoint identity. Exact input-byte

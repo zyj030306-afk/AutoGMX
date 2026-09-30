@@ -467,6 +467,11 @@ def _make_dataset(
         prefix=group.prefix,
         inputs=inputs,
     )
+    inputs.dataset_id = dataset_id
+    inputs.dataset_label = label
+    inputs.binding_paths = {role: str(getattr(inputs, role))
+                           for role in ("topology", "trajectory", "coordinates", "energy", "index")
+                           if getattr(inputs, role) is not None}
     return AnalysisDataset(
         dataset_id=dataset_id,
         label=label,

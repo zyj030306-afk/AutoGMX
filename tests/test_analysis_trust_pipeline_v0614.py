@@ -92,6 +92,11 @@ def _setup(tmp_path, monkeypatch, replicas=1):
         reference.write_bytes(tpr.with_suffix(".gro").read_bytes())
         geometry_reference = output / "geometry_reference.gro"
         geometry_reference.write_bytes(reference.read_bytes())
+        boundary = getattr(_args[1], "boundary", None)
+        if boundary is not None:
+            for path, parents in ((geometry, [xtc]), (fitted, [geometry]),
+                                  (reference, [fitted]), (geometry_reference, [geometry])):
+                boundary.register_generated(path, parents=parents, role="synthetic_preprocess")
         source_hash = hashlib.sha256(xtc.read_bytes()).hexdigest()
         geometry_hash = hashlib.sha256(geometry.read_bytes()).hexdigest()
         aligned_hash = hashlib.sha256(fitted.read_bytes()).hexdigest()
@@ -142,7 +147,8 @@ def test_single_replica_publishes_real_trusted_report_and_numerical_results(tmp_
     assert (root / "report" / "MD_analysis_report.pdf").read_bytes().startswith(b"%PDF")
     provenance = json.loads((root / "manifest" / "run_manifest.json").read_text())
     assert provenance["system_atom_count"] == 10
-    assert provenance["source_trajectory"]["relative_path"].endswith("md.xtc")
+    assert provenance["source_trajectory"]["path_scope"] == "external_input"
+    assert provenance["source_trajectory"]["logical_path"] == "md.xtc"
     assert snapshot.get("clustering::backbone-gromos").status.value == "SUCCESS"
     cluster_command = next(command for command in runner.calls if command[1] == "cluster")
     assert cluster_command[cluster_command.index("-method") + 1] == "gromos"
@@ -197,6 +203,12 @@ def test_pipeline_passes_only_verified_multimer_geometry_anchor_evidence(
         reference.write_bytes(tpr.with_suffix(".gro").read_bytes())
         geometry_reference = output / "geometry_reference.gro"
         geometry_reference.write_bytes(reference.read_bytes())
+        boundary = getattr(_args[1], "boundary", None)
+        if boundary is not None:
+            for path, parents in ((clustered, [xtc]), (geometry, [clustered]),
+                                  (fitted, [geometry]), (reference, [fitted]),
+                                  (geometry_reference, [geometry])):
+                boundary.register_generated(path, parents=parents, role="synthetic_preprocess")
         source_hash = hashlib.sha256(xtc.read_bytes()).hexdigest()
         geometry_hash = hashlib.sha256(geometry.read_bytes()).hexdigest()
         result = {

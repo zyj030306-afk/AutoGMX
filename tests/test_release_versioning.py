@@ -471,13 +471,14 @@ def versioning_limit() -> int:
 
 
 def test_docs_release_workflow_contract_is_explicit() -> None:
+    from version import __version__
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     release_notes = (ROOT / "docs" / "updates" / "v0.6.17.md").read_text(encoding="utf-8")
     current_commands = (
-        "python packaging/versioning.py set 0.6.27",
+        f"python packaging/versioning.py set {__version__}",
         "python packaging/versioning.py check",
         "python packaging/build_release_archives.py --source-only",
-        "python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.27 --release-version 0.6.27",
+        f"python packaging/build_server_release.py --linux-only --output-dir dist/v{__version__} --release-version {__version__}",
     )
     historical_commands = (
         "python packaging/versioning.py set 0.6.18",

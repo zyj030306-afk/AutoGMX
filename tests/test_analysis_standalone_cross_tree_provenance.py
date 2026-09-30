@@ -46,7 +46,7 @@ def test_standalone_publishes_trusted_results_from_sibling_input_tree(tmp_path, 
     results_path = output / "results" / "analysis_results.json"
     assert all(path.is_file() for path in (run_path, artifact_path, results_path))
     run = json.loads(run_path.read_text(encoding="utf-8"))
-    assert run["schema_version"] == 2
+    assert run["schema_version"] == 3
     for role in ("input_structure", "tpr", "source_trajectory"):
         assert run[role]["path_scope"] == "external_input"
     assert run["analysis_trajectory"] == {

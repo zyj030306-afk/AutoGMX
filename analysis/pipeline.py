@@ -214,6 +214,7 @@ def _planned_analysis_definition(
     multimer_mode: bool,
     backend_fingerprint: Mapping[str, Any],
     capabilities: Mapping[str, Any] | None = None,
+    coordinates: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Build the scientific request before any integrated-resume decision.
 
@@ -348,6 +349,9 @@ def _planned_analysis_definition(
         "energy": {"sha256": hash_file_sha256(edr), "format": edr.suffix.casefold()},
         "index": {"sha256": hash_file_sha256(index), "format": index.suffix.casefold()},
     }
+    if coordinates is not None:
+        inputs["coordinates"] = {"sha256": hash_file_sha256(coordinates),
+                                 "format": coordinates.suffix.casefold()}
     planned = build_planned_analysis_definition(
         inputs=inputs,
         selected_analyses=selected_analyses,
@@ -670,10 +674,10 @@ def _validate_analysis_summary(
     }
     if (
         plan.get("input_locations") != current_locations
-        or plan.get("inputs") != current_plan_inputs
+        or any((plan.get("inputs") or {}).get(role) != value for role, value in current_plan_inputs.items())
     ):
         plan["input_locations"] = current_locations
-        plan["inputs"] = current_plan_inputs
+        plan["inputs"] = {**(plan.get("inputs") or {}), **current_plan_inputs}
         atomic_write_json(plan_path, plan)
     summary["input_content_identity"] = current_identity
     summary["input_locations"] = current_locations
@@ -876,11 +880,24 @@ def _analyze_replica(
 ) -> dict[str, Any]:
     """Run the complete configured analysis for one independent replica."""
     runner.raise_if_cancelled()
+    from .input_binding import (
+        AnalysisExecutionBoundary, BoundAnalysisRunner, admit_preprocessed_trajectories,
+        admit_heavy_trajectory, admit_spatial_trajectories,
+    )
     tpr, xtc, edr = production_files(project_root, config, replica=replica)
     missing = [str(path) for path in (tpr, xtc, edr) if not path.is_file()]
     if missing:
         raise FileNotFoundError("Production outputs required for analysis are missing: " + ", ".join(missing))
     index = project_root / "config" / "index.ndx"
+    coordinates = tpr.with_suffix(".gro")
+    boundary = AnalysisExecutionBoundary(analysis_root, {
+        "topology": tpr, "trajectory": xtc, "energy": edr,
+        "index": index, "coordinates": coordinates,
+    }, dataset_id=f"replica:{replica}")
+    runner = BoundAnalysisRunner(runner, boundary)
+    LOG.info("PROVENANCE_POLICY_PREFLIGHT: PASS; Dataset: replica %s; Source inputs: %s; Output directory: %s",
+             replica, boundary.sources, boundary.root)
+    boundary.source_identity()
     analysis_inputs = [tpr, xtc, edr, index]
     summary_path = analysis_root / "analysis_summary.json"
     groups = read_index_groups(index)
@@ -933,6 +950,7 @@ def _analyze_replica(
         multimer_mode=multimer_mode,
         backend_fingerprint=backend_fingerprint,
         capabilities=capabilities,
+        coordinates=coordinates,
     )
     recovered = _load_resumable_replica_summary(
         project_root, config, checkpoints, replica=replica,
@@ -942,6 +960,7 @@ def _analyze_replica(
         backend_fingerprint=backend_fingerprint,
     )
     if recovered is not None:
+        boundary.source_identity()
         return recovered
     start_ps = max(0.0, start_ns * 1000.0)
     end_ps = None if end_ns is None else end_ns * 1000.0
@@ -1049,8 +1068,10 @@ def _analyze_replica(
     )
     analysis_plan = build_analysis_plan(
             inputs={
+                "dataset_id": f"replica:{replica}",
                 "topology": str(tpr),
                 "trajectory": str(xtc),
+                "coordinates": str(coordinates),
                 "energy": str(edr),
                 "index": str(index),
             },
@@ -1074,6 +1095,7 @@ def _analyze_replica(
             cluster_cutoff_nm=float(analysis_options.get("cluster_cutoff_nm", 0.2)),
         )
     analysis_plan.update({
+        "execution_binding": boundary.as_dict(),
         "multimer_mode": multimer_mode,
         "aggregate_group": aggregate_group,
         "aggregate_fingerprint": aggregate_fingerprint,
@@ -1115,6 +1137,7 @@ def _analyze_replica(
         ),
         multimer_mode=multimer_mode,
     )
+    admit_preprocessed_trajectories(boundary, processed)
     requested_max_frames = int(
         analysis_options.get("max_analysis_frames", 5000) or 0
     )
@@ -1138,6 +1161,7 @@ def _analyze_replica(
         source_interval_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
         planned_stride=int(sampling.get("frame_stride", 1)),
     )
+    admit_heavy_trajectory(boundary, heavy_sampling, Path(processed["fitted"]))
     sampling["heavy_analyses"] = {
         key: (str(value) if isinstance(value, Path) else value)
         for key, value in heavy_sampling.items()
@@ -1167,6 +1191,7 @@ def _analyze_replica(
     validate_heavy_sampling_cap(
         heavy_sampling, sampling["heavy_analyses"]["actual_sampling"],
     )
+    analysis_plan["execution_binding"] = boundary.as_dict()
     analysis_plan["sampling"] = dict(sampling)
     analysis_plan["actual_sampling"] = dict(sampling.get("actual_sampling") or {})
     analysis_plan["heavy_analysis_sampling"] = dict(sampling.get("heavy_analyses") or {})
@@ -1249,6 +1274,7 @@ def _analyze_replica(
             } if bool({"rmsd", "rmsf"} & set(selected_analyses)) else None,
         }
         LOG.warning("V10 spatial trajectory preparation failed closed: %s", exc)
+    admit_spatial_trajectories(boundary, spatial_analysis, Path(processed["geometry"]))
     processed["spatial_analysis"] = spatial_analysis
     processed["trajectory_roles"].update(spatial_analysis.get("trajectory_roles") or {})
     analysis_options["trajectory_role_evidence"] = dict(processed["trajectory_roles"])
@@ -1680,11 +1706,13 @@ def _analyze_replica(
         if key not in {"topology", "time_range"}
     }
     object_registry.update({"multimer_mode": multimer_mode, "aggregate_group": aggregate_group})
+    boundary.source_identity()
     provenance = build_run_provenance(
-        root=project_root, project_id=project_root.name,
+        root=analysis_root, project_id=project_root.name,
         workflow_version=__version__, analysis_version=__version__,
         tpr=tpr, source_trajectory=xtc, analysis_trajectory=Path(processed["fitted"]),
         input_structure=coordinates, system_atom_count=len(atoms),
+        energy=edr, user_index=index,
         object_registry=object_registry, start_ps=start_ps, end_ps=end_ps,
         trajectory_frames=sampling.get("selected_interval_frames"),
         execution_id=(
@@ -1803,6 +1831,7 @@ def _analyze_replica(
     )
     result_snapshot = draft.freeze()
     with _publication_transaction(analysis_root):
+        boundary.source_identity()
         runner.raise_if_cancelled()
         scientific_report = generate_scientific_report(
             analysis_root,
@@ -1835,6 +1864,7 @@ def _analyze_replica(
             analysis_root, replica=replica,
         )
         summary = {
+            "execution_binding": boundary.as_dict(),
             "trust_status": AnalysisStatus.SUCCESS.value,
             "requires_reanalysis": False,
             "trust_snapshot": {key: getattr(result_snapshot, key) for key in (
@@ -1919,15 +1949,18 @@ def _analyze_replica(
                 method_version=__version__, analysis_definition_digest=digest_json(analysis_plan),
                 source_hashes={"analysis_trajectory": provenance.analysis_trajectory.sha256},
             )
+        boundary.source_identity()
         publish_manifest_revision(
             analysis_root, provenance, tuple(draft.artifacts._records.values()),
             results=result_snapshot.results, publication_state="analysis_complete",
             allow_new_execution=True,
         )
         write_frozen_registry(analysis_root / "results" / "analysis_results.json", result_snapshot)
+        boundary.verify_sources()
         verified = load_snapshot_or_legacy(analysis_root)
         if verified.status is not AnalysisStatus.SUCCESS:
             raise ValidationError(f"Analysis trust publication failed verification: {verified.failure}")
+        boundary.source_identity()
     checkpoints.complete(
         f"analysis_r{replica:03d}", [output], inputs=analysis_inputs,
     )

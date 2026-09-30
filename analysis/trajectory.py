@@ -942,6 +942,9 @@ def prepare_v10_spatial_analysis_trajectories(
                 },
             })
             if evidence.get("status") == "VALID":
+                admit = getattr(runner, "admit_native", None)
+                if callable(admit):
+                    admit(assembled_path, parent=geometry, evidence=evidence, role="SASAAnalysisTrajectory")
                 result["sasa_analysis_trajectory"] = assembled_path
                 result["trajectory_roles"]["SASAAnalysisTrajectory"] = evidence
         result["sasa_spatial_definition"] = definition
@@ -1063,6 +1066,9 @@ def prepare_v10_spatial_analysis_trajectories(
                     evidence["assembly_code"] = evidence.get("code")
                     evidence["code"] = "MULTICHAIN_LIGAND_ANCHOR_VALIDATED"
             if evidence.get("status") == "VALID":
+                admit = getattr(runner, "admit_native", None)
+                if callable(admit):
+                    admit(assembled_path, parent=geometry, evidence=evidence, role="ReceptorRelativeUnfitted")
                 output_path = output_dir / "receptor_relative_ligand.xtc"
                 command = [
                     gmx, "trjconv", "-s", str(geometry_reference), "-f", str(assembled_path),

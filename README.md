@@ -2,24 +2,30 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前软件版本为 **0.6.27**（单帧轨迹能力 V17，合并 GUI 滚轮保护、跨会话续分析与对比来源修复）。所选区间只有一帧时，静态指标仍可使用，动态指标会标为不适用；单点图显示真实数据标记。详见[更新说明索引](docs/updates/README.md)。真实 GROMACS runtime validation 尚未运行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> 当前源码版本为 **0.6.28**（数据集绑定审计与外部科学输入来源 V17.2.1）。增加来源冻结、派生轨迹链路和发布前检查，继续支持外部 TPR/XTC/GRO/EDR/NDX；保留 v0.6.27 的单帧保护、滚轮保护与跨会话续分析。详见[更新说明索引](docs/updates/README.md)。本轮未生成发行包；真实 Windows/GROMACS runtime validation 仍需用户执行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
 
 ## Release version synchronization
 
 正式发行前先准备匹配的发布记录，再按以下顺序执行：
 
 ```text
-python packaging/versioning.py set 0.6.27
+python packaging/versioning.py set 0.6.28
 python packaging/versioning.py check
 python packaging/build_release_archives.py --source-only
-python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.27 --release-version 0.6.27
+python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.28 --release-version 0.6.28
 ```
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。
 
-Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.27` 传入，包装器会原样交给 Python 发行入口。源码 ZIP 与 Linux TAR.GZ 的本版验证状态见[更新索引](docs/updates/README.md)；Windows EXE/成对归档未构建。归档文件数、清单和校验和只采用本版构建后的实测值。
+Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.28` 传入，包装器会原样交给 Python 发行入口。以上是发行操作示例，并非本轮已运行的命令。本版源码 ZIP、Linux TAR.GZ、Windows EXE/成对归档均未构建；归档文件数、清单和校验和只能在实际构建后记录。
 
-## 0.6.27 Trajectory Capability V17（当前版本）
+## 0.6.28 Dataset Binding / External Input Provenance V17.2.1（当前源码）
+
+- 三个同名数据集的 GUI→输入→计划→首条源命令追踪仍绑定 WT，错绑问题未复现；保留 dataset-ID 选择模型，仅增加诊断与断言。
+- 来源允许位于输出目录之外，派生产物仍严格限制在当前运行目录；输入变化、错绑、缺失和外来轨迹停止发布可信结果。RunProvenance schema 3 增加 EDR/用户 NDX，继续读取 schemas 1/2。
+- 分析命令检查点使用精确内容身份，并复用同会话的强哈希证据；源 GRO 变化使集成缓存失效。数值、PBC、SASA、P450 和重型采样保持不变。详见[本版记录](docs/updates/v0.6.28.md)及[回归报告](docs/updates/V17_2_1_REGRESSION_REPORT.md)。本版发行包未生成，真实 GROMACS/跨盘 IO/5+ GiB 性能尚待验证。
+
+## 0.6.27 Trajectory Capability V17（历史版本）
 
 - 所选时间区间实际只有一帧时，GUI 提示静态构象；RMSF、PCA、DCCM、聚类、FEL、动画和自参考 RMSD 在执行前标为不适用，SASA、Rg、距离、接触等静态指标继续。
 - 单点图显示标记和 `n=1`，报告不再用单点作时间波动、趋势或收敛性结论；快照值不会与轨迹均值自动作定量比较。
@@ -96,7 +102,7 @@ Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时�
 
 ## 0.6.12 历史章节：无体相盐
 
-0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前软件版本为 v0.6.27；平台发行状态以 [更新索引](docs/updates/README.md) 中本版实测记录为准。
+0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前源码版本为 v0.6.28；平台发行状态以 [更新索引](docs/updates/README.md) 中本版实测记录为准。
 
 ## 0.6.11 实时 MD 进度刷新
 

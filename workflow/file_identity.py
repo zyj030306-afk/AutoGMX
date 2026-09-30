@@ -121,6 +121,8 @@ class StrongFileIdentityRegistry:
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> str:
         resolved = Path(path).resolve()
+        if callable(cancel_check):
+            cancel_check()
         _validation_checkpoint(resolved)
         with self._lock:
             self.requests += 1
@@ -129,19 +131,30 @@ class StrongFileIdentityRegistry:
             cached = self._entries.get(before) if cacheable else None
             if cached is not None:
                 self.cache_hits += 1
+                if callable(progress_callback):
+                    progress_callback(before[3], before[3])
+                if callable(cancel_check):
+                    cancel_check()
+                if _stamp(resolved) != before:
+                    raise OSError(f"File changed during exact SHA-256 read: {resolved}")
                 return cached
             digest = hashlib.sha256()
             count = 0
             with resolved.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                while True:
                     _validation_checkpoint(resolved, count, before[3])
                     if callable(cancel_check):
                         cancel_check()
+                    block = stream.read(1024 * 1024)
+                    if not block:
+                        break
                     digest.update(block)
                     count += len(block)
                     if callable(progress_callback):
                         progress_callback(count, before[3])
             self.actual_full_reads += 1
+            if callable(cancel_check):
+                cancel_check()
             _validation_checkpoint(resolved, count, before[3])
             self.bytes_read += count
             if _stamp(resolved) != before:
@@ -166,8 +179,8 @@ _CURRENT_STRONG: ContextVar[StrongFileIdentityRegistry | None] = ContextVar(
 
 
 @contextmanager
-def strong_file_identity_scope() -> Iterator[StrongFileIdentityRegistry]:
-    registry = StrongFileIdentityRegistry()
+def strong_file_identity_scope(registry: StrongFileIdentityRegistry | None = None) -> Iterator[StrongFileIdentityRegistry]:
+    registry = registry if registry is not None else StrongFileIdentityRegistry()
     token = _CURRENT_STRONG.set(registry)
     try:
         yield registry
@@ -177,6 +190,29 @@ def strong_file_identity_scope() -> Iterator[StrongFileIdentityRegistry]:
 
 def current_strong_file_identity() -> StrongFileIdentityRegistry | None:
     return _CURRENT_STRONG.get()
+
+
+_EXACT_ANALYSIS_COMMAND: ContextVar[dict | None] = ContextVar(
+    "autogmx_exact_analysis_command", default=None,
+)
+
+
+@contextmanager
+def exact_analysis_command_scope(root: Path, source_identity: dict,
+                                 source_paths: dict):
+    """Opt analysis into exact inputs without changing MD/output hashing."""
+    token = _EXACT_ANALYSIS_COMMAND.set({
+        "root": Path(root).resolve(), "source_identity": source_identity,
+        "source_paths": {role: Path(path).resolve() for role, path in source_paths.items()},
+    })
+    try:
+        yield
+    finally:
+        _EXACT_ANALYSIS_COMMAND.reset(token)
+
+
+def current_exact_analysis_command_scope() -> dict | None:
+    return _EXACT_ANALYSIS_COMMAND.get()
 
 
 def with_strong_file_identity_scope(function):

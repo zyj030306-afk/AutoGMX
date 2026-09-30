@@ -31,7 +31,7 @@ def _run(root: Path, external: Path, *, initialize=True):
 
 def test_external_scientific_inputs_are_hashed_without_serializing_their_paths(tmp_path):
     run = _run(tmp_path / "project" / "wt" / "06_em", tmp_path / "project" / "any" / "13_em-603b397b")
-    assert run.schema_version == 2
+    assert run.schema_version == 3
     for record, expected in (
         (run.input_structure, b"coordinates"), (run.tpr, b"topology"),
         (run.source_trajectory, b"source trajectory"),
@@ -124,6 +124,11 @@ def test_v2_schema_validates_root_and_external_input_records(tmp_path):
     run = _run(tmp_path / "project" / "wt" / "06_em", tmp_path / "project" / "any" / "13_em-603b397b")
     schema = json.loads((Path(__file__).parents[1] / "docs/schemas/run-provenance-v2.schema.json").read_text())
     payload = run.to_dict()
+    # v2 remains readable/valid; new writers emit v3 with optional roles.
+    payload["schema_version"] = 2
+    payload.pop("energy")
+    payload.pop("user_index")
+    assert RunProvenance.from_dict(payload).schema_version == 2
     jsonschema.Draft202012Validator.check_schema(schema)
     jsonschema.validate(payload, schema)
     payload["tpr"]["relative_path"] = "C:/leak.tpr"

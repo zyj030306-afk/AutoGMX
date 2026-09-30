@@ -508,7 +508,7 @@ def _verified_publication(root, manifest=None):
         payload = _json(path)
         if (payload['run_id'], payload['execution_id']) != (manifest.run_id, manifest.execution_id):
             raise ValueError('Publication snapshot lineage mismatch')
-        supported_versions = {1, 2} if relative == manifest.run_manifest_relative_path else {1}
+        supported_versions = {1, 2, 3} if relative == manifest.run_manifest_relative_path else {1}
         if payload['schema_version'] not in supported_versions:
             raise ValueError('Unsupported snapshot schema')
         payloads.append(payload)

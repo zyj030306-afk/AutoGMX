@@ -198,6 +198,10 @@ def test_reference_and_comparators_reach_trusted_auto_and_manual_comparison(tmp_
     assert automatic_statuses[("rmsf", "M5")] == "missing_comparator"
     summary = json.loads(automatic.summary_path.read_text(encoding="utf-8"))
     assert summary["metrics"]
+    assert (request.output_root / "comparison_summary.csv").stat().st_size > 0
+    assert (request.output_root / "plot_manifest.json").stat().st_size > 0
+    assert (request.output_root / "report/comparison_report.html").stat().st_size > 0
+    assert list(request.output_root.rglob("top_changed.csv"))
 
     # Manual comparison uses the same engine and trusted-publication loader,
     # but writes to its own destination rather than reusing the auto result.

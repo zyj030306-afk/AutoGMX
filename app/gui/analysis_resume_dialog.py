@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from analysis.resume import InputIdentity, ResumeInspection, ResumeStatus, copy_resume_request_as_new, input_relocation_key
 from .analysis_resume_worker import AnalysisResumeIOWorker
 from .safe_inputs import WheelSafeComboBox
+from workflow.file_identity import StrongFileIdentityRegistry
 
 
 STATUS_LABELS = {
@@ -44,6 +45,7 @@ class AnalysisResumeDialog(QDialog):
         super().__init__(parent)
         self.output_dir = Path(output_dir)
         self.inspection = None
+        self.identity_registry = StrongFileIdentityRegistry()
         self.proposed_relocations = {}
         self._thread = None
         self._worker = None
@@ -101,7 +103,8 @@ class AnalysisResumeDialog(QDialog):
         thread = QThread(self)
         worker = AnalysisResumeIOWorker("inspect", None, self.output_dir,
                                         proposed_relocations=dict(self.proposed_relocations),
-                                        cancel_event=self._cancel_event)
+                                        cancel_event=self._cancel_event,
+                                        identity_registry=self.identity_registry)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progress.connect(self._on_progress)

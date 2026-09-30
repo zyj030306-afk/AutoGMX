@@ -130,7 +130,7 @@ def test_materialized_frame_cap_fails_closed() -> None:
 
 @pytest.mark.parametrize(
     "source_frames,cap,expected_stride,expected_output",
-    [(100_001, 5000, 21, 4762), (3334, 1000, 4, 834)],
+    [(100_001, 5000, 21, 4762), (10_001, 5000, 3, 3334), (3334, 1000, 4, 834)],
 )
 def test_sampling_plan_owner_and_both_entrypoint_handoffs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,

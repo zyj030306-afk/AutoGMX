@@ -242,13 +242,15 @@ class RunProvenance:
     object_registry_digest: str
     execution_id: str
     generation_timestamp: str
+    energy: FileProvenance | None = None
+    user_index: FileProvenance | None = None
 
     def __post_init__(self):
-        if self.schema_version not in {1, 2}:
+        if self.schema_version not in {1, 2, 3}:
             raise ValueError(f"Unsupported run provenance schema version: {self.schema_version}")
-        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory"):
+        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory", "energy", "user_index"):
             value = getattr(self, name)
-            if value is None and name != "input_structure":
+            if value is None and name in {"tpr", "source_trajectory", "analysis_trajectory"}:
                 raise ValueError(f"{name} provenance is required")
             if value is not None and not isinstance(value, FileProvenance):
                 if not isinstance(value, Mapping):
@@ -261,6 +263,8 @@ class RunProvenance:
             raise ValueError("Schema-1 run provenance cannot contain external input scope")
         if self.analysis_trajectory.path_scope != "root":
             raise ValueError("analysis_trajectory provenance must be root-scoped")
+        if self.schema_version < 3 and (self.energy is not None or self.user_index is not None):
+            raise ValueError("Energy/user index provenance requires schema 3")
 
     @classmethod
     def from_dict(cls, value: Mapping[str, object]) -> "RunProvenance":
@@ -268,9 +272,12 @@ class RunProvenance:
 
     def to_dict(self) -> dict[str, object]:
         value = {field.name: getattr(self, field.name) for field in fields(self)}
-        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory"):
+        for name in ("input_structure", "tpr", "source_trajectory", "analysis_trajectory", "energy", "user_index"):
             record = value[name]
             value[name] = None if record is None else record.to_dict()
+        if self.schema_version < 3:
+            value.pop("energy")
+            value.pop("user_index")
         return value
 
 
@@ -288,6 +295,42 @@ def _validate_logical_basename(value: object) -> None:
         raise ValueError("External input logical_path must be a sanitized basename")
 
 
+def _snapshot_file(resolved: Path, *, relative: str | None) -> FileProvenance:
+    from workflow.file_identity import _stamp
+
+    before = _stamp(resolved)
+    digest = hash_file_sha256(resolved)
+    after = _stamp(resolved)
+    if before != after:
+        raise OSError(f"File changed during provenance hashing: {resolved}")
+    if relative is None:
+        return FileProvenance(None, digest, after[3], path_scope="external_input",
+                              logical_path=resolved.name)
+    return FileProvenance(relative, digest, after[3])
+
+
+def build_external_scientific_input_provenance(root: Path, path: Path) -> FileProvenance:
+    """Content identity of a selected source; its location is only a hint."""
+    root = Path(root).resolve()
+    path = Path(path)
+    resolved = (path if path.is_absolute() else root / path).resolve()
+    # Keep historical root hints when possible, without requiring containment.
+    try:
+        relative = resolved.relative_to(root).as_posix()
+    except ValueError:
+        relative = None
+    return _snapshot_file(resolved, relative=relative)
+
+
+def build_root_scoped_artifact_provenance(root: Path, path: Path) -> FileProvenance:
+    """Generated artifacts never share the external scientific input policy."""
+    from .artifact_manifest import _root, _safe_path
+
+    root = _root(root)
+    resolved = _safe_path(root, path)
+    return _snapshot_file(resolved, relative=normalize_relative_path(root, resolved))
+
+
 def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
                          analysis_version: str, tpr: Path, source_trajectory: Path,
                          analysis_trajectory: Path, system_atom_count: int,
@@ -295,45 +338,20 @@ def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
                          trajectory_frames: int | None = None,
                          start_ps: float | None = None, end_ps: float | None = None,
                          execution_id: str | None = None,
-                         generated_at: str | None = None) -> RunProvenance:
+                         generated_at: str | None = None,
+                         energy: Path | None = None, user_index: Path | None = None) -> RunProvenance:
     """Snapshot existing inputs; callers must keep files stable during hashing.
 
     Paths may be absolute or relative to root. Execution overrides are preserved
     verbatim for reproducible tests; defaults identify this particular execution.
     """
-    root = Path(root).resolve()
+    # Do not resolve away generated-root symlinks before the strict builder.
+    root = Path(root).absolute()
 
-    def file_provenance(path: Path, *, allow_external: bool) -> FileProvenance:
-        path = Path(path)
-        resolved = (path if path.is_absolute() else root / path).resolve()
-        try:
-            relative = normalize_relative_path(root, resolved)
-        except ValueError:
-            if not allow_external:
-                raise
-            before = resolved.stat()
-            digest = hash_file_sha256(resolved)
-            after = resolved.stat()
-            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                    after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-                raise OSError(f"File changed during provenance hashing: {resolved}")
-            return FileProvenance(
-                None, digest, after.st_size, path_scope="external_input",
-                logical_path=resolved.name,
-            )
-        resolved = root / relative
-        before = resolved.stat()
-        digest = hash_file_sha256(resolved)
-        after = resolved.stat()
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise OSError(f"File changed during provenance hashing: {resolved}")
-        return FileProvenance(relative, digest, after.st_size)
-
-    structure_file = file_provenance(input_structure, allow_external=True) if input_structure is not None else None
-    tpr_file = file_provenance(tpr, allow_external=True)
-    source_file = file_provenance(source_trajectory, allow_external=True)
-    analysis_file = file_provenance(analysis_trajectory, allow_external=False)
+    structure_file = build_external_scientific_input_provenance(root, input_structure) if input_structure is not None else None
+    tpr_file = build_external_scientific_input_provenance(root, tpr)
+    source_file = build_external_scientific_input_provenance(root, source_trajectory)
+    analysis_file = build_root_scoped_artifact_provenance(root, analysis_trajectory)
     registry_digest = digest_json(object_registry)
     run_id = build_run_id(
         identity_schema_version=1, tpr_sha256=tpr_file.sha256,
@@ -343,7 +361,7 @@ def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
         object_registry_digest=registry_digest,
     )
     return RunProvenance(
-        schema_version=2, run_id=run_id, project_id=project_id,
+        schema_version=3, run_id=run_id, project_id=project_id,
         workflow_version=workflow_version, analysis_version=analysis_version,
         input_structure=structure_file, tpr=tpr_file, source_trajectory=source_file,
         analysis_trajectory=analysis_file, system_atom_count=system_atom_count,
@@ -351,4 +369,6 @@ def build_run_provenance(*, root: Path, project_id: str, workflow_version: str,
         object_registry_digest=registry_digest,
         execution_id=str(uuid4()) if execution_id is None else execution_id,
         generation_timestamp=datetime.now(timezone.utc).isoformat() if generated_at is None else generated_at,
+        energy=build_external_scientific_input_provenance(root, energy) if energy is not None else None,
+        user_index=build_external_scientific_input_provenance(root, user_index) if user_index is not None else None,
     )

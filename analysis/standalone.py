@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from collections import deque
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
@@ -81,6 +82,10 @@ from .trajectory_capability import (
     build_trajectory_capability_profile,
 )
 from .result_model import AnalysisResult, AnalysisStatus
+from .input_binding import (
+    AnalysisExecutionBoundary, BoundAnalysisRunner,
+    admit_preprocessed_trajectories, admit_heavy_trajectory, admit_spatial_trajectories,
+)
 from .result_registry import FrozenAnalysisResultRegistry, write_frozen_registry
 from .provenance import digest_json
 from .standard import run_standard_analyses
@@ -174,6 +179,9 @@ class AnalysisInputs:
     scan_summary: dict[str, Any] = field(default_factory=dict)
     project_status: str = "尚未检查"
     warnings: list[str] = field(default_factory=list)
+    dataset_id: str | None = None
+    dataset_label: str | None = None
+    binding_paths: dict[str, str] = field(default_factory=dict)
 
     def runnable(self) -> tuple[bool, list[str]]:
         """Whether analysis can start; second item lists the blocking reasons."""
@@ -1999,17 +2007,21 @@ def run_standalone_analysis(
         raise StandaloneAnalysisError(
             "重型分析采样模式必须是 auto、full 或 capped。"
         )
+    inputs = deepcopy(inputs)
     inputs.primary_ligand_resname = resolve_primary_ligand_resname(inputs)
     ok, problems = inputs.runnable()
     if not ok:
         raise StandaloneAnalysisError("；".join(problems))
 
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     # Standalone's full-result cache may miss because one observable definition
     # changed.  Exact command checkpoints are the per-observable reuse boundary;
     # enable their verified reuse for the programmatic default runner too.
+    boundary = AnalysisExecutionBoundary(output_dir, {
+        role: getattr(inputs, role) for role in ("topology", "trajectory", "coordinates", "energy", "index")
+    }, dataset_id=inputs.dataset_id, binding_paths=inputs.binding_paths)
     runner = runner or _default_standalone_runner(output_dir)
+    runner = BoundAnalysisRunner(runner, boundary)
 
     def note(message: str) -> None:
         check = getattr(runner, "raise_if_cancelled", None)
@@ -2017,6 +2029,17 @@ def run_standalone_analysis(
             check()
         if progress is not None:
             progress(message)
+        boundary.verify_sources()
+
+    note(f"Dataset: {inputs.dataset_label or inputs.dataset_id or inputs.topology}")
+    for role, label in (("topology", "topology"), ("trajectory", "trajectory"),
+                        ("coordinates", "coordinates"), ("energy", "energy"), ("index", "index")):
+        note(f"Source {label}: {getattr(inputs, role)}")
+    note(f"Output directory: {boundary.root}")
+    note("PROVENANCE_POLICY_PREFLIGHT: PASS")
+    # Preflight above is stat/readability-only. Freeze content at the actual
+    # source-consumption boundary, sharing existing sampling/checkpoint hashes.
+    boundary.source_identity()
 
     chosen = normalize_selection(selection)
     if end_ns is not None and float(start_ns) > float(end_ns):
@@ -2072,6 +2095,7 @@ def run_standalone_analysis(
         solvent_resnames=solvent_resnames,
         multimer_required=multimer_mode,
     )
+    boundary.register_generated(index, parents=[coordinates, *([inputs.index] if inputs.index else [])], role="analysis_index")
     contact_heavy_groups_available = bool(
         groups.get("Receptor_Heavy") is not None
         and all(
@@ -2126,6 +2150,7 @@ def run_standalone_analysis(
         output_dir, cache_signature, cache_signature_payload,
     )
     if cached_summary is not None:
+        boundary.verify_sources()
         if cached_summary.get("trust_status") == AnalysisStatus.LEGACY_UNVERIFIED.value:
             note("发现旧版分析缓存：仅返回 LEGACY_UNVERIFIED 清单，不创建可信 manifest。")
             note("完成。")
@@ -2135,6 +2160,7 @@ def run_standalone_analysis(
             "GROMACS 与 AutoGMX 版本全部一致，直接复用完整结果。"
         )
         note("完成。")
+        boundary.source_identity()
         return cached_summary
     # A pre-v0.6.14 cache is inventory-only.  Preserve its files and make the
     # trust state explicit; never promote it into a new trusted publication.
@@ -2155,6 +2181,7 @@ def run_standalone_analysis(
             legacy_summary["legacy_unverified"] = True
             legacy_summary["summary_json"] = str(legacy_summary_path)
             note("发现旧版分析缓存：仅返回 LEGACY_UNVERIFIED 清单，不创建可信 manifest。")
+            boundary.verify_sources()
             return legacy_summary
     options = selection_to_options(chosen, start_ns=start_ns, end_ns=end_ns)
     options["rmsd_reference_mode"] = normalize_rmsd_reference_mode(rmsd_reference_mode)
@@ -2248,6 +2275,7 @@ def run_standalone_analysis(
         cluster_cutoff_nm=cluster_cutoff_nm,
     )
     plan.update({
+        "execution_binding": boundary.as_dict(),
         "multimer_mode": multimer_mode,
         "aggregate_group": aggregate_group,
         "aggregate_fingerprint": aggregate_fingerprint,
@@ -2284,6 +2312,7 @@ def run_standalone_analysis(
         generate_complex_only=bool(generate_complex_only),
         multimer_mode=multimer_mode,
     )
+    admit_preprocessed_trajectories(boundary, processed)
 
     try:
         actual = actual_sampling_from_role_evidence(
@@ -2320,6 +2349,7 @@ def run_standalone_analysis(
         source_interval_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
         planned_stride=int(sampling.get("frame_stride", 1)),
     )
+    admit_heavy_trajectory(boundary, heavy_sampling, Path(processed["fitted"]))
     sampling["heavy_analyses"] = {
         key: (str(value) if isinstance(value, Path) else value)
         for key, value in heavy_sampling.items()
@@ -2347,6 +2377,7 @@ def run_standalone_analysis(
     validate_heavy_sampling_cap(
         heavy_sampling, sampling["heavy_analyses"]["actual_sampling"],
     )
+    plan["execution_binding"] = boundary.as_dict()
     plan["sampling"] = dict(sampling)
     plan["actual_sampling"] = dict(sampling.get("actual_sampling") or {})
     plan["heavy_analysis_sampling"] = dict(sampling.get("heavy_analyses") or {})
@@ -2412,6 +2443,7 @@ def run_standalone_analysis(
             } if bool({"rmsd", "rmsf"} & set(chosen)) else None,
         }
         sampling_warnings.append(f"V10_SPATIAL_PREPARATION_FAILED: {exc}")
+    admit_spatial_trajectories(boundary, spatial_analysis, Path(processed["geometry"]))
     processed["spatial_analysis"] = spatial_analysis
     processed["trajectory_roles"].update(spatial_analysis.get("trajectory_roles") or {})
     options["trajectory_role_evidence"] = dict(processed["trajectory_roles"])
@@ -2486,6 +2518,7 @@ def run_standalone_analysis(
         gmx, inputs.topology, processed["fitted"], inputs.energy, index,  # type: ignore[arg-type]
         output_dir / "analysis", groups, options, runner,
     )
+    boundary.verify_sources()
     apply_capability_to_standard_outcomes(standard, capability_profile)
     pbc_reference_path = Path(str(processed.get("pbc_reference", "")))
     try:
@@ -2930,6 +2963,7 @@ def run_standalone_analysis(
         "multimer_mode": multimer_mode,
         "aggregate_group": aggregate_group,
     }
+    boundary.source_identity()
     provenance = build_run_provenance(
         # The output directory is the generated-artifact containment root.
         # Input roles may independently carry explicit external-input scope.
@@ -2939,6 +2973,7 @@ def run_standalone_analysis(
         source_trajectory=Path(inputs.trajectory or coordinates),
         analysis_trajectory=Path(processed["fitted"]),
         input_structure=coordinates, system_atom_count=len(atoms),
+        energy=inputs.energy, user_index=inputs.index,
         object_registry=object_registry, start_ps=start_ps, end_ps=end_ps,
         trajectory_frames=sampling.get("selected_interval_frames"),
     )
@@ -2960,7 +2995,7 @@ def run_standalone_analysis(
         output_dir / "manifest" / "artifact_manifest.json",
         result_mirror,
     )
-    transaction_paths = set(trust_paths) | {summary_path}
+    transaction_paths = set(trust_paths) | {summary_path, output_dir / ".analysis_cache/analysis_manifest.json"}
     transaction_paths.update(output_dir / relative for relative in PUBLICATION_CONTROL_PATHS.values())
     for folder in ("report", "tables"):
         transaction_paths.update((output_dir / folder).rglob("*"))
@@ -3091,6 +3126,7 @@ def run_standalone_analysis(
         rollback_publication_bundle()
         raise
     summary = {
+        "execution_binding": boundary.as_dict(),
         "inputs": inputs.as_dict(),
         "selected_analyses": chosen,
         "requested_analyses": list(chosen),
@@ -3230,12 +3266,14 @@ def run_standalone_analysis(
     published_snapshot = result_snapshot
 
     try:
+        boundary.source_identity()
         publish_manifest_revision(
             output_dir, provenance, tuple(draft.artifacts._records.values()),
             results=published_snapshot.results, publication_state="analysis_complete",
             allow_new_execution=True,
         )
         write_frozen_registry(result_mirror, published_snapshot)
+        boundary.source_identity()
     except Exception:
         rollback_publication_bundle()
         raise
@@ -3243,13 +3281,35 @@ def run_standalone_analysis(
         cache_manifest = _write_analysis_cache(
             output_dir, cache_signature, cache_signature_payload, summary,
         )
+        if cache_manifest.resolve() != cache_manifest_path:
+            raise RuntimeError("analysis cache manifest path changed unexpectedly")
+        boundary.verify_sources()
+        note("完成。")
+        boundary.source_identity()
     except Exception:
         rollback_publication_bundle()
         raise
-    if cache_manifest.resolve() != cache_manifest_path:
-        raise RuntimeError("analysis cache manifest path changed unexpectedly")
-    note("完成。")
     return summary
+
+
+def resolve_execution_inputs(paths: Sequence[Path], *, include_ligand_resnames: Sequence[str] = ()) -> AnalysisInputs:
+    """Admit exactly one explicit dataset; never rank a broad inventory to run."""
+    from .input_datasets import discover_analysis_datasets
+    from .input_binding import AnalysisInputContractError
+
+    for raw in paths:
+        if not Path(raw).expanduser().exists():
+            raise AnalysisInputContractError(f"SELECTED_SOURCE_INPUT_MISSING: {raw}")
+    discovery = discover_analysis_datasets(paths)
+    if len(discovery.datasets) != 1 or not discovery.datasets[0].selectable:
+        topologies = {path for item in discovery.datasets for path in item.inputs.candidates.get("TPR", [])}
+        trajectories = {path for item in discovery.datasets for path in item.inputs.candidates.get("轨迹", [])}
+        code = ("AMBIGUOUS_TOPOLOGY" if len(topologies) > 1 else
+                "AMBIGUOUS_TRAJECTORY" if len(trajectories) > 1 else "SELECTED_SOURCE_INPUT_MISSING")
+        raise AnalysisInputContractError(f"{code}: select one unambiguous dataset or explicit TPR/trajectory files")
+    inputs = deepcopy(discovery.datasets[0].inputs)
+    inputs.ligand_resnames = list(dict.fromkeys([*inputs.ligand_resnames, *include_ligand_resnames]))
+    return inputs
 
 
 def run_from_paths(
@@ -3280,7 +3340,7 @@ def run_from_paths(
     sasa_assembly_policy: str = "auto",
 ) -> dict[str, Any]:
     """Convenience: discover inputs from paths, then run the analysis."""
-    inputs = discover_inputs(
+    inputs = resolve_execution_inputs(
         paths,
         include_ligand_resnames=[
             *(include_ligand_resnames or ()),
@@ -3400,16 +3460,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parsed = parser.parse_args(argv if argv is not None else sys.argv[1:])
 
-    inputs = discover_inputs(
-        [Path(item) for item in parsed.inputs],
-        include_ligand_resnames=[
-            *parsed.ligand_resname,
-            *(
-                [parsed.primary_ligand_resname]
-                if parsed.primary_ligand_resname else []
-            ),
-        ],
-    )
+    try:
+        inputs = resolve_execution_inputs(
+            [Path(item) for item in parsed.inputs],
+            include_ligand_resnames=[*parsed.ligand_resname,
+                *([parsed.primary_ligand_resname] if parsed.primary_ligand_resname else [])],
+        )
+    except Exception as exc:
+        print(f"无法开始分析：{exc}", file=sys.stderr)
+        return 2
     if parsed.primary_ligand_resname is not None:
         inputs.primary_ligand_resname = parsed.primary_ligand_resname
     print("检测到的输入：\n" + json.dumps(inputs.as_dict(), ensure_ascii=False, indent=2))

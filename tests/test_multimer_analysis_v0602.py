@@ -633,21 +633,13 @@ def test_standalone_multimer_mode_reaches_index_and_preprocessor(
     monkeypatch.setattr(
         standalone_module, "inspect_tpr_multimer", lambda *_a, **_k: contract,
     )
-    monkeypatch.setattr(
-        standalone_module,
-        "write_augmented_analysis_index",
-        lambda *_a, **kw: (
-            seen.update(index_multimer_required=kw.get("multimer_required"))
-            or {
-                "System": 0,
-                "Solute": 1,
-                "Protein": 2,
-                "Backbone": 3,
-                "Complex": 4,
-                "Multimer_Aggregate": 5,
-            }
-        ),
-    )
+    def build_index(*args, **kwargs):
+        seen.update(index_multimer_required=kwargs.get("multimer_required"))
+        Path(args[2]).write_text("[ System ]\n1 2 3\n", encoding="utf-8")
+        return {"System": 0, "Solute": 1, "Protein": 2, "Backbone": 3,
+                "Complex": 4, "Multimer_Aggregate": 5}
+
+    monkeypatch.setattr(standalone_module, "write_augmented_analysis_index", build_index)
     monkeypatch.setattr(
         standalone_module,
         "choose_analysis_sampling",
@@ -700,16 +692,25 @@ def test_standalone_multimer_mode_reaches_index_and_preprocessor(
         clustered.write_bytes(inputs.trajectory.read_bytes())
         fitted = output / "md_fitted.xtc"
         fitted.write_bytes(inputs.trajectory.read_bytes())
+        reference = output / "reference.gro"
+        reference.write_bytes(inputs.coordinates.read_bytes())
+        boundary = getattr(args[6], "boundary", None)
+        if boundary is not None:
+            boundary.register_generated(clustered, parents=[inputs.trajectory], role="clustered")
+            boundary.register_generated(fitted, parents=[clustered], role="aligned")
+            boundary.register_generated(reference, parents=[fitted], role="reference")
         geometry_hash = hashlib.sha256(inputs.trajectory.read_bytes()).hexdigest()
         result = {
             "fitted": fitted,
             "geometry": fitted,
-            "geometry_reference": inputs.coordinates,
+            "geometry_reference": reference,
             "trajectory_roles": {"geometry": {
                 "role": "geometry", "path": str(fitted.resolve()),
-                "sha256": geometry_hash,
-            }, "aligned": {}},
-            "reference": inputs.coordinates,
+                "sha256": geometry_hash, "source_sha256": geometry_hash,
+            }, "aligned": {"role": "aligned", "path": str(fitted.resolve()),
+                           "sha256": geometry_hash, "source_sha256": geometry_hash,
+                           "parent_sha256": geometry_hash}},
+            "reference": reference,
         }
         if validated_preprocess:
             result.update({

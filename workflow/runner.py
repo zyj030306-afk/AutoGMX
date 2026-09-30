@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from .checkpoint import _same_output_content
-from .file_identity import BoundedFileFingerprintRegistry, invalidate_current_exact
+from .file_identity import (
+    BoundedFileFingerprintRegistry, invalidate_current_exact,
+    current_exact_analysis_command_scope, exact_sha256, _stamp,
+)
 from .control import (
     read_stop_request,
     stop_requested,
@@ -543,6 +546,17 @@ class CommandRunner:
         )
 
     def _input_identity(self, paths: Sequence[Path]) -> list[dict[str, object]]:
+        if current_exact_analysis_command_scope() is not None:
+            records = []
+            for raw in paths:
+                path = Path(raw).expanduser().resolve()
+                if not path.is_file():
+                    records.append({"path": str(path), "missing": True})
+                    continue
+                info = path.stat()
+                records.append({"path": str(path), "size": info.st_size,
+                                "mtime_ns": info.st_mtime_ns, "sha256": exact_sha256(path), "strategy": "full"})
+            return records
         # Reuse the bounded full/sample hash strategy used by workflow
         # checkpoints.  Size+mtime alone can incorrectly reuse a result after
         # a same-size file replacement with a preserved timestamp.
@@ -555,8 +569,14 @@ class CommandRunner:
         if not candidate.is_file():
             located = shutil.which(argv0)
             candidate = Path(located) if located else candidate
-        records = self.bounded_fingerprint_registry.fingerprints([candidate])
+        records = (self._input_identity([candidate]) if current_exact_analysis_command_scope() is not None
+                   else self.bounded_fingerprint_registry.fingerprints([candidate]))
         return records[0] if records else {"path": str(candidate), "missing": True}
+
+    def _output_identity(self, paths: Sequence[Path]) -> list[dict[str, object]]:
+        if current_exact_analysis_command_scope() is not None:
+            return self._input_identity(paths)
+        return self.bounded_fingerprint_registry.fingerprints(paths)
 
     def _command_checkpoint(
         self,
@@ -576,8 +596,60 @@ class CommandRunner:
             "inputs": self._input_identity(required_inputs),
             "outputs": [str(Path(path).expanduser().resolve()) for path in expected_outputs],
         }
+        scope = current_exact_analysis_command_scope()
+        if scope is not None:
+            sources = scope["source_paths"]
+            root = scope["root"]
+
+            def role_path(raw):
+                path = Path(raw).expanduser()
+                path = (path if path.is_absolute() else cwd / path).resolve()
+                roles = sorted(role for role, source in sources.items() if source == path)
+                if roles:
+                    return {"source_roles": roles}
+                try:
+                    return {"generated": path.relative_to(root).as_posix()}
+                except ValueError as exc:
+                    raise ValidationError(f"Analysis command input outside binding: {path}") from exc
+
+            known = {str(Path(raw).resolve()): role_path(raw)
+                     for raw in [*required_inputs, *expected_outputs]}
+            known.update({str(path): {"source_roles": sorted(name for name, other in sources.items() if other == path)}
+                          for path in sources.values()})
+            normalized = ["$executable"]
+            for token in argv[1:]:
+                try:
+                    path = Path(token)
+                    candidate = (path if path.is_absolute() else cwd / path).resolve()
+                except (OSError, ValueError):
+                    normalized.append(token)
+                    continue
+                if str(candidate) in known:
+                    normalized.append(known[str(candidate)])
+                elif path.is_absolute() and candidate.is_relative_to(root):
+                    normalized.append(role_path(candidate))
+                else:
+                    normalized.append(token)
+            identity["schema_version"] = 3
+            # Keep the whole frozen source lineage even for a command which
+            # consumes only a derived file. Locations remain diagnostic; exact
+            # reads share the live registry rather than accepting stored SHA.
+            identity["source_paths"] = {role: str(path) for role, path in sources.items()}
+            source_records = self._input_identity(list(sources.values()))
+            identity["scientific_identity"] = {
+                "schema_version": 1, "command": normalized, "stdin": stdin,
+                "sources": {role: {key: value for key, value in record.items()
+                                   if key not in {"path", "mtime_ns"}}
+                            for role, record in zip(sources, source_records, strict=True)},
+                "backend": {key: value for key, value in identity["executable"].items()
+                            if key not in {"path", "mtime_ns"}},
+                "inputs": [{**role_path(item["path"]),
+                            **{key: value for key, value in item.items() if key not in {"path", "mtime_ns"}}}
+                           for item in identity["inputs"]],
+                "outputs": [role_path(path) for path in expected_outputs],
+            }
         encoded = json.dumps(
-            identity, sort_keys=True, ensure_ascii=False,
+            identity.get("scientific_identity", identity), sort_keys=True, ensure_ascii=False,
         ).encode("utf-8")
         key = hashlib.sha256(encoded).hexdigest()
         return self.command_checkpoints / f"{key}.json", identity
@@ -586,6 +658,8 @@ class CommandRunner:
     def _portable_command_identity(value: object) -> object:
         """Drop timestamps/app version while retaining command, paths and hashes."""
         if isinstance(value, dict):
+            if "scientific_identity" in value:
+                return value["scientific_identity"]
             return {
                 key: CommandRunner._portable_command_identity(item)
                 for key, item in value.items()
@@ -594,6 +668,40 @@ class CommandRunner:
         if isinstance(value, list):
             return [CommandRunner._portable_command_identity(item) for item in value]
         return value
+
+    @staticmethod
+    def _command_identities_match(recorded, current) -> bool:
+        if not isinstance(recorded, Mapping):
+            return False
+        if (isinstance(current, Mapping) and "scientific_identity" in current
+                and "scientific_identity" not in recorded):
+            # Legacy reuse is location-exact and only admissible with full
+            # required-input evidence. Sampled-only records are not promoted.
+            inputs = recorded.get("inputs")
+            if not isinstance(inputs, list) or not inputs or any(
+                not isinstance(item, Mapping) or item.get("strategy") != "full"
+                or not item.get("sha256") for item in inputs
+            ):
+                return False
+            legacy_current = {key: value for key, value in current.items()
+                              if key not in {"scientific_identity", "source_paths"}}
+            legacy_current["schema_version"] = 2
+            return CommandRunner._portable_command_identity(recorded) == CommandRunner._portable_command_identity(legacy_current)
+        return CommandRunner._portable_command_identity(recorded) == CommandRunner._portable_command_identity(current)
+
+    @staticmethod
+    def _checkpoint_outputs_match(checkpoint, identity, current_outputs) -> bool:
+        recorded = checkpoint.get("output_fingerprints")
+        if (isinstance(identity, Mapping) and "scientific_identity" in identity
+                and isinstance(checkpoint.get("identity"), Mapping)
+                and "scientific_identity" in checkpoint["identity"]):
+            # The scientific projection proves matching output roles. Current
+            # output locations are separately materialized/root-admitted.
+            return (isinstance(recorded, list) and len(recorded) == len(current_outputs)
+                    and all(isinstance(old, Mapping) and all(old.get(key) == new.get(key)
+                        for key in ("size", "sha256", "strategy", "missing"))
+                        for old, new in zip(recorded, current_outputs)))
+        return recorded == current_outputs or _same_output_content(recorded, current_outputs)
 
     def _command_checkpoint_evidence(
         self,
@@ -607,7 +715,7 @@ class CommandRunner:
                 False, None, None, ("expected_outputs_required",),
             ), None
 
-        current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
+        current_outputs = self._output_identity(expected_paths)
         if any(
             item.get("missing") or int(item.get("size", 0)) <= 0
             for item in current_outputs
@@ -615,7 +723,6 @@ class CommandRunner:
             return CheckpointInspection(
                 False, None, None, ("expected_output_missing_or_empty",),
             ), None
-        portable_current = self._portable_command_identity(checkpoint_identity)
         rejection_reasons: list[str] = []
 
         def matching_checkpoint(candidate: Path) -> Mapping[str, object] | None:
@@ -629,11 +736,10 @@ class CommandRunner:
             if not isinstance(checkpoint, Mapping):
                 rejection_reasons.append("checkpoint_not_an_object")
                 return None
-            if self._portable_command_identity(checkpoint.get("identity")) != portable_current:
+            if not self._command_identities_match(checkpoint.get("identity"), checkpoint_identity):
                 rejection_reasons.append("checkpoint_identity_mismatch")
                 return None
-            recorded = checkpoint.get("output_fingerprints")
-            if recorded != current_outputs and not _same_output_content(recorded, current_outputs):
+            if not self._checkpoint_outputs_match(checkpoint, checkpoint_identity, current_outputs):
                 rejection_reasons.append("checkpoint_output_fingerprint_mismatch")
                 return None
             return checkpoint
@@ -1081,6 +1187,22 @@ class CommandRunner:
         if missing:
             raise ValidationError("Missing command input file(s): " + ", ".join(missing))
 
+        analysis_scope = current_exact_analysis_command_scope()
+        observed_inputs = {}
+        if analysis_scope is not None:
+            observed_inputs = {path: _stamp(path) for path in set(
+                [*required_paths, *analysis_scope["source_paths"].values()]
+            )}
+
+        def verify_analysis_inputs():
+            for path, before in observed_inputs.items():
+                try:
+                    unchanged = _stamp(path) == before
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    raise ValidationError(f"INPUT_CHANGED_DURING_RUN: command input: {path}")
+
         argv = tuple(str(item) for item in command)
         with self._runtime_lock:
             self.command_invocations += 1
@@ -1100,16 +1222,10 @@ class CommandRunner:
                 checkpoint_path, checkpoint_identity, expected_paths,
             )
             if inspection.reusable and checkpoint is not None:
-                current_outputs = self.bounded_fingerprint_registry.fingerprints(expected_paths)
+                current_outputs = self._output_identity(expected_paths)
                 if (
-                    self._portable_command_identity(checkpoint.get("identity"))
-                    == self._portable_command_identity(checkpoint_identity)
-                    and (
-                        checkpoint.get("output_fingerprints") == current_outputs
-                        or _same_output_content(
-                            checkpoint.get("output_fingerprints"), current_outputs,
-                        )
-                    )
+                    self._command_identities_match(checkpoint.get("identity"), checkpoint_identity)
+                    and self._checkpoint_outputs_match(checkpoint, checkpoint_identity, current_outputs)
                     and all(
                         not item.get("missing") and int(item.get("size", 0)) > 0
                         for item in current_outputs
@@ -1160,6 +1276,7 @@ class CommandRunner:
                         argv, 0, f"{resume_notice}\n{original_stdout}", original_stderr, cwd,
                         diagnostics_available=diagnostics_available,
                     )
+                    verify_analysis_inputs()
                     record = {
                         "timestamp_utc": stamp,
                         "cwd": str(cwd),
@@ -1246,6 +1363,9 @@ class CommandRunner:
         self._append_command_record(record)
 
         combined = f"{result.stdout}\n{result.stderr}"
+        # A command which observed changing sources must never leave a trusted
+        # numerical marker for a later retry, even if publication is aborted.
+        verify_analysis_inputs()
         if cancelled:
             request = self._matching_stop_request(cwd) or {}
             reason = str(request.get("reason") or "用户请求停止")
@@ -1296,7 +1416,7 @@ class CommandRunner:
                 "schema_version": 2,
                 "completed_utc": datetime.now(timezone.utc).isoformat(),
                 "identity": checkpoint_identity,
-                "output_fingerprints": self.bounded_fingerprint_registry.fingerprints(expected_paths),
+                "output_fingerprints": self._output_identity(expected_paths),
                 "stdout": result.stdout,
                 "stderr": result.stderr,
             })

@@ -128,7 +128,7 @@ def test_run_id_excludes_paths_timestamps_execution_and_metadata(tmp_path):
     assert first.execution_id != second.execution_id
     assert first.generation_timestamp != second.generation_timestamp
     assert first.tpr.relative_path != second.tpr.relative_path
-    assert first.schema_version == 2
+    assert first.schema_version == 3
     assert first.input_structure is None
     assert first.object_registry_digest == digest_json({"objects": [{"id": "protein"}]})
     assert first.tpr.size == len(b"topol.tpr")

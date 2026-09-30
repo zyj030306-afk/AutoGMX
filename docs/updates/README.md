@@ -2,24 +2,25 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 当前版本：0.6.27
+## 当前源码版本：0.6.28
 
 | 用途 | 文件 |
 | --- | --- |
-| 版本发布记录 | [v0.6.27](v0.6.27.md) |
-| 详细更新说明 | [RELEASE_NOTES_v0.6.27](RELEASE_NOTES_v0.6.27.md) |
-| 源码与归档验证、剩余真实运行门禁 | [V17 验证报告](TRAJECTORY_CAPABILITY_V17_REPORT.md) · [绘图报告](SINGLE_FRAME_PLOTTING_V17_REPORT.md) |
-| 设计与实施计划 | [V17 计划](../superpowers/plans/2026-09-30-v17-trajectory-capability.md) · [预修复审计](TRAJECTORY_CAPABILITY_V17_PRE_REPAIR_AUDIT.md) |
+| 版本记录 | [v0.6.28](v0.6.28.md) |
+| 绑定证据与修复说明 | [数据集绑定报告](DATASET_BINDING_V17_2_1_REPORT.md) · [外部输入来源报告](EXTERNAL_INPUT_PROVENANCE_V17_2_1_REPORT.md) |
+| 源码回归与剩余真实运行门禁 | [V17.2.1 回归报告](V17_2_1_REGRESSION_REPORT.md) |
+| 设计与实施计划 | [V17.2.1 计划](2026-09-30-v17-2-1-input-binding-implementation-plan.md) · [预修复审计](DATASET_BINDING_PROVENANCE_V17_2_1_PRE_REPAIR_AUDIT.md) |
 | 真实 GROMACS/HPC 操作清单 | [V14 清单](REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md) · [SASA 清单](REAL_SASA_RUNTIME_VALIDATION_CHECKLIST.md) |
 
-v0.6.27 的源码与归档门禁以 [V17 报告](TRAJECTORY_CAPABILITY_V17_REPORT.md) 的最终实测记录为准；真实单帧 EM、正常多帧 MD、GROMACS 2020.3/现代版本和目标 HPC 性能仍为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码或归档测试替代。
+v0.6.28 的源码门禁以 [V17.2.1 回归报告](V17_2_1_REGRESSION_REPORT.md) 的实测记录为准。本轮未生成源码、Linux 或 Windows 发行归档，也未推送 GitHub。真实 Windows/GROMACS、跨盘 IO 与 5+ GiB 性能为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码测试替代。v0.6.27 的历史源码与归档门禁仍见 [V17 报告](TRAJECTORY_CAPABILITY_V17_REPORT.md)。
 
 ## 历史版本
 
-发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.27 的记录见上方，历史验证结论不随版本递增而改写。
+发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.28 的记录见上方，历史验证结论不随版本递增而改写。
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.6.27](v0.6.27.md) | 单帧轨迹能力 V17、GUI 滚轮保护、跨会话续分析及对比来源；[当时的验证报告](TRAJECTORY_CAPABILITY_V17_REPORT.md) · [详细更新](RELEASE_NOTES_v0.6.27.md) |
 | [0.6.26](v0.6.26.md) | Analysis Closure V15；[当时的验证报告](ANALYSIS_CLOSURE_V15_REPORT.md) |
 | [0.6.25](v0.6.25.md) | 重型抽帧物化与科学中间结果复用；[V14 报告](ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md) · [性能报告](PERFORMANCE_REUSE_V14_REPORT.md) · [SASA V14.3 报告](SASA_VALIDATION_REUSE_V14_REPORT.md) |
 | [0.6.24](v0.6.24.md) | GUI Contract V13；[当时的完整验证记录](GUI_CONTRACT_V13_REPORT.md) |

@@ -11,6 +11,7 @@ import shutil
 import stat
 import threading
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -43,6 +44,7 @@ from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
 from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
 from .analysis_resume_dialog import AnalysisResumeDialog
+from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
 from .residue_focus import (
     ResidueFocusDraft,
     ResidueFocusPanel,
@@ -6984,7 +6986,7 @@ class StandaloneAnalysisWorker(QObject):
                  aggregate_fingerprint: str | None = None,
                  rmsd_reference_mode: str = "first_analyzed_frame") -> None:
         super().__init__()
-        self.inputs = inputs
+        self.inputs = deepcopy(inputs)
         self.output_dir = output_dir
         self.selection = selection
         self.start_ns = start_ns
@@ -7016,7 +7018,19 @@ class StandaloneAnalysisWorker(QObject):
         # The GUI uses this handshake to distinguish a slow GROMACS command
         # from a worker that never reached its thread event loop.
         self.started.emit()
+        with strong_file_identity_scope(getattr(self, "identity_registry", None)):
+            self._run_with_identity()
+
+    def _run_with_identity(self) -> None:
         try:
+            records = getattr(self, "frozen_input_records", ())
+            if records:
+                from analysis.resume import InputIdentity, inspect_input_records
+                checks = inspect_input_records(tuple(InputIdentity(**record) for record in records))
+                for check in checks:
+                    if check.status != "exact":
+                        code = "SELECTED_SOURCE_INPUT_MISSING" if check.status == "missing" else "INPUT_CHANGED_DURING_RUN"
+                        raise RuntimeError(f"{code}: frozen {check.role}")
             from analysis.standalone import (
                 AnalysisProgressRunner,
                 estimate_analysis_command_count,
@@ -11363,7 +11377,7 @@ class AnalysisPage(QWidget):
                     if residue_request is not None else ()
                 )
                 frozen_inputs = replace(
-                    dataset.inputs,
+                    deepcopy(dataset.inputs),
                     ligand_resnames=list(dataset.inputs.ligand_resnames),
                     primary_ligand_resname=draft.primary_ligand_resname,
                 )
@@ -12455,6 +12469,7 @@ class AnalysisPage(QWidget):
         if not directory:
             return
         dialog = AnalysisResumeDialog(Path(directory), self)
+        self._analysis_identity_registry = dialog.identity_registry
         self._resume_preview_output_dir = Path(directory)
         dialog.actionRequested.connect(self._on_resume_preview_action)
         dialog.start_inspection()
@@ -12462,6 +12477,10 @@ class AnalysisPage(QWidget):
 
     @Slot(str, object, object)
     def _on_resume_preview_action(self, action, inspection, relocations) -> None:
+        with strong_file_identity_scope(getattr(self, "_analysis_identity_registry", None)):
+            self._confirm_resume_preview_action(action, inspection, relocations)
+
+    def _confirm_resume_preview_action(self, action, inspection, relocations) -> None:
         if action != "resume" or inspection is None:
             return
         if self._thread is not None or self._analysis_resume_io_thread is not None:
@@ -12799,6 +12818,7 @@ class AnalysisPage(QWidget):
             "freeze", snapshot, output_dir, lease=lease,
             cancel_event=self._analysis_resume_cancel_event,
         )
+        self._analysis_identity_registry = worker.identity_registry
         try:
             worker.moveToThread(thread)
         except TypeError:
@@ -12918,6 +12938,10 @@ class AnalysisPage(QWidget):
             self._on_single_freeze_failed(str(exc))
 
     def _prepare_frozen_single_analysis(self, request, approved):
+        with strong_file_identity_scope(getattr(self, "_analysis_identity_registry", None)):
+            return self._prepare_frozen_single_analysis_with_identity(request, approved)
+
+    def _prepare_frozen_single_analysis_with_identity(self, request, approved):
         """Decode, relocate, construct and wire the existing worker without writes/start."""
         output_dir = Path(request["output_dir"])
         worker = thread = None
@@ -12940,6 +12964,8 @@ class AnalysisPage(QWidget):
                     for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
                         if raw_inputs.get(field_name) == original:
                             raw_inputs[field_name] = str(replacement)
+                            if field_name in (raw_inputs.get("binding_paths") or {}):
+                                raw_inputs["binding_paths"][field_name] = str(replacement)
                     if role.startswith("support:"):
                         support_role = role.split(":", 1)[1]
                         raw_inputs["support_files"][support_role] = [
@@ -12970,6 +12996,13 @@ class AnalysisPage(QWidget):
                 multimer_mode=decoded["multimer_mode"],
                 aggregate_fingerprint=decoded["aggregate_fingerprint"],
             )
+            worker.identity_registry = getattr(self, "_analysis_identity_registry", None)
+            worker.frozen_input_records = deepcopy(execution_request.get("inputs") or [])
+            for record in worker.frozen_input_records:
+                for key, replacement in (approved or {}).items():
+                    role, original = json.loads(key)
+                    if record["role"] == role and record["original_path"] == original:
+                        record["original_path"] = record["resolved_path"] = str(replacement)
             thread = QThread(self)
             thread.started.connect(worker.run)
             worker.started.connect(self._on_analysis_worker_started)

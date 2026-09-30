@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import threading
+from copy import deepcopy
 from pathlib import Path
 from typing import Literal, Mapping
 
 from PySide6.QtCore import QObject, Signal, Slot
+from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
 
 from analysis.resume import (
     AnalysisOutputLease,
@@ -52,6 +54,9 @@ def decode_frozen_request(request: Mapping[str, object]):
     input_kwargs["scan_summary"] = dict(raw_inputs.get("scan_summary") or {})
     input_kwargs["project_status"] = str(raw_inputs.get("project_status", "尚未检查"))
     input_kwargs["warnings"] = list(raw_inputs.get("warnings", ()))
+    input_kwargs["dataset_id"] = raw_inputs.get("dataset_id")
+    input_kwargs["dataset_label"] = raw_inputs.get("dataset_label")
+    input_kwargs["binding_paths"] = dict(raw_inputs.get("binding_paths") or {})
     inputs = AnalysisInputs(**input_kwargs)
 
     residue = _decode_residue_request(values.get("residue_request"), inputs)
@@ -131,17 +136,19 @@ class AnalysisResumeIOWorker(QObject):
         lease: AnalysisOutputLease | None = None,
         proposed_relocations: Mapping[str, Path] | None = None,
         cancel_event: threading.Event | None = None,
+        identity_registry: StrongFileIdentityRegistry | None = None,
     ) -> None:
         super().__init__()
         if operation not in {"freeze", "inspect"}:
             raise ValueError("analysis resume I/O operation must be freeze or inspect")
         self.operation = operation
-        self.request_snapshot = dict(request_snapshot or {})
+        self.request_snapshot = deepcopy(dict(request_snapshot or {}))
         # Keep lexical ancestors for inspect_resume's symlink/reparse checks.
         self.output_dir = Path(output_dir).expanduser().absolute()
         self.lease = lease
         self.proposed_relocations = proposed_relocations
         self.cancel_event = cancel_event or threading.Event()
+        self.identity_registry = identity_registry if identity_registry is not None else StrongFileIdentityRegistry()
 
     def report_progress(self, message: str, percent: float) -> None:
         self.progress.emit(str(message), float(percent))
@@ -156,7 +163,31 @@ class AnalysisResumeIOWorker(QObject):
                 values = [values]
             if not isinstance(values, (list, tuple)):
                 raise TypeError("request snapshot input paths must be arrays")
-            role_paths[str(role)] = [Path(str(value)) for value in values]
+            # Explicit source aliases are resolved only at new-request
+            # admission. Persisted resume evidence keeps its no-link policy.
+            admitted = []
+            for value in values:
+                path = Path(str(value)).expanduser()
+                try:
+                    resolved = path.resolve(strict=True)
+                except FileNotFoundError as exc:
+                    raise RuntimeError(f"SELECTED_SOURCE_INPUT_MISSING: {role}: {path}") from exc
+                admitted.append(resolved)
+                snapshot = (self.request_snapshot.get("request") or {}).get("inputs_snapshot")
+                if isinstance(snapshot, dict):
+                    if snapshot.get(str(role)) == str(value):
+                        snapshot[str(role)] = str(resolved)
+                        if str(role) in (snapshot.get("binding_paths") or {}):
+                            expected = Path(snapshot["binding_paths"][str(role)]).resolve()
+                            if expected != resolved:
+                                raise RuntimeError(f"DATASET_BINDING_MISMATCH: {role}")
+                            snapshot["binding_paths"][str(role)] = str(resolved)
+                    if str(role).startswith("support:"):
+                        support_role = str(role).split(":", 1)[1]
+                        snapshot["support_files"][support_role] = [
+                            str(resolved) if item == str(value) else item
+                            for item in snapshot.get("support_files", {}).get(support_role, [])]
+            role_paths[str(role)] = admitted
 
         def input_progress(path: Path, done: int, total: int) -> None:
             percent = 0.0 if total <= 0 else 100.0 * done / total
@@ -189,15 +220,16 @@ class AnalysisResumeIOWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            if self.operation == "inspect":
-                result = inspect_resume(
-                    self.output_dir,
-                    proposed_relocations=self.proposed_relocations,
-                    progress=self.report_progress,
-                    cancel_event=self.cancel_event,
-                )
-            else:
-                result = self._freeze()
+            with strong_file_identity_scope(self.identity_registry):
+                if self.operation == "inspect":
+                    result = inspect_resume(
+                        self.output_dir,
+                        proposed_relocations=self.proposed_relocations,
+                        progress=self.report_progress,
+                        cancel_event=self.cancel_event,
+                    )
+                else:
+                    result = self._freeze()
             self.succeeded.emit(result)
         except ResumeCancelled as exc:
             if self.operation == "inspect":
