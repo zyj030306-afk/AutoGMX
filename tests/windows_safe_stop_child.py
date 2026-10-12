@@ -50,7 +50,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sleep", type=float, default=3600.0)
     args = parser.parse_args(argv)
 
-    _write_marker(args.started_marker, pid=os.getpid(), ppid=os.getppid(), state="STARTED")
     stopped = False
 
     def on_control_signal(signum: int, _frame: object) -> None:
@@ -76,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
                     signal.signal(signal.SIGINT, on_control_signal)
                 except (OSError, ValueError):
                     pass
+
+    _write_marker(args.started_marker, pid=os.getpid(), ppid=os.getppid(), state="STARTED")
 
     descendant: subprocess.Popen[bytes] | None = None
     if args.spawn_child and not args._descendant:

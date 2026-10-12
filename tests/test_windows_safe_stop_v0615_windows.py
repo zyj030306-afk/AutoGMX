@@ -206,6 +206,17 @@ def test_safe_timeout_does_not_force_and_explicit_force_is_scoped(
     record = next(iter(runner._runtime_records.values()))
     process = psutil.Process(record.pid)
     tracked_processes.append(process)
+    started = None
+    while time.monotonic() < deadline and process.is_running():
+        try:
+            started = json.loads((root / 'started.json').read_text(encoding='utf-8'))
+            if started.get('state') == 'STARTED' and started.get('pid') == record.pid:
+                break
+        except (OSError, json.JSONDecodeError):
+            pass
+        time.sleep(0.02)
+    assert started and started.get('state') == 'STARTED' and started.get('pid') == record.pid, (
+        'registered child did not publish matching handler readiness')
     request_stop(root, run_id=run_id, project_id=project_id)
     thread.join(timeout=20)
     assert not thread.is_alive(), "runner did not return after bounded safe-stop timeout"
@@ -214,6 +225,8 @@ def test_safe_timeout_does_not_force_and_explicit_force_is_scoped(
     assert result.returncode == 130
     assert read_runtime_state(root)["workflow_state"] == "SAFE_STOP_TIMEOUT"
     assert process.is_running(), "SAFE timeout unexpectedly terminated the child"
+    stopped = json.loads((root / 'stopped.json').read_text(encoding='utf-8'))
+    assert stopped['state'] == 'IGNORED' and stopped['pid'] == record.pid
 
     forced = WindowsProcessController().force_stop(record, process=process)
     assert forced.state == "STOPPED_FORCE"

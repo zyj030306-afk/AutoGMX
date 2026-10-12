@@ -26,6 +26,12 @@ for folder in ("configs", "config", "templates", "examples"):
     source = ROOT / folder
     if source.is_dir():
         datas.append((str(source), folder))
+# Compatibility reports load these matrices relative to the frozen bundle
+# root, so they must be present beside the Python modules in both the legacy
+# one-folder build and the one-file bootstrap build.
+compatibility = ROOT / "compatibility"
+if compatibility.is_dir():
+    datas.append((str(compatibility), "compatibility"))
 for document in (
     "README.md", "USER_GUIDE.md", "MD_WORKFLOW_GUIDE.md", "INSTALLATION.md",
     "GROMACS_OFFICIAL_AUDIT.md", "LICENSE",

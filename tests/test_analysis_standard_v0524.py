@@ -173,7 +173,7 @@ class _HbondRunner(_Runner):
         )
 
 
-def test_hbond_without_donors_or_acceptors_does_not_retry_legacy(tmp_path: Path) -> None:
+def test_hbond_without_element_evidence_retries_legacy(tmp_path: Path) -> None:
     tpr, xtc, edr, index = _inputs(tmp_path)
     runner = _HbondRunner("group has no donors AND has no acceptors! Nothing to be done.")
     options = {name: False for name in ALL_ANALYSES}
@@ -188,8 +188,8 @@ def test_hbond_without_donors_or_acceptors_does_not_retry_legacy(tmp_path: Path)
         options, runner,
     )
     hbond_calls = [call for call in runner.calls if len(call) > 1 and call[1].startswith("hbond")]
-    assert [call[1] for call in hbond_calls] == ["hbond"]
-    assert any("no detectable donor or acceptor" in warning for warning in result["warnings"])
+    assert [call[1] for call in hbond_calls] == ["hbond", "hbond-legacy"]
+    assert any("inspect TPR element metadata" in warning for warning in result["warnings"])
     assert result["analysis_cpu_threads"] == 2
     assert all(env.get("OMP_NUM_THREADS") == "2" for env in runner.envs)
 

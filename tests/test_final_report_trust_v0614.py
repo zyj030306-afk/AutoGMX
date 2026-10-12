@@ -136,8 +136,12 @@ def test_mismatch_prevents_reports_complete_and_preserves_diagnostics(tmp_path, 
     monkeypatch.setattr(pipeline, 'generate_report', corrupt)
     with pytest.raises(ValidationError):
         pipeline.report(config)
-    assert json.loads((root / 'manifest/artifact_manifest.json').read_text())['publication_state'] == 'invalid'
-    assert json.loads((root / 'evidence/report_consistency.json').read_text())['status'] == 'FAIL'
+    # Failed reporting restores the exact prior analysis publication. The
+    # attempted report is diagnostic evidence, never an unowned invalidation.
+    assert json.loads((root / 'manifest/artifact_manifest.json').read_text())['publication_state'] == 'analysis_complete'
+    assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS
+    diagnostic = next((root / 'evidence').glob('report-failure-*/report_consistency.json'))
+    assert json.loads(diagnostic.read_text())['status'] == 'FAIL'
     assert not (tmp_path / '.checkpoints/final_report.json').exists()
 
 
@@ -212,14 +216,17 @@ def test_rehashed_final_control_identity_mismatch_rejected(tmp_path, monkeypatch
         status=old.status, method=old.method, method_version=old.method_version,
         analysis_definition_digest=old.analysis_definition_digest)
     records = [updated if item == old else item for item in manifest.artifacts]
-    publish_manifest_revision(root, provenance, records, results=snapshot.results, publication_state='reports_complete')
+    # An invalid prior bundle is rejected at transaction entry; no new
+    # revision may legitimize its changed final controls.
+    with pytest.raises(ValueError, match='hash|identity'):
+        publish_manifest_revision(root, provenance, records, results=snapshot.results, publication_state='reports_complete')
     loaded = load_snapshot_or_legacy(root)
     assert loaded.status is AnalysisStatus.INVALID
-    assert 'identity mismatch' in loaded.failure.message
+    assert 'hash' in loaded.failure.message or 'identity' in loaded.failure.message
 
 
 @pytest.mark.parametrize('stage', ['render', 'manifest', 'checkpoint'])
-def test_hard_failure_restores_prior_public_pair_and_invalidates(tmp_path, monkeypatch, stage):
+def test_hard_failure_restores_exact_prior_publication(tmp_path, monkeypatch, stage):
     root, snapshot, config = trusted_project(tmp_path, monkeypatch)
     outputs = pipeline.report(config)
     before = {p: p.read_bytes() for p in (*outputs, tmp_path / 'reports/final_report_trace.json')}
@@ -247,15 +254,15 @@ def test_hard_failure_restores_prior_public_pair_and_invalidates(tmp_path, monke
         pipeline.report(config)
     assert all(p.read_bytes() == content for p, content in before.items())
     current = json.loads((root / 'manifest/artifact_manifest.json').read_text())
-    assert current['publication_state'] == 'invalid'
-    assert current['revision'] > original_manifest['revision']
+    assert current == original_manifest
+    assert current['publication_state'] == 'reports_complete'
     assert current['result_set_digest'] == snapshot.result_set_digest
-    assert json.loads((root / 'evidence/report_consistency.json').read_text())['status'] == 'FAIL'
+    assert json.loads((root / 'evidence/report_consistency.json').read_text())['status'] == 'PASS'
     assert list((root / 'evidence').glob('report-failure-*/final_report_trace.json'))
-    assert load_snapshot_or_legacy(root).status is AnalysisStatus.INVALID
+    assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS
 
 
-def test_failed_invalidation_retains_previous_good_publication(tmp_path, monkeypatch):
+def test_publisher_failure_retains_previous_good_publication(tmp_path, monkeypatch):
     root, _, config = trusted_project(tmp_path, monkeypatch)
     outputs = pipeline.report(config)
     manifest_path = root / 'manifest/artifact_manifest.json'
@@ -268,7 +275,7 @@ def test_failed_invalidation_retains_previous_good_publication(tmp_path, monkeyp
         pipeline.report(config)
     assert manifest_path.read_bytes() == before
     assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS
-    assert list((root / 'evidence').glob('report-failure-*/invalidation_failure.json'))
+    assert list((root / 'evidence').glob('report-failure-*/report_consistency.json'))
 
 
 def test_trace_digest_or_empty_statistics_cannot_be_adopted(tmp_path, monkeypatch):
@@ -285,7 +292,7 @@ def test_trace_digest_or_empty_statistics_cannot_be_adopted(tmp_path, monkeypatc
     monkeypatch.setattr(pipeline, 'generate_report', omit)
     with pytest.raises(ValidationError):
         pipeline.report(config)
-    evidence = json.loads((root / 'evidence/report_consistency.json').read_text())
+    evidence = json.loads(next((root / 'evidence').glob('report-failure-*/report_consistency.json')).read_text())
     assert any(i['code'] == 'SNAPSHOT_RESULT_MISMATCH' for i in evidence['issues'])
 
 
@@ -313,21 +320,22 @@ def test_atomic_manifest_replace_failure_keeps_prior_history_and_reports(tmp_pat
         pipeline.report(config)
     assert attempted and history.read_bytes() == history_bytes
     assert all(p.read_bytes() == content for p, content in before.items())
-    assert json.loads(manifest_path.read_text())['publication_state'] == 'invalid'
+    assert json.loads(manifest_path.read_text()) == previous
 
 
 def test_reports_complete_requires_registered_final_bundle(tmp_path, monkeypatch):
     root, snapshot, _ = trusted_project(tmp_path, monkeypatch)
     manifest = ArtifactManifest.from_dict(json.loads((root / 'manifest/artifact_manifest.json').read_text()))
     provenance = RunProvenance(**json.loads((root / manifest.run_manifest_relative_path).read_text()))
-    publish_manifest_revision(root, provenance, manifest.artifacts, results=snapshot.results,
-                              publication_state='reports_complete')
-    loaded = load_snapshot_or_legacy(root)
-    assert loaded.status is AnalysisStatus.INVALID
-    assert 'not registered' in loaded.failure.message
+    before = (root / 'manifest/artifact_manifest.json').read_bytes()
+    with pytest.raises(ValueError, match='not registered'):
+        publish_manifest_revision(root, provenance, manifest.artifacts, results=snapshot.results,
+                                  publication_state='reports_complete')
+    assert (root / 'manifest/artifact_manifest.json').read_bytes() == before
+    assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS
 
 
-def test_consistency_destination_failure_still_invalidates_and_preserves_diagnostics(tmp_path, monkeypatch):
+def test_consistency_destination_failure_restores_prior_and_preserves_diagnostics(tmp_path, monkeypatch):
     root, _, config = trusted_project(tmp_path, monkeypatch)
     original = pipeline.atomic_write_bytes
     def fail_consistency(path, payload):
@@ -337,7 +345,7 @@ def test_consistency_destination_failure_still_invalidates_and_preserves_diagnos
     monkeypatch.setattr(pipeline, 'atomic_write_bytes', fail_consistency)
     with pytest.raises(ValidationError, match='consistency destination blocked'):
         pipeline.report(config)
-    assert json.loads((root / 'manifest/artifact_manifest.json').read_text())['publication_state'] == 'invalid'
+    assert json.loads((root / 'manifest/artifact_manifest.json').read_text())['publication_state'] == 'analysis_complete'
     assert list((root / 'evidence').glob('report-failure-*/report_consistency.json'))
 
 
@@ -363,8 +371,7 @@ def test_config_only_report_change_requires_rendering(tmp_path, monkeypatch, fie
 
 
 @pytest.mark.parametrize('prior_report', [False, True])
-@pytest.mark.parametrize('deny_invalidation', [False, True])
-def test_diagnostic_directory_denial_does_not_abort_recovery(tmp_path, monkeypatch, prior_report, deny_invalidation):
+def test_diagnostic_directory_denial_does_not_abort_recovery(tmp_path, monkeypatch, prior_report):
     root, _, config = trusted_project(tmp_path, monkeypatch)
     if prior_report:
         pipeline.report(config)
@@ -402,21 +409,19 @@ def test_diagnostic_directory_denial_does_not_abort_recovery(tmp_path, monkeypat
     original_publish = pipeline.publish_manifest_revision
     def publish(*a, **k):
         published.append(k['publication_state'])
-        if deny_invalidation and k['publication_state'] == 'invalid':
-            raise OSError('secondary invalidation error')
         return original_publish(*a, **k)
     monkeypatch.setattr(pipeline, 'publish_manifest_revision', publish)
     with pytest.raises(ValidationError, match='original partial-render error') as caught:
         pipeline.report(config)
-    assert 'secondary diagnostic-directory denial' in str(caught.value)
-    assert denied and published == ['invalid'] and states[-1] == 'failed'
+    assert 'secondary diagnostic-directory denial' in '\n'.join(getattr(caught.value.__cause__, '__notes__', ()))
+    # Failed-report recovery must not write workflow state after the
+    # transaction has rolled back; the owned ``running`` state is restored
+    # and remains the last observable state.
+    assert denied and published == [] and states[-1] == 'running'
     for path in paths:
         if path in before:
             assert path.read_bytes() == before[path]
         else:
             assert not path.exists()
-    if deny_invalidation:
-        assert manifest_path.read_bytes() == manifest_before
-        assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS
-    else:
-        assert json.loads(manifest_path.read_text())['publication_state'] == 'invalid'
+    assert manifest_path.read_bytes() == manifest_before
+    assert load_snapshot_or_legacy(root).status is AnalysisStatus.SUCCESS

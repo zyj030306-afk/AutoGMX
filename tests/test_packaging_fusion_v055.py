@@ -88,6 +88,7 @@ def test_exe_payload_lists_new_code_and_one_click_build():
     # PACKAGE_DIRS/FILES are exactly what prepare_payload() bakes into the EXE.
     assert "analysis" in bwe.PACKAGE_DIRS
     assert "workflow" in bwe.PACKAGE_DIRS
+    assert "compatibility" in bwe.PYINSTALLER_DATA_DIRS
     assert (bwe.ROOT / "analysis" / "energy_landscape.py").is_file()
     assert (bwe.ROOT / "workflow" / "rcsb_search.py").is_file()
     for needed in ("Build-AutoGMX-Windows.bat", "build-windows-exe.ps1", "requirements-build.txt", "uninstall.py"):

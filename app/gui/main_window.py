@@ -7374,6 +7374,9 @@ class StandaloneAnalysisWorker(QObject):
             self.cancelled.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user with diagnosis
+            from analysis.failure_diagnostics import write_analysis_traceback
+
+            write_analysis_traceback(self.output_dir, exc)
             self.failed.emit(str(exc))
             return
         self.finished.emit(summary)

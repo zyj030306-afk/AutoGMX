@@ -21,6 +21,7 @@ from test_analysis_trust_standalone_v0614 import _synthetic_gro, _TrustRunner
 from test_analysis_trust_standalone_v0614 import _bundle_bytes, _patch_coordinator
 from test_ensemble_analysis_v0593 import _plan
 from test_resume_recovery_v0571 import _completed_analysis_fixture
+from transaction_sampling import patch_unavailable_transaction_sampling
 
 
 def _resolved_test_capabilities(version="2026.2"):
@@ -58,6 +59,7 @@ def _resolved_test_capabilities(version="2026.2"):
 
 
 def _setup(tmp_path, monkeypatch, replicas=1):
+    patch_unavailable_transaction_sampling(monkeypatch, pipeline)
     config = {
         "simulation": {"replicas": replicas},
         "analysis": {**{key: False for key in standalone.ALL_ANALYSES},
@@ -120,9 +122,14 @@ def _setup(tmp_path, monkeypatch, replicas=1):
         pipeline, "probe_analysis_features",
         lambda *_a, **_k: _resolved_test_capabilities(),
     )
-    monkeypatch.setattr(standalone, "choose_analysis_sampling", lambda *_a, **_k:
-                        {"frame_stride": 1, "estimated_analyzed_frames": 200,
-                         "selected_interval_frames": 200})
+    def simulated_planned_sampling(*_args, **_kwargs):
+        return {"frame_stride": 1, "estimated_analyzed_frames": 200,
+                "selected_interval_frames": 200}
+
+    # Explicit marker preserves this existing planned-only record if a combined
+    # transaction fixture subsequently invokes standalone's _patch_coordinator.
+    simulated_planned_sampling.transaction_simulated_plan = True
+    monkeypatch.setattr(standalone, "choose_analysis_sampling", simulated_planned_sampling)
     monkeypatch.setattr(pipeline, "append_analysis_quality", lambda *_a, **_k: {})
     # Rendering actual report text/PDF/trace is part of this test. Individual
     # decorative plots are omitted to keep the integration fixture inexpensive.
@@ -297,7 +304,7 @@ def test_backend_fingerprint_is_probed_before_resume_and_changes_force_reanalysi
     assert second["trust_snapshot"]["execution_id"] != first["trust_snapshot"]["execution_id"]
 
 
-def test_relocated_project_adopts_analysis_after_content_and_trust_revalidation(
+def test_relocated_schema2_project_rejects_adoption_and_preserves_identity(
     tmp_path, monkeypatch,
 ):
     config, store = _setup(tmp_path, monkeypatch)
@@ -306,17 +313,16 @@ def test_relocated_project_adopts_analysis_after_content_and_trust_revalidation(
     shutil.copytree(tmp_path, moved)
     moved_store = CheckpointStore(moved, config)
 
-    second = pipeline.analyze_project(
-        moved, config, _TrustRunner(), "gmx", moved_store,
-    )
-
-    assert second["trust_snapshot"]["result_set_digest"] == first["trust_snapshot"][
-        "result_set_digest"
-    ]
-    assert second["analysis_plan"].startswith(str(moved))
-    assert second["project_root"] == str(moved.resolve())
-    assert all(str(moved) in path for path in second["input_locations"].values())
-    assert all(Path(path).is_file() for path in second["processed"].values())
+    root = moved / "analysis"
+    preserved = {path: path.read_bytes() for path in (
+        *root.glob("manifest/history/**/*.json"),
+        root / "analysis_plan.json", root / "results/analysis_results.json",
+    )}
+    with pytest.raises(ValueError, match="root mismatch"):
+        pipeline.analyze_project(moved, config, _TrustRunner(), "gmx", moved_store)
+    assert load_snapshot_or_legacy(root).status.value == "INVALID"
+    assert all(path.read_bytes() == payload for path, payload in preserved.items())
+    assert json.loads((root / "results/analysis_results.json").read_text(encoding="utf-8"))["result_set_digest"] == first["trust_snapshot"]["result_set_digest"]
 
 
 def test_multi_replica_independent_snapshots_ordered_and_aggregate_legacy(tmp_path, monkeypatch):
@@ -465,7 +471,7 @@ def test_replica_publication_rollback_and_safe_retry(tmp_path, monkeypatch, phas
             fault.setattr(ArtifactManifestWriter, "register_file", register)
         elif phase != "render":
             name = {"summary": "atomic_write_json", "publish": "publish_manifest_revision",
-                    "mirror": "write_frozen_registry", "verify": "load_snapshot_or_legacy"}[phase]
+                    "mirror": "write_frozen_registry", "verify": "verify_publication_candidate"}[phase]
             original = getattr(pipeline, name, None)
             def after_write(*args, **kwargs):
                 value = original(*args, **kwargs) if original else None
@@ -480,6 +486,13 @@ def test_replica_publication_rollback_and_safe_retry(tmp_path, monkeypatch, phas
     assert all(path.read_bytes() == data for path, data in protected.items())
     if has_old_bundle:
         assert load_snapshot_or_legacy(root).status.value == "SUCCESS"
+    else:
+        # A fully removed first candidate still retains pending evidence;
+        # same-root retry cannot silently clear this failed generation.
+        assert load_snapshot_or_legacy(root).status.value == "INVALID"
+        with pytest.raises(ValueError, match="pending"):
+            pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
+        return
     result = pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
     assert result["trust_status"] == "SUCCESS"
     assert load_snapshot_or_legacy(root).status.value == "SUCCESS"

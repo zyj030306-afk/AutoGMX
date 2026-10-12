@@ -43,6 +43,10 @@ from workflow.system_builder import (
 )
 
 from .capabilities import probe_analysis_features, scientific_backend_fingerprint
+from .runtime_metadata import normalize_runtime_metadata
+from .metadata_references import (
+    MetadataReferenceError, compact_repeated_metadata, resolve_metadata_references,
+)
 from .multimer import inspect_tpr_multimer
 from .plan import (
     build_analysis_plan, build_planned_analysis_definition,
@@ -64,6 +68,10 @@ from .reuse_context import write_reuse_summary
 from .artifact_manifest import (
     ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS, publish_manifest_revision,
     atomic_write_bytes, atomic_write_json, _replace_with_retry,
+)
+from .publication_transaction import (
+    PublicationTransaction, verify_publication_candidate, _enter_standalone_report_rebuild,
+    publication_gate_before, publication_gate_after,
 )
 from .legacy_result_adapter import adapt_current_analysis, outcome_was_produced, load_snapshot_or_legacy
 from .provenance import (
@@ -1276,6 +1284,7 @@ def _load_complete_analysis_cache(
     manifest_path = output_dir / ".analysis_cache" / "analysis_manifest.json"
     summary_path = output_dir / "analysis_summary.json"
     try:
+        cache_generation = publication_gate_before(output_dir)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         stored_payload = manifest.get("signature_payload")
         if (
@@ -1354,6 +1363,10 @@ def _load_complete_analysis_cache(
         ).get("metric_trajectory_role")
         if isinstance(requested_roles, Mapping) and requested_roles:
             role_evidence = summary.get("trajectory_roles")
+            try:
+                role_evidence = resolve_metadata_references(role_evidence, summary)
+            except MetadataReferenceError:
+                return None
             if not isinstance(role_evidence, Mapping):
                 return None
             for role in ("geometry", "aligned", "SASAAnalysisTrajectory", "ReceptorRelativeLigandTrajectory"):
@@ -1447,6 +1460,10 @@ def _load_complete_analysis_cache(
     )
     summary["summary_json"] = str(summary_path.resolve())
     if relocated:
+        # New publications bind both marker and registered control hashes.
+        # Historical relocation writes are schema-1 compatibility only.
+        if publication_gate_before(output_dir) is not None:
+            return None
         old_input_data = summary.get("inputs")
         old_input_data = dict(old_input_data) if isinstance(old_input_data, Mapping) else {}
         summary = rebase_value(summary)
@@ -1499,6 +1516,15 @@ def _load_complete_analysis_cache(
         ])
         manifest["summary"] = str(summary_path.resolve())
         atomic_write_json(manifest_path, manifest)
+    # The trusted loader already verified manifest/content; retain its reader
+    # generation across cache adaptation so an interleaved pending writer
+    # cannot be returned as a complete cache hit.
+    try:
+        unchanged = publication_gate_before(output_dir) == cache_generation
+    except (OSError, ValueError, TypeError):
+        return None
+    if not unchanged:
+        return None
     return summary
 
 
@@ -2165,6 +2191,8 @@ def run_standalone_analysis(
     # A pre-v0.6.14 cache is inventory-only.  Preserve its files and make the
     # trust state explicit; never promote it into a new trusted publication.
     legacy_summary_path = output_dir / "analysis_summary.json"
+    # A marker-only failed publication must never become an inventory cache.
+    legacy_generation = publication_gate_before(output_dir)
     if legacy_summary_path.is_file() and not any(
         (output_dir / item).is_file() for item in (
             "manifest/artifact_manifest.json", "manifest/run_manifest.json",
@@ -2182,6 +2210,7 @@ def run_standalone_analysis(
             legacy_summary["summary_json"] = str(legacy_summary_path)
             note("发现旧版分析缓存：仅返回 LEGACY_UNVERIFIED 清单，不创建可信 manifest。")
             boundary.verify_sources()
+            publication_gate_after(output_dir, legacy_generation)
             return legacy_summary
     options = selection_to_options(chosen, start_ns=start_ns, end_ns=end_ns)
     options["rmsd_reference_mode"] = normalize_rmsd_reference_mode(rmsd_reference_mode)
@@ -2282,7 +2311,9 @@ def run_standalone_analysis(
         "pbc_pipeline": options["pbc_pipeline"],
     })
     plan["scientific_definition"].update(metric_definitions)
-    plan_path = write_analysis_plan(output_dir / "analysis_plan.json", plan)
+    # Keep progress in memory; the published plan is written inside the
+    # pending transaction after realization is complete.
+    plan_path = output_dir / "analysis_plan.json"
     planned_modes = {
         task["analysis"]: task["execution_mode"]
         for task in plan.get("analysis_tasks", [])
@@ -2395,7 +2426,7 @@ def run_standalone_analysis(
         "actual_sampling_evidence": dict(sampling.get("actual_sampling") or {}),
         **metric_definitions,
     })
-    plan_path = write_analysis_plan(output_dir / "analysis_plan.json", plan)
+    plan_path = output_dir / "analysis_plan.json"
     sampling_path.write_text(
         json.dumps(sampling, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -2463,7 +2494,7 @@ def run_standalone_analysis(
             "sasa_spatial_definition", "ligand_image_definition",
         ) if isinstance(spatial_analysis.get(key), Mapping)
     })
-    plan_path = write_analysis_plan(plan_path, plan)
+    plan_path = output_dir / "analysis_plan.json"
 
     # Stage B uses the actual materialized numerical trajectories.  Heavy
     # sampling can turn a multi-frame selected interval into one frame.
@@ -2506,7 +2537,7 @@ def run_standalone_analysis(
         if name in blocked_selection:
             task["capability_status"] = blocked_selection[name]["status"]
             task["capability_reason"] = blocked_selection[name]["reason"]
-    plan_path = write_analysis_plan(plan_path, plan)
+    plan_path = output_dir / "analysis_plan.json"
     sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
     if blocked_selection:
         note("轨迹能力门控：" + "、".join(
@@ -2977,319 +3008,354 @@ def run_standalone_analysis(
         object_registry=object_registry, start_ps=start_ps, end_ps=end_ps,
         trajectory_frames=sampling.get("selected_interval_frames"),
     )
+    from .animation import record_animation_outcome
+    record_animation_outcome(standard, animation, provenance)
     draft = adapt_current_analysis(
         output_dir, chosen, standard=standard, figure_records=figure_records,
         basins=basins, provenance=provenance,
     )
     result_snapshot = draft.freeze()
 
-    # Capture the current publication bundle before rendering any report.  A
-    # report renderer may fail after creating one or more files; those bytes
-    # are part of the transaction and must be restored along with the three
-    # trust mirrors.  Report writers themselves use atomic replacement, while
-    # this snapshot supplies all-or-nothing rollback across the bundle.
+    # The shared transaction captures the current publication bundle before
+    # rendering any report. Report writers use atomic replacement, while the
+    # transaction supplies all-or-nothing rollback across the bundle.
     summary_path = output_dir / "analysis_summary.json"
     result_mirror = output_dir / "results" / "analysis_results.json"
-    trust_paths = (
-        output_dir / "manifest" / "run_manifest.json",
-        output_dir / "manifest" / "artifact_manifest.json",
-        result_mirror,
-    )
-    transaction_paths = set(trust_paths) | {summary_path, output_dir / ".analysis_cache/analysis_manifest.json"}
-    transaction_paths.update(output_dir / relative for relative in PUBLICATION_CONTROL_PATHS.values())
-    for folder in ("report", "tables"):
-        transaction_paths.update((output_dir / folder).rglob("*"))
-    prior_bytes = {path: path.read_bytes() for path in transaction_paths if path.is_file()}
+    # Establish the durable pending marker before the report callback or any
+    # subsequent summary/cache/manifest control is changed.  The transaction
+    # owns rollback and the public loader remains fail-closed until commit.
+    publication_transaction = PublicationTransaction(output_dir, provenance)
+    _enter_standalone_report_rebuild(publication_transaction)
+    transaction_closed = False
 
     def rollback_publication_bundle() -> None:
-        # Include new files created before a renderer/publisher failed, not
-        # just the files that were present when this transaction started.
-        rollback_paths = transaction_paths.copy()
-        for folder in ("report", "tables"):
-            rollback_paths.update((output_dir / folder).rglob("*"))
-        for path in rollback_paths:
-            if path in prior_bytes:
-                if not path.is_file() or path.read_bytes() != prior_bytes[path]:
-                    atomic_write_bytes(path, prior_bytes[path])
-            elif path.exists() and path.is_file():
-                path.unlink()
+        # The transaction is the sole owner of rollback.  A second ad-hoc
+        # snapshot restore could overwrite a newer writer after ownership was
+        # lost, so never mutate controls outside its identity checks.
+        nonlocal transaction_closed
+        if not transaction_closed:
+            exc_info = sys.exc_info()
+            if exc_info[0] is None:
+                # Empty-selection preparation is an explicit non-publication
+                # abort. Supply its reason without swallowing exit errors.
+                abort = RuntimeError("Empty-selection preparation has no scientific publication")
+                exc_info = (type(abort), abort, None)
+            try:
+                publication_transaction.__exit__(*exc_info)
+            finally:
+                transaction_closed = True
 
-    note("生成逐图科学解读与 MD/HTML/PDF 报告…")
     try:
-        report = generate_scientific_report(
-            output_dir, inputs.as_dict(), chosen,
-            {
-                **standard,
-                "warnings": (
-                    standard.get("warnings", [])
-                    + animation_warnings
-                    + plot_warnings
-                ),
+        note("生成逐图科学解读与 MD/HTML/PDF 报告…")
+        try:
+            report = generate_scientific_report(
+                output_dir, inputs.as_dict(), chosen,
+                {
+                    **standard,
+                    "warnings": (
+                        standard.get("warnings", [])
+                        + animation_warnings
+                        + plot_warnings
+                    ),
+                    "sampling": sampling,
+                    "trajectory_capability": capability_profile.as_dict(),
+                    "requested_analyses": list(chosen),
+                    "realized_analyses": list(realized_selection),
+                    "multimer_mode": multimer_mode,
+                    "aggregate_group": aggregate_group,
+                    "aggregate_fingerprint": aggregate_fingerprint,
+                    "pbc_pipeline": options["pbc_pipeline"],
+                },
+                figure_records, basins=basins, language=language,
+                result_snapshot=result_snapshot,
+            )
+        except Exception:
+            rollback_publication_bundle()
+            raise
+
+        # Historical callers use an empty selection as a topology/index
+        # preparation probe (not as a scientific publication).  Keep that
+        # no-op path compatible, but make its non-result explicit and never
+        # publish a trusted snapshot without a report bundle.
+        if not chosen and isinstance(report, Mapping) and not report:
+            rollback_publication_bundle()
+            note("未选择分析项；仅返回多聚体/索引准备信息，不创建可信分析发布。")
+            # Preparation metadata remains useful, but it is not a published
+            # control. Never return a nonexistent (or prior trusted) plan as
+            # though it described this preparation attempt.
+            from uuid import uuid4
+            preparation_plan = output_dir / "evidence" / ("preparation-" + uuid4().hex) / "analysis_plan.json"
+            write_analysis_plan(preparation_plan, {
+                **plan, "status": "preparation_only",
+                "trust_status": AnalysisStatus.LEGACY_UNVERIFIED.value,
+                "object_registry": object_registry,
+            })
+            return {
+                "inputs": inputs.as_dict(),
+                "selected_analyses": [],
+                "time_range_ns": {"start": start_ns, "end": end_ns},
                 "sampling": sampling,
-                "trajectory_capability": capability_profile.as_dict(),
-                "requested_analyses": list(chosen),
-                "realized_analyses": list(realized_selection),
+                "sampling_record": str(sampling_path),
+                "analysis_plan": str(preparation_plan),
+                "gromacs_capabilities": capabilities,
+                "generate_complex_only_trajectory": bool(generate_complex_only),
                 "multimer_mode": multimer_mode,
                 "aggregate_group": aggregate_group,
                 "aggregate_fingerprint": aggregate_fingerprint,
                 "pbc_pipeline": options["pbc_pipeline"],
-            },
-            figure_records, basins=basins, language=language,
-            result_snapshot=result_snapshot,
-        )
-    except Exception:
-        rollback_publication_bundle()
-        raise
+                "produced": [],
+                "plots": {},
+                "figure_records": [],
+                "csv_files": [],
+                "matrices": {},
+                "analysis_outcomes": [],
+                "provenance": {},
+                "free_energy_basins": {},
+                "trajectory_animation": {},
+                "report": {},
+                "warnings": list(inputs.warnings),
+                "cache_hit": False,
+                "cache_signature": cache_signature,
+                "trust_status": AnalysisStatus.LEGACY_UNVERIFIED.value,
+                "legacy_unverified": True,
+                "output_root": str(output_dir),
+            }
 
-    # Historical callers use an empty selection as a topology/index
-    # preparation probe (not as a scientific publication).  Keep that
-    # no-op path compatible, but make its non-result explicit and never
-    # publish a trusted snapshot without a report bundle.
-    if not chosen and isinstance(report, Mapping) and not report:
-        rollback_publication_bundle()
-        note("未选择分析项；仅返回多聚体/索引准备信息，不创建可信分析发布。")
-        return {
-            "inputs": inputs.as_dict(),
-            "selected_analyses": [],
-            "time_range_ns": {"start": start_ns, "end": end_ns},
-            "sampling": sampling,
-            "sampling_record": str(sampling_path),
-            "analysis_plan": str(plan_path),
-            "gromacs_capabilities": capabilities,
-            "generate_complex_only_trajectory": bool(generate_complex_only),
-            "multimer_mode": multimer_mode,
-            "aggregate_group": aggregate_group,
-            "aggregate_fingerprint": aggregate_fingerprint,
-            "pbc_pipeline": options["pbc_pipeline"],
-            "produced": [],
-            "plots": {},
-            "figure_records": [],
-            "csv_files": [],
-            "matrices": {},
-            "analysis_outcomes": [],
-            "provenance": {},
-            "free_energy_basins": {},
-            "trajectory_animation": {},
-            "report": {},
-            "warnings": list(inputs.warnings),
-            "cache_hit": False,
-            "cache_signature": cache_signature,
-            "trust_status": AnalysisStatus.LEGACY_UNVERIFIED.value,
-            "legacy_unverified": True,
-            "output_root": str(output_dir),
-        }
+        def verify_report_identity(value: Any) -> None:
+            """Reject a report bundle that is not rendered from this snapshot."""
+            expected = {
+                "run_id": result_snapshot.run_id,
+                "execution_id": result_snapshot.execution_id,
+                "result_set_digest": result_snapshot.result_set_digest,
+            }
 
-    def verify_report_identity(value: Any) -> None:
-        """Reject a report bundle that is not rendered from this snapshot."""
-        expected = {
-            "run_id": result_snapshot.run_id,
-            "execution_id": result_snapshot.execution_id,
-            "result_set_digest": result_snapshot.result_set_digest,
-        }
+            def check_payload(payload: Mapping[str, Any], source: str) -> None:
+                if any(name not in payload for name in expected) or any(
+                    payload.get(name) != expected[name] for name in expected
+                ):
+                    raise ValueError(f"Report identity is incomplete or mismatched: {source}")
 
-        def check_payload(payload: Mapping[str, Any], source: str) -> None:
-            if any(name not in payload for name in expected) or any(
-                payload.get(name) != expected[name] for name in expected
-            ):
-                raise ValueError(f"Report identity is incomplete or mismatched: {source}")
+            if not isinstance(value, Mapping):
+                raise ValueError("Scientific report did not return a report mapping")
+            check_payload(value, "report return payload")
+            report_dir = output_dir / "report"
+            expected_pdf = report_dir / "MD_analysis_report.pdf"
+            required_files = [relative for object_id, relative in PUBLICATION_CONTROL_PATHS.items()
+                              if object_id.startswith("report:")]
+            missing = [relative for relative in required_files if not (output_dir / relative).is_file()]
+            if missing:
+                raise ValueError("Trusted report bundle is incomplete: " + ", ".join(missing))
+            if value.get("pdf") != str(expected_pdf):
+                raise ValueError(
+                    "Trusted report PDF is unavailable or unreadable: "
+                    + "; ".join(value.get("warnings", []))
+                )
+            for name in ("MD_analysis_report_trace.json", "report_manifest.json"):
+                path = report_dir / name
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"Report identity file is invalid: {path}") from exc
+                if not isinstance(payload, Mapping):
+                    raise ValueError(f"Report identity file is not an object: {path}")
+                check_payload(payload, str(path))
 
-        if not isinstance(value, Mapping):
-            raise ValueError("Scientific report did not return a report mapping")
-        check_payload(value, "report return payload")
-        report_dir = output_dir / "report"
-        required_files = [relative for object_id, relative in PUBLICATION_CONTROL_PATHS.items()
-                          if object_id.startswith("report:")]
-        missing = [relative for relative in required_files if not (output_dir / relative).is_file()]
-        if missing:
-            raise ValueError("Trusted report bundle is incomplete: " + ", ".join(missing))
-        for name in ("MD_analysis_report_trace.json", "report_manifest.json"):
-            path = report_dir / name
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                raise ValueError(f"Report identity file is invalid: {path}") from exc
-            if not isinstance(payload, Mapping):
-                raise ValueError(f"Report identity file is not an object: {path}")
-            check_payload(payload, str(path))
+        try:
+            verify_report_identity(report)
+        except Exception:
+            rollback_publication_bundle()
+            raise
 
-    try:
-        verify_report_identity(report)
-    except Exception:
-        rollback_publication_bundle()
-        raise
-
-    try:
-        reuse_summary_path, reuse_counters = write_reuse_summary(
-            output_dir, runner, standard,
-        )
-    except Exception:
-        rollback_publication_bundle()
-        raise
-    summary = {
-        "execution_binding": boundary.as_dict(),
-        "inputs": inputs.as_dict(),
-        "selected_analyses": chosen,
-        "requested_analyses": list(chosen),
-        "realized_analyses": list(realized_selection),
-        "not_applicable_analyses": blocked_selection,
-        "trajectory_capability": capability_profile.as_dict(),
-        "time_range_ns": {"start": start_ns, "end": end_ns},
-        "sampling": sampling,
-        "sampling_record": str(sampling_path),
-        "analysis_plan": str(plan_path),
-        "gromacs_capabilities": capabilities,
-        "generate_complex_only_trajectory": bool(generate_complex_only),
-        "multimer_mode": multimer_mode,
-        "aggregate_group": aggregate_group,
-        "aggregate_fingerprint": aggregate_fingerprint,
-        "pbc_pipeline": options["pbc_pipeline"],
-        "trajectory_roles": dict(processed.get("trajectory_roles") or {}),
-        "spatial_analysis": dict(processed.get("spatial_analysis") or {}),
-        "geometry_trajectory_hash": (processed.get("trajectory_roles") or {}).get("geometry", {}).get("sha256"),
-        "aligned_trajectory_hash": (processed.get("trajectory_roles") or {}).get("aligned", {}).get("sha256"),
-        "metric_definitions": metric_definitions,
-        "planned_analysis_definition": build_planned_analysis_definition(
-            inputs={item["role"]: {"sha256": item["sha256"], "format": item["format"]}
-                    for item in cache_signature_payload["inputs"]},
-            selected_analyses=chosen,
-            time_range_ns={"start": start_ns, "end": end_ns},
-            scientific_options=cache_signature_payload["analysis_definition"],
-        ),
-        "contact_atom_basis": contact_atom_basis,
-        "scientific_backend_fingerprint": backend_fingerprint,
-        "input_locations": dict(cache_signature_payload.get("input_locations") or {}),
-        "analysis_cpu_threads": int(standard.get("analysis_cpu_threads", 1)),
-        "requested_analysis_cpu_threads": max(0, int(analysis_cpu_threads)),
-        "produced": standard.get("produced", []),
-        "plots": plots,
-        "figure_records": figure_records,
-        "csv_files": csv_files,
-        "matrices": standard.get("matrices", {}),
-        "analysis_outcomes": standard.get("analysis_outcomes", []),
-        "frame_sources": standard.get("frame_sources", []),
-        "analysis_reuse_summary": str(reuse_summary_path),
-        "analysis_reuse_counters": reuse_counters,
-        "sasa_observable_statuses": standard.get("sasa_observable_statuses", {}),
-        "provenance": standard_provenance,
-        "free_energy_basins": basins,
-        "trajectory_animation": animation,
-        "report": report,
-        "warnings": (
-            list(inputs.warnings)
-            + sampling_warnings
-            + standard.get("warnings", [])
-            + animation_warnings
-            + plot_warnings
-        ),
-        "cache_hit": False,
-        "cache_signature": cache_signature,
-        "analysis_definition_digest": cache_signature_payload.get(
-            "analysis_definition_digest"
-        ),
-        "execution_digest": cache_signature_payload.get("execution_digest"),
-        "presentation_digest": cache_signature_payload.get("presentation_digest"),
-    }
-    realized_definition = build_realized_analysis_definition(
-        planned=summary["planned_analysis_definition"],
-        realized={
-            "trajectory_roles": dict(processed.get("trajectory_roles") or {}),
-            "spatial_analysis": dict(spatial_analysis),
-            "metric_definitions": metric_definitions,
-            "actual_commands": {
-                str(path): (trace.get("parameters") or {}).get("actual_command")
-                for path, trace in standard_provenance.items()
-                if isinstance(trace, Mapping) and isinstance(trace.get("parameters"), Mapping)
-            },
-            "standard_provenance": standard_provenance,
-            "sasa_observable_definition_digests": {
-                f"{(trace.get('parameters') or {}).get('observable_type')}::{trace.get('outcome_id')}":
-                    (trace.get("parameters") or {}).get("observable_definition_digest")
-                for trace in standard_provenance.values()
-                if isinstance(trace, Mapping)
-                and trace.get("analysis") == "sasa"
-                and isinstance(trace.get("parameters"), Mapping)
-                and (trace.get("parameters") or {}).get("observable_definition_digest")
-            },
-        },
-    )
-    summary["planned_analysis_definition_digest"] = planned_analysis_definition_digest(
-        summary["planned_analysis_definition"]
-    )
-    summary["realized_analysis_definition"] = realized_definition
-    summary["realized_analysis_definition_digest"] = realized_analysis_definition_digest(
-        realized_definition
-    )
-    plan["planned_analysis_definition"] = summary["planned_analysis_definition"]
-    plan["planned_analysis_definition_digest"] = summary["planned_analysis_definition_digest"]
-    plan["realized_analysis_definition"] = realized_definition
-    plan["realized_analysis_definition_digest"] = summary["realized_analysis_definition_digest"]
-    write_analysis_plan(plan_path, plan)
-    summary["output_root"] = str(output_dir)
-    summary["trust_snapshot"] = {
-        "run_id": result_snapshot.run_id,
-        "execution_id": result_snapshot.execution_id,
-        "result_set_digest": result_snapshot.result_set_digest,
-    }
-    summary["result_set_digest"] = result_snapshot.result_set_digest
-    summary["trust_manifest"] = str(output_dir / "manifest" / "artifact_manifest.json")
-    summary["trust_snapshot_path"] = str(output_dir / "results" / "analysis_results.json")
-    summary["summary_json"] = str(summary_path)
-    cache_manifest_path = (
-        output_dir / ".analysis_cache" / "analysis_manifest.json"
-    ).resolve()
-    summary["cache_manifest"] = str(cache_manifest_path)
-    try:
-        atomic_write_json(summary_path, summary)
-    except Exception:
-        rollback_publication_bundle()
-        raise
-    # Narrative/control files are registered separately from numerical
-    # results, preserving the canonical frozen digest.
-    # Register only the generated report bundle.  Recursive traversal of the
-    # report return dictionary can accidentally re-register numerical figures
-    # (and would make publication-control records alter the numerical digest).
-    try:
-        for object_id, relative in PUBLICATION_CONTROL_PATHS.items():
-            draft.artifacts.register_file(
-                output_dir / relative, analysis_id="publication_control", object_id=object_id,
-                status=AnalysisStatus.NOT_APPLICABLE, method="publication control",
-                method_version=__version__, analysis_definition_digest=cache_signature,
-                source_hashes={"analysis_trajectory": provenance.analysis_trajectory.sha256},
+        try:
+            reuse_summary_path, reuse_counters = write_reuse_summary(
+                output_dir, runner, standard,
             )
-    except Exception:
-        rollback_publication_bundle()
-        raise
-    # Control artifacts are deliberately not appended to the numerical
-    # registry: report, summary, mirror and trace all retain one canonical D1
-    # snapshot digest. The verifier permits only the explicitly typed control
-    # records above to remain unreferenced by numerical results.
-    published_snapshot = result_snapshot
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        # Realized identity and the final plan are part of publication too.
+        try:
+            summary = {
+                "execution_binding": boundary.as_dict(),
+                "inputs": inputs.as_dict(),
+                "selected_analyses": chosen,
+                "requested_analyses": list(chosen),
+                "realized_analyses": list(realized_selection),
+                "not_applicable_analyses": blocked_selection,
+                "trajectory_capability": capability_profile.as_dict(),
+                "time_range_ns": {"start": start_ns, "end": end_ns},
+                "sampling": sampling,
+                "sampling_record": str(sampling_path),
+                "analysis_plan": str(plan_path),
+                "gromacs_capabilities": capabilities,
+                "generate_complex_only_trajectory": bool(generate_complex_only),
+                "multimer_mode": multimer_mode,
+                "aggregate_group": aggregate_group,
+                "aggregate_fingerprint": aggregate_fingerprint,
+                "pbc_pipeline": options["pbc_pipeline"],
+                "trajectory_roles": dict(processed.get("trajectory_roles") or {}),
+                "spatial_analysis": dict(processed.get("spatial_analysis") or {}),
+                "geometry_trajectory_hash": (processed.get("trajectory_roles") or {}).get("geometry", {}).get("sha256"),
+                "aligned_trajectory_hash": (processed.get("trajectory_roles") or {}).get("aligned", {}).get("sha256"),
+                "metric_definitions": metric_definitions,
+                "planned_analysis_definition": build_planned_analysis_definition(
+                    inputs={item["role"]: {"sha256": item["sha256"], "format": item["format"]}
+                            for item in cache_signature_payload["inputs"]},
+                    selected_analyses=chosen,
+                    time_range_ns={"start": start_ns, "end": end_ns},
+                    scientific_options=cache_signature_payload["analysis_definition"],
+                ),
+                "contact_atom_basis": contact_atom_basis,
+                "scientific_backend_fingerprint": backend_fingerprint,
+                "input_locations": dict(cache_signature_payload.get("input_locations") or {}),
+                "analysis_cpu_threads": int(standard.get("analysis_cpu_threads", 1)),
+                "requested_analysis_cpu_threads": max(0, int(analysis_cpu_threads)),
+                "produced": standard.get("produced", []),
+                "plots": plots,
+                "figure_records": figure_records,
+                "csv_files": csv_files,
+                "matrices": standard.get("matrices", {}),
+                "analysis_outcomes": standard.get("analysis_outcomes", []),
+                "frame_sources": standard.get("frame_sources", []),
+                "analysis_reuse_summary": str(reuse_summary_path),
+                "analysis_reuse_counters": reuse_counters,
+                "sasa_observable_statuses": standard.get("sasa_observable_statuses", {}),
+                "provenance": standard_provenance,
+                "free_energy_basins": basins,
+                "trajectory_animation": animation,
+                "report": report,
+                "warnings": (
+                    list(inputs.warnings)
+                    + sampling_warnings
+                    + standard.get("warnings", [])
+                    + animation_warnings
+                    + plot_warnings
+                ),
+                "cache_hit": False,
+                "cache_signature": cache_signature,
+                "analysis_definition_digest": cache_signature_payload.get(
+                    "analysis_definition_digest"
+                ),
+                "execution_digest": cache_signature_payload.get("execution_digest"),
+                "presentation_digest": cache_signature_payload.get("presentation_digest"),
+            }
+            realized_definition = build_realized_analysis_definition(
+                planned=summary["planned_analysis_definition"],
+                realized={
+                    "trajectory_roles": dict(processed.get("trajectory_roles") or {}),
+                    "spatial_analysis": dict(spatial_analysis),
+                    "metric_definitions": metric_definitions,
+                    "actual_commands": {
+                        str(path): (trace.get("parameters") or {}).get("actual_command")
+                        for path, trace in standard_provenance.items()
+                        if isinstance(trace, Mapping) and isinstance(trace.get("parameters"), Mapping)
+                    },
+                    "standard_provenance": standard_provenance,
+                    "sasa_observable_definition_digests": {
+                        f"{(trace.get('parameters') or {}).get('observable_type')}::{trace.get('outcome_id')}":
+                            (trace.get("parameters") or {}).get("observable_definition_digest")
+                        for trace in standard_provenance.values()
+                        if isinstance(trace, Mapping)
+                        and trace.get("analysis") == "sasa"
+                        and isinstance(trace.get("parameters"), Mapping)
+                        and (trace.get("parameters") or {}).get("observable_definition_digest")
+                    },
+                },
+            )
+            summary["planned_analysis_definition_digest"] = planned_analysis_definition_digest(
+                summary["planned_analysis_definition"]
+            )
+            summary["realized_analysis_definition"] = realized_definition
+            summary["realized_analysis_definition_digest"] = realized_analysis_definition_digest(
+                realized_definition
+            )
+            plan["planned_analysis_definition"] = summary["planned_analysis_definition"]
+            plan["planned_analysis_definition_digest"] = summary["planned_analysis_definition_digest"]
+            plan["realized_analysis_definition"] = realized_definition
+            plan["realized_analysis_definition_digest"] = summary["realized_analysis_definition_digest"]
+            write_analysis_plan(plan_path, plan)
+            summary["output_root"] = str(output_dir)
+            summary["trust_snapshot"] = {
+                "run_id": result_snapshot.run_id,
+                "execution_id": result_snapshot.execution_id,
+                "result_set_digest": result_snapshot.result_set_digest,
+            }
+            summary["result_set_digest"] = result_snapshot.result_set_digest
+            summary["trust_manifest"] = str(output_dir / "manifest" / "artifact_manifest.json")
+            summary["trust_snapshot_path"] = str(output_dir / "results" / "analysis_results.json")
+            summary["summary_json"] = str(summary_path)
+            cache_manifest_path = (
+                output_dir / ".analysis_cache" / "analysis_manifest.json"
+            ).resolve()
+            summary["cache_manifest"] = str(cache_manifest_path)
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        try:
+            summary = compact_repeated_metadata(normalize_runtime_metadata(summary, copy=False))
+            atomic_write_json(summary_path, summary)
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        # Narrative/control files are registered separately from numerical
+        # results, preserving the canonical frozen digest.
+        # Register only the generated report bundle.  Recursive traversal of the
+        # report return dictionary can accidentally re-register numerical figures
+        # (and would make publication-control records alter the numerical digest).
+        try:
+            for object_id, relative in PUBLICATION_CONTROL_PATHS.items():
+                draft.artifacts.register_file(
+                    output_dir / relative, analysis_id="publication_control", object_id=object_id,
+                    status=AnalysisStatus.NOT_APPLICABLE, method="publication control",
+                    method_version=__version__, analysis_definition_digest=cache_signature,
+                    source_hashes={"analysis_trajectory": provenance.analysis_trajectory.sha256},
+                )
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        # Control artifacts are deliberately not appended to the numerical
+        # registry: report, summary, mirror and trace all retain one canonical D1
+        # snapshot digest. The verifier permits only the explicitly typed control
+        # records above to remain unreferenced by numerical results.
+        published_snapshot = result_snapshot
 
-    try:
-        boundary.source_identity()
-        publish_manifest_revision(
-            output_dir, provenance, tuple(draft.artifacts._records.values()),
-            results=published_snapshot.results, publication_state="analysis_complete",
-            allow_new_execution=True,
-        )
-        write_frozen_registry(result_mirror, published_snapshot)
-        boundary.source_identity()
-    except Exception:
-        rollback_publication_bundle()
-        raise
-    try:
-        cache_manifest = _write_analysis_cache(
-            output_dir, cache_signature, cache_signature_payload, summary,
-        )
-        if cache_manifest.resolve() != cache_manifest_path:
-            raise RuntimeError("analysis cache manifest path changed unexpectedly")
-        boundary.verify_sources()
-        note("完成。")
-        boundary.source_identity()
-    except Exception:
-        rollback_publication_bundle()
-        raise
-    return summary
+        try:
+            boundary.source_identity()
+            publish_manifest_revision(
+                output_dir, provenance, tuple(draft.artifacts._records.values()),
+                results=published_snapshot.results, publication_state="analysis_complete",
+                allow_new_execution=True, transaction=publication_transaction,
+            )
+            write_frozen_registry(result_mirror, published_snapshot)
+            boundary.source_identity()
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        try:
+            cache_manifest = _write_analysis_cache(
+                output_dir, cache_signature, cache_signature_payload, summary,
+            )
+            if cache_manifest.resolve() != cache_manifest_path:
+                raise RuntimeError("analysis cache manifest path changed unexpectedly")
+            boundary.verify_sources()
+            note("完成。")
+            boundary.source_identity()
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        try:
+            verify_publication_candidate(output_dir, publication_transaction)
+            boundary.source_identity()
+            publication_transaction.commit()
+        except Exception:
+            rollback_publication_bundle()
+            raise
+        publication_transaction.__exit__(None, None, None)
+        transaction_closed = True
+        return summary
+    finally:
+        if not transaction_closed:
+            publication_transaction.__exit__(*sys.exc_info())
 
 
 def resolve_execution_inputs(paths: Sequence[Path], *, include_ligand_resnames: Sequence[str] = ()) -> AnalysisInputs:

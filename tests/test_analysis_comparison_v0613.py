@@ -503,6 +503,7 @@ def test_hbond_and_contacts_outputs_get_distinct_output_kind_keys(tmp_path: Path
                 },
             },
         ],
+        trusted=False,
     )
     summary = json.loads((dataset.output_dir / "analysis_summary.json").read_text(encoding="utf-8"))
     summary["provenance"][str(count.relative_to(dataset.output_dir))] = {
@@ -957,11 +958,13 @@ def test_engine_sampling_warning_covers_count_range_intervals_and_time_window(tm
             tmp_path,
             "one",
             [_rmsd_spec(x=[0.0, 1.0, 2.0], parameters={"time_window_ns": "legacy"}, y=[1.0, 2.0, 3.0])],
+            trusted=False,
         ),
         "two": _metric_dataset(
             tmp_path,
             "two",
             [_rmsd_spec(x=[0.0, 1.0, 3.0, 6.0], parameters={"time_window_ns": "legacy"}, y=[2.0, 3.0, 4.0, 5.0])],
+            trusted=False,
         ),
     }
     reference_summary = json.loads(datasets["one"].summary_path.read_text(encoding="utf-8"))
@@ -984,8 +987,9 @@ def test_engine_sampling_warning_covers_count_range_intervals_and_time_window(tm
 
 
 def test_engine_local_metric_failure_does_not_suppress_later_success(tmp_path: Path) -> None:
-    reference = _metric_dataset(tmp_path, "one", [_rmsd_spec(), _rmsf_spec()])
-    comparator = _metric_dataset(tmp_path, "two", [_rmsd_spec(), _rmsf_spec(y=[0.2, 0.3, 0.4])])
+    reference = _metric_dataset(tmp_path, "one", [_rmsd_spec(), _rmsf_spec()], trusted=False)
+    comparator = _metric_dataset(tmp_path, "two", [_rmsd_spec(), _rmsf_spec(y=[0.2, 0.3, 0.4])], trusted=False)
+    _publish_trusted_summary(reference.output_dir)
     summary = json.loads(comparator.summary_path.read_text(encoding="utf-8"))
     bad_output = summary["analysis_outcomes"][0]["outputs"][0]
     (comparator.output_dir / bad_output).write_text("{not xvg}\n", encoding="utf-8")
@@ -1192,8 +1196,10 @@ def test_engine_run_csv_reloads_incompatible_invalid_missing_unavailable_rows(tm
         tmp_path,
         "incompatible",
         [_rmsd_spec(unit="angstrom"), _rmsf_spec(y=[0.2, 0.3, 0.4])],
+        trusted=False,
     )
-    invalid = _metric_dataset(tmp_path, "invalid", [_rmsd_spec(), _rmsf_spec(y=[0.2, 0.3, 0.4])])
+    _publish_trusted_summary(incompatible.output_dir)
+    invalid = _metric_dataset(tmp_path, "invalid", [_rmsd_spec(), _rmsf_spec(y=[0.2, 0.3, 0.4])], trusted=False)
     invalid_summary = json.loads(invalid.summary_path.read_text(encoding="utf-8"))
     bad_output = invalid_summary["analysis_outcomes"][0]["outputs"][0]
     (invalid.output_dir / bad_output).write_text("{not xvg}\n", encoding="utf-8")

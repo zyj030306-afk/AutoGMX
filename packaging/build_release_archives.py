@@ -458,10 +458,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Also create an optimized-auto-all-environments alias for handoff.",
     )
     parser.add_argument(
+        "--output-dir", type=Path,
+        help="Directory for generated source archive(s); defaults to the checkout dist/.",
+    )
+    parser.add_argument(
         "--release-version",
         help="Synchronize release metadata to X.Y.Z before building.",
     )
     args = parser.parse_args(argv)
+    global DIST
+    if args.output_dir is not None:
+        DIST = args.output_dir.resolve()
     # Explicit CLI requests are the only release-builder path allowed to
     # synchronize metadata; a no-argument build remains read-only.
     release_version = prepare_release_version(ROOT, args.release_version)

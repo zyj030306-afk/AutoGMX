@@ -146,29 +146,49 @@ class BoundAnalysisRunner:
     def admit_native(self, path, *, parent, evidence, role):
         self.boundary.admit_native(path, parent=parent, evidence=evidence, role=role)
 
+    def validate_native_output(self, path):
+        """Check helper-owned targets before any read, write or replacement."""
+        self.boundary.verify_sources()
+        return self.boundary.generated_path(Path(path))
+
+    def register_native_input(self, path, *, parents=None, role, expected_sha256):
+        """Called only by the trusted writer or validated cache reader.
+
+        Probe records describe the backend for this frozen source context;
+        selection writers supply their actual topology/index parents instead.
+        Required-input verification never calls this method on arbitrary files.
+        """
+        path = self.validate_native_output(path)
+        if exact_sha256(path) != expected_sha256:
+            raise AnalysisInputContractError(f"TRAJECTORY_LINEAGE_MISMATCH: native {role}: {path}")
+        self.boundary.register_generated(
+            path, parents=list(self.boundary.sources.values()) if parents is None else parents,
+            role=role,
+        )
+        if self.boundary._generated[path.resolve()]["sha256"] != expected_sha256:
+            raise AnalysisInputContractError(f"TRAJECTORY_LINEAGE_MISMATCH: native {role}: {path}")
+        self.boundary.verify_generated(path)
+
     def _prepare(self, required_inputs, expected_outputs):
         self.boundary.verify_sources()
         required = [Path(item) for item in required_inputs]
         expected = [Path(item) for item in expected_outputs]
         for path in required:
-            # Native text selections/indices are parameters written by the
-            # current helper, not independently discovered trajectories.
-            if (path.resolve() not in self.boundary.sources.values()
-                    and path.resolve() not in self.boundary._generated
-                    and path.suffix.lower() in {".ndx", ".txt", ".dat"}):
-                self.boundary.register_generated(path, parents=list(self.boundary.sources.values()), role="selection")
             self.boundary.verify_input(path)
         for path in expected:
             self.boundary.generated_path(path)
         return required, expected
 
-    def run(self, command, *, required_inputs=(), expected_outputs=(), **kwargs):
-        required, expected = self._prepare(required_inputs, expected_outputs)
+    def _verify_command_inputs(self, command):
         for position, flag in enumerate(command[:-1]):
-            if str(flag) in {"-s", "-f", "-n"}:
+            if str(flag) in {"-s", "-f", "-n", "-sf"}:
                 path = Path(command[position + 1])
                 if path.is_file():
                     self.boundary.verify_input(path)
+
+    def run(self, command, *, required_inputs=(), expected_outputs=(), **kwargs):
+        required, expected = self._prepare(required_inputs, expected_outputs)
+        self._verify_command_inputs(command)
         with exact_analysis_command_scope(self.boundary.root, {}, self.boundary.sources):
             result = self.runner.run(command, required_inputs=required, expected_outputs=expected, **kwargs)
         self.boundary.verify_sources()
@@ -184,6 +204,7 @@ class BoundAnalysisRunner:
         if not callable(can_resume):
             return False
         required, expected = self._prepare(required_inputs, expected_outputs)
+        self._verify_command_inputs(command)
         with exact_analysis_command_scope(self.boundary.root, {}, self.boundary.sources):
             return can_resume(command, required_inputs=required, expected_outputs=expected, **kwargs)
 

@@ -18,17 +18,20 @@ import os
 import re
 import statistics
 import tempfile
-import textwrap
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .big_thesis_reporting import collect_big_thesis_report
-from .plotting import _publication_style, read_xvg
+from .plotting import _publication_style, pca_projection_data, read_xvg, xvg_time_axis_label
 from .artifact_manifest import atomic_write_bytes, atomic_write_json, _replace_with_retry
+from .runtime_metadata import normalize_runtime_metadata
 from .legacy_result_adapter import load_snapshot_or_legacy
+from .metadata_references import is_metadata_reference, metadata_reference
+from .provenance import digest_json
 from .result_model import AnalysisStatus, thaw_json
 from .result_registry import FrozenAnalysisResultRegistry
 from .report_consistency import RenderedResult, ReportRenderTrace
+from .frozen_report_projection import project_frozen_figure
 
 
 LEGACY_REPORT_WARNING = (
@@ -38,64 +41,83 @@ LEGACY_REPORT_WARNING = (
 
 
 def _snapshot_report_rows(snapshot, records, output_root):
-    """Project immutable result fields once for all report formats and the trace."""
+    """Align presentation rows while retaining one canonical trace per result."""
+    root = Path(os.path.abspath(str(output_root)))
+
+    def normalized(source):
+        if not source:
+            return None
+        path = Path(str(source))
+        full = Path(os.path.abspath(str(path if path.is_absolute() else root / path)))
+        try:
+            return full.relative_to(root).as_posix()
+        except ValueError:
+            return None
+
     by_source = {}
+    result_sources = {}
     for result in snapshot.results:
-        sources = dict(result.details.get('result_keys_by_source', {}))
-        sources.update({source: result.key for source in result.details.get('figure_analyses_by_source', {})})
+        source_stats = result.statistics.get('by_source', {})
+        sources = set(source_stats) if isinstance(source_stats, Mapping) else set()
+        metadata_sources = result.details.get('figure_analyses_by_source', {})
+        if isinstance(metadata_sources, Mapping):
+            sources.update(metadata_sources)
+        declared_sources = result.details.get('result_keys_by_source', {})
+        if isinstance(declared_sources, Mapping):
+            sources.update(source for source, key in declared_sources.items() if key == result.key)
         if result.details.get('legacy_source'):
-            sources[result.details['legacy_source']] = result.key
-        for source, key in sources.items():
-            path = Path(source)
-            by_source[str(path if path.is_absolute() else output_root / path)] = key
-    ordered, paired = [], {}
+            sources.add(result.details['legacy_source'])
+        result_sources[result.key] = tuple(sorted(sources))
+        for source in sources:
+            source_key = normalized(source)
+            if source_key is not None:
+                by_source.setdefault(source_key, set()).add(result.key)
+
+    paired = {result.key: [] for result in snapshot.results}
     for record in records:
-        source = Path(str(record.get('source', '')))
-        source = source if source.is_absolute() else output_root / source
-        key = record.get('result_key') or by_source.get(str(source))
-        if snapshot.get(key) is not None and key not in paired:
-            ordered.append(key)
-            paired[key] = record
-    ordered.extend(result.key for result in snapshot.results if result.key not in paired)
+        source = str(record.get('source') or '')
+        source_key = normalized(source)
+        if source and source_key is None:
+            continue
+        matches = [(known, next(iter(keys))) for known, keys in by_source.items()
+                   if len(keys) == 1 and source_key == known]
+        known_source, mapped_key = matches[0] if len(matches) == 1 else (None, None)
+        claimed_key = record.get('result_key')
+        if mapped_key and claimed_key and mapped_key != claimed_key:
+            continue
+        key = mapped_key or claimed_key
+        if snapshot.get(key) is None:
+            continue
+        if result_sources[key] and mapped_key != key:
+            continue
+        paired[key].append((record, known_source if result_sources[key] else None))
     analyses, figures, rendered = [], [], []
-    for key in ordered:
-        result = snapshot.get(key)
+    for result in snapshot.results:
+        key = result.key
         usable = result.allows_scientific_interpretation
         diagnostic = result.status is AnalysisStatus.SUSPECT
         stats = thaw_json(result.statistics) if usable or diagnostic else {}
-        warning_text = '; '.join(f'{w.code}: {w.message}' for w in result.warnings)
-        reason = (result.failure.message if result.failure else
-                  result.details.get('reason') or result.details.get('capability_reason'))
-        if not reason and not usable:
-            reason = LEGACY_REPORT_WARNING if result.status is AnalysisStatus.LEGACY_UNVERIFIED else 'No usable scientific result recorded.'
-        label = '诊断值（不用于科学结论）' if diagnostic else '冻结结果统计'
-        evidence = f'{label}: {json.dumps(stats, ensure_ascii=False)}' if stats else ''
-        # Cached narrative may embed stale numbers: derive prose only from the
-        # canonical statistics, never from old figure sidecars or caller records.
-        source_stats = stats.get('by_source') if isinstance(stats, Mapping) else None
-        snapshot_stats = stats.get('temporal_semantics') == 'SNAPSHOT' or (
-            isinstance(source_stats, Mapping) and bool(source_stats) and
-            all(isinstance(value, Mapping) and value.get('temporal_semantics') == 'SNAPSHOT'
-                for value in source_stats.values())
-        )
-        analysis = {
-            'result_key': key, 'status': result.status.value,
-            'title': f'{result.analysis_id} / {result.object_id} [{result.status.value}]',
-            'kind': result.analysis_id,
-            'statistical_basis': 'snapshot' if snapshot_stats else 'frozen_result',
-            'stats': stats if usable else {}, 'diagnostic_statistics': stats if diagnostic else {},
-            'stability': None, 'caption': f'{key} — {result.status.value}',
-            'analysis': evidence if usable else str(reason or ''),
-            'meaning': '仅解释已冻结、可核验的结果。' if usable else '科学解释已抑制。',
-            'related': '须结合独立证据与重复轨迹。',
-            'caution': warning_text or str(reason or '单条轨迹不代表独立重复。'),
-            'reason': str(reason or ''), 'warnings': warning_text,
-            'rendered_statistics': stats, 'evidence_text': evidence,
-            'sampling': result.sampling.to_dict() if result.sampling else None,
-            'artifact_ids': list(result.artifacts),
-        }
-        analyses.append(analysis)
-        figures.append(paired.get(key, {}))
+        associations = list(paired[key])
+        represented = {normalized(source) for _, source in associations}
+        associations.extend((None, source) for source in result_sources[key]
+                            if normalized(source) not in represented)
+        associations = associations or [(None, None)]
+        for record, source in associations:
+            analysis = project_frozen_figure(result, source=source)
+            label = '诊断值（不用于科学结论）' if diagnostic else '冻结结果统计'
+            evidence = f'{label}: {json.dumps(stats, ensure_ascii=False)}' if stats else ''
+            analysis.update({
+                'result_key': key, 'status': result.status.value,
+                'rendered_statistics': stats, 'evidence_text': evidence,
+                'sampling': result.sampling.to_dict() if result.sampling else None,
+                'artifact_ids': list(result.artifacts),
+            })
+            if analysis.get('validation_diagnostic'):
+                analysis['validation_reference'] = (
+                    f'report_manifest.json#/figure_analyses/{len(analyses)}/scientific_validation'
+                )
+            analyses.append(analysis)
+            figures.append(record or {})
         rendered.append(RenderedResult(key, result.status, stats, result.sampling,
                                        result.warnings, result.artifacts, usable))
     return figures, analyses, rendered
@@ -187,6 +209,11 @@ METRIC_QUESTIONS = {
 
 def _mapping(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _json_safe_report_value(value: Any) -> Any:
+    """Apply the shared finite runtime rule to descriptive report metadata."""
+    return normalize_runtime_metadata(value)
 
 
 def _text_list(value: Any) -> list[str]:
@@ -587,6 +614,7 @@ def build_figure_metadata(
     )
     context.update(_mapping(supplied.get("context")))
     context["rmsd_reference_mode"] = _resolved_reference_mode(context, provenance)
+    canonical_evidence: dict[str, Any] = {}
 
     supplied_objects = supplied.get("objects")
     objects = list(supplied_objects) if isinstance(supplied_objects, Sequence) and not isinstance(supplied_objects, str) else []
@@ -769,13 +797,18 @@ def build_figure_metadata(
         selections["ligand_component_image_reference"] = json.dumps(
             image_definition.get("component_image_reference") or {}, sort_keys=True,
         )
-        selections["ligand_temporal_risk_evidence"] = json.dumps({
+        risk_evidence = {
             key: assessment.get(key) for key in (
                 "minimum_image_step", "sampling_interval", "lattice_tie_frames",
                 "risk_frames", "velocity_evidence_available", "velocity_evidence_used",
                 "predictive_evidence_available", "heuristic",
             )
-        }, sort_keys=True, ensure_ascii=False)
+        }
+        canonical_evidence["ligand_temporal_risk_evidence"] = risk_evidence
+        selections["ligand_temporal_risk_evidence"] = metadata_reference(
+            "#/canonical_evidence/ligand_temporal_risk_evidence", risk_evidence,
+            scope="local",
+        )
         selections["ligand_image_anchor"] = str(image_definition.get("image_anchor") or "unrecorded")
         selections["ligand_pocket_tether"] = str(image_definition.get("pocket_tether"))
         continuity = _mapping(image_definition.get("continuity_validation"))
@@ -850,6 +883,10 @@ def build_figure_metadata(
         "statistics_source": str(thermo_source) if thermo_source else None,
         "primary_statistics": dict(primary_statistics),
         "time_series_statistics": dict(time_series_statistics),
+        # Large scientific evidence is owned here exactly once.  Other
+        # metadata surfaces use integrity-checked references to this object.
+        "canonical_evidence": canonical_evidence,
+        "canonical_evidence_sha256": digest_json(canonical_evidence),
         "atom_basis": parameters.get("atom_basis"),
         "question": str(
             supplied.get("question") or record.get("question")
@@ -892,8 +929,17 @@ def _autocorrelation_summary(values: Sequence[float]) -> tuple[float, float]:
     return tau, effective
 
 
-def series_statistics(values: Sequence[float]) -> dict[str, float]:
-    """Return descriptive statistics without treating all frames as independent."""
+def series_statistics(
+    values: Sequence[float], *, temporal_semantics: str = "TIME_SERIES",
+) -> dict[str, Any]:
+    """Return statistics appropriate for the declared coordinate semantics.
+
+    Time-series values retain the historical autocorrelation-aware confidence
+    fields.  Non-temporal coordinates (for example PCA axes, residue indices,
+    eigenmode numbers, or cluster identifiers) receive descriptive statistics
+    only; adding frame counts, ESS, ACF, or time-series confidence intervals to
+    those values would silently give the wrong scientific meaning.
+    """
     clean = _finite(values)
     if not clean:
         raise ValueError("No finite values")
@@ -902,9 +948,23 @@ def series_statistics(values: Sequence[float]) -> dict[str, float]:
     array = np.asarray(clean, dtype=float)
     mean = float(np.mean(array))
     std = float(np.std(array, ddof=1)) if array.size > 1 else 0.0
+    q1, median, q3 = (float(item) for item in np.percentile(array, [25, 50, 75]))
+    semantics = str(temporal_semantics or "TIME_SERIES").upper()
+    if semantics == "NON_TEMPORAL":
+        return {
+            "n_points": float(array.size),
+            "mean": mean,
+            "median": median,
+            "std": std,
+            "q1": q1,
+            "q3": q3,
+            "iqr": q3 - q1,
+            "min": float(np.min(array)),
+            "max": float(np.max(array)),
+            "temporal_semantics": "NON_TEMPORAL",
+        }
     tau, effective = _autocorrelation_summary(array)
     half_width = 1.96 * std / math.sqrt(effective) if effective > 1 else 0.0
-    q1, median, q3 = (float(item) for item in np.percentile(array, [25, 50, 75]))
     return {
         "n_frames": float(array.size),
         "n_points": float(array.size),
@@ -920,6 +980,7 @@ def series_statistics(values: Sequence[float]) -> dict[str, float]:
         "ci95_high": mean + half_width,
         "autocorrelation_frames": tau,
         "effective_samples": effective,
+        "temporal_semantics": "TIME_SERIES",
     }
 
 
@@ -1121,7 +1182,7 @@ def _narrative(kind: str, stats: Mapping[str, Any] | None,
         "protein_rmsd": (
             base + f" 相对平台算法判定为“{state}”。初期上升可代表结构从初始模型向"
             "溶液环境调整；平台开始时间仅是算法估计。",
-            "相对平台支持在相应区间进行柔性和构象分析，但不等同完全热力学收敛。",
+            "仅在时间诊断支持相对平台时，才可将该区间用于后续柔性和构象描述；这不等同热力学收敛。",
             "需结合 RMSF、Rg、PCA、聚类、分段统计和独立重复。",
             "RMSD 是相对参考构象的整体偏移，不能直接等同活性或热稳定性。",
         ),
@@ -1233,15 +1294,24 @@ def _axis_unit(label: str) -> str:
 
 
 def _is_time_axis(label: str) -> bool:
-    return bool(re.search(r"\btime\b|\bps\b|\bns\b|picosecond|nanosecond", label, re.IGNORECASE))
+    return xvg_time_axis_label(label)
 
 
-def _series_profiles(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _series_profiles(
+    data: Mapping[str, Any], *, temporal_semantics: str | None = None,
+) -> list[dict[str, Any]]:
     profiles: list[dict[str, Any]] = []
     columns = list(data.get("columns") or [])
     if len(columns) < 2:
         return profiles
     legends = _mapping(data.get("legends"))
+    if temporal_semantics is None:
+        diagnostics = _mapping(data.get("diagnostics"))
+        temporal_semantics = (
+            "NON_TEMPORAL"
+            if str(diagnostics.get("x_axis_semantics") or "").upper() == "NON_TEMPORAL"
+            else "TIME_SERIES"
+        )
     for index, values in enumerate(columns[1:]):
         pairs = [
             (float(x_value), float(y_value))
@@ -1252,7 +1322,7 @@ def _series_profiles(data: Mapping[str, Any]) -> list[dict[str, Any]]:
             continue
         x_values = [item[0] for item in pairs]
         y_values = [item[1] for item in pairs]
-        stats = series_statistics(y_values)
+        stats = series_statistics(y_values, temporal_semantics=temporal_semantics)
         midpoint = max(1, len(y_values) // 2)
         first_half = statistics.fmean(y_values[:midpoint])
         second_half = statistics.fmean(y_values[midpoint:]) if midpoint < len(y_values) else first_half
@@ -1319,8 +1389,18 @@ def _format_selections(selections: Mapping[str, Any]) -> str:
         "trajectory_preprocess_fit": "轨迹预处理拟合组",
         "legacy_atom_selection": "旧版原子选择",
     }
+    def display(value: Any) -> str:
+        if is_metadata_reference(value):
+            return (
+                f"引用 canonical evidence（sha256={value.get('sha256', '未记录')}；"
+                f"source={value.get('source', '未记录')}）"
+            )
+        if isinstance(value, (Mapping, list, tuple)):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return str(value)
+
     parts = [
-        f"{labels.get(str(key), str(key))}={value}"
+        f"{labels.get(str(key), str(key))}={display(value)}"
         for key, value in selections.items()
         if value not in (None, "", "未记录")
     ]
@@ -1511,7 +1591,7 @@ def _data_observation(
     stats = _mapping(primary.get("stats"))
     y_unit = str(_mapping(metadata.get("units")).get("y") or _axis_unit(str(data.get("ylabel", ""))))
     unit_suffix = "" if y_unit in {"", "XVG 未单独标注", "无量纲索引"} else f" {y_unit}"
-    n = int(float(stats.get("n_frames", 0)))
+    n = int(float(stats.get("n_points", stats.get("n_frames", 0))))
     if n == 1 and _is_time_axis(str(data.get("xlabel", ""))):
         value = primary["y"][0]
         return (
@@ -1623,16 +1703,26 @@ def _data_observation(
             None,
         )
 
-    core = (
-        f"原始序列含 {n} 个有限值，均值 {_format(stats.get('mean'))}{unit_suffix}，"
-        f"标准差 {_format(stats.get('std'))}{unit_suffix}，中位数 "
-        f"{_format(stats.get('median'))}{unit_suffix}，范围 "
-        f"{_format(stats.get('min'))}–{_format(stats.get('max'))}{unit_suffix}；"
-        f"考虑帧间自相关的均值 95% 区间为 "
-        f"{_format(stats.get('ci95_low'))}–{_format(stats.get('ci95_high'))}{unit_suffix}，"
-        f"有效样本数估计 {_format(stats.get('effective_samples'))}/{n}。"
-    )
-    if _is_time_axis(str(data.get("xlabel", ""))):
+    non_temporal = str(stats.get("temporal_semantics") or "").upper() == "NON_TEMPORAL"
+    if non_temporal:
+        core = (
+            f"原始数据含 {n} 个有限点，均值 {_format(stats.get('mean'))}{unit_suffix}，"
+            f"标准差 {_format(stats.get('std'))}{unit_suffix}，中位数 "
+            f"{_format(stats.get('median'))}{unit_suffix}，范围 "
+            f"{_format(stats.get('min'))}–{_format(stats.get('max'))}{unit_suffix}。"
+            "横轴不是时间；这些是描述性点统计，不生成自相关、有效样本数或时间置信区间。"
+        )
+    else:
+        core = (
+            f"原始序列含 {n} 个有限值，均值 {_format(stats.get('mean'))}{unit_suffix}，"
+            f"标准差 {_format(stats.get('std'))}{unit_suffix}，中位数 "
+            f"{_format(stats.get('median'))}{unit_suffix}，范围 "
+            f"{_format(stats.get('min'))}–{_format(stats.get('max'))}{unit_suffix}；"
+            f"考虑帧间自相关的均值 95% 区间为 "
+            f"{_format(stats.get('ci95_low'))}–{_format(stats.get('ci95_high'))}{unit_suffix}，"
+            f"有效样本数估计 {_format(stats.get('effective_samples'))}/{n}。"
+        )
+    if not non_temporal and _is_time_axis(str(data.get("xlabel", ""))):
         core += (
             f" 前半段/后半段均值分别为 {_format(primary.get('first_half_mean'))}/"
             f"{_format(primary.get('second_half_mean'))}{unit_suffix}，"
@@ -1688,7 +1778,7 @@ def _data_observation(
             )
         else:
             core += f" 该值是两组{basis_text}原子对的最小距离，不代表固定原子对，也不是相互作用能。"
-    return core, "time_series", None
+    return core, "non_temporal" if non_temporal else "time_series", None
 
 
 def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -1707,6 +1797,8 @@ def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
     if source is not None and source.is_file() and source.suffix.lower() == ".xvg":
         try:
             data = read_xvg(source)
+            if kind in {"pca", "free_energy_landscape"}:
+                data = pca_projection_data(data)
             xlabel, ylabel = str(data["xlabel"]), str(data["ylabel"])
             diagnostics = data.get("diagnostics", {})
             if isinstance(diagnostics, Mapping):
@@ -1729,10 +1821,16 @@ def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
                         "NONFINITE_XVG_VALUE: scientific series contains "
                         f"{len(nonfinite)} NaN/Inf value(s)"
                     )
-                if time_axis_status not in {"STRICTLY_INCREASING", "UNKNOWN"}:
+                if time_axis_status not in {"STRICTLY_INCREASING", "UNKNOWN", "NOT_APPLICABLE"}:
                     axis_warning = f"{time_axis_status}: scientific time axis is not strictly increasing"
                     analysis_warning = f"{analysis_warning}; {axis_warning}" if analysis_warning else axis_warning
-            profiles = _series_profiles(data)
+            diagnostics = _mapping(data.get("diagnostics"))
+            temporal_semantics = (
+                "NON_TEMPORAL"
+                if str(diagnostics.get("x_axis_semantics") or "").upper() == "NON_TEMPORAL"
+                else "TIME_SERIES"
+            )
+            profiles = _series_profiles(data, temporal_semantics=temporal_semantics)
             if profiles:
                 stats = dict(profiles[0]["stats"])
                 histogram_source = kind == "hbond" and (
@@ -1814,8 +1912,10 @@ def analyze_figure(record: Mapping[str, Any]) -> dict[str, Any]:
             "temporal_semantics": "SNAPSHOT",
         }
         metadata["temporal_semantics"] = "SNAPSHOT"
+    elif stats and stats.get("temporal_semantics"):
+        metadata["temporal_semantics"] = stats["temporal_semantics"]
     narrative_stats = (
-        stats if statistical_basis in {"time_series"} else None
+        stats if statistical_basis in {"time_series", "non_temporal"} else None
     )
     narrative = _narrative(
         kind, narrative_stats, stability, distribution=distribution
@@ -2191,6 +2291,59 @@ def _markdown_html(markdown_text: str) -> str:
     )
 
 
+def _pdf_font_for_text(texts: Sequence[str]) -> str | None:
+    """Find one installed font with glyphs for every character we will print."""
+    from matplotlib import font_manager
+    from matplotlib.ft2font import FT2Font
+
+    required = {character for value in texts for character in value
+                if not character.isspace()}
+    preferred = ('Microsoft YaHei', 'SimHei', 'Noto Sans CJK SC',
+                 'Arial Unicode MS')
+    paths = []
+    for family in preferred:
+        try:
+            paths.append(font_manager.findfont(family, fallback_to_default=False))
+        except ValueError:
+            pass
+    paths.extend(entry.fname for entry in font_manager.fontManager.ttflist)
+    for path in dict.fromkeys(paths):
+        try:
+            font = FT2Font(path)
+            if all(font.get_char_index(ord(character)) for character in required):
+                return path
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _pdf_wrap_lines(text: str, renderer: Any, font: Any, max_width: float) -> list[str]:
+    """Wrap CJK and unbroken tokens by rendered width, preserving paragraphs."""
+    lines = []
+    widths = {}
+    for paragraph in text.split('\n'):
+        if not paragraph:
+            lines.append('')
+            continue
+        current = ''
+        current_width = 0.0
+        for character in paragraph:
+            if character not in widths:
+                widths[character] = renderer.get_text_width_height_descent(
+                    character, font, False,
+                )[0]
+            width = widths[character]
+            if current and current_width + width > max_width * .96:
+                lines.append(current.rstrip())
+                current = character.lstrip()
+                current_width = width if current else 0.0
+            else:
+                current += character
+                current_width += width
+        lines.append(current)
+    return lines
+
+
 def _write_pdf(
     report_path: Path,
     records: Sequence[Mapping[str, Any]],
@@ -2204,106 +2357,197 @@ def _write_pdf(
         matplotlib.use("Agg")
         import matplotlib.image as mpimg
         import matplotlib.pyplot as plt
+        from matplotlib.font_manager import FontProperties
         from matplotlib.backends.backend_pdf import PdfPages
     except ImportError:
         return "matplotlib 不可用，PDF 报告未生成"
-    _publication_style()
+    cover_lines = [
+        *[f"{key}: {value}" for key, value in summary.get('report_identity', {}).items()],
+        str(summary.get('legacy_warning') or ''), '',
+        f"Trajectory: {summary.get('trajectory', 'not recorded')}",
+        f"Topology: {summary.get('topology_tpr', 'not recorded')}",
+        f"Ligands: {summary.get('ligands', 'not identified')}",
+        f"GROMACS: {summary.get('gromacs_version', 'not recorded')}", '',
+        "Important: conclusions apply only to the sampled trajectory, force field,",
+        "protonation states and starting structure. An RMSD plateau alone does not",
+        "prove complete convergence, biological activity or binding affinity.",
+    ]
+    sections_by_row = []
+    for analysis in analyses:
+        sections = [
+            ('图注', analysis.get('caption', '')),
+            ('结果分析', analysis.get('analysis', '')),
+            ('科学意义', analysis.get('meaning', '')),
+            ('需要结合的结果', analysis.get('related', '')),
+            ('注意事项', analysis.get('caution', '')),
+            ('冻结验证诊断（仅供排查）', analysis.get('validation_diagnostic', '')),
+            ('完整冻结验证记录', analysis.get('validation_reference', '')),
+        ]
+        lines = [str(analysis.get('title', '分析结果')),
+                 f"result_key: {analysis.get('result_key', '')}",
+                 f"Status: {analysis.get('status', '')}"]
+        lines.extend(f'{label}：{value}' for label, value in sections if value)
+        status = analysis.get('status')
+        stats = (analysis.get('diagnostic_statistics', {}) if status == 'SUSPECT'
+                 else analysis.get('stats', {}) if status in {'SUCCESS', 'WARNING'} else {})
+        if isinstance(stats, Mapping):
+            basis = analysis.get('statistical_basis')
+            count = stats.get('n_points', stats.get('n_frames'))
+            scalars = []
+            for key, value in stats.items():
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    continue
+                lowered = str(key).lower()
+                if count == 1 and any(term in lowered for term in
+                                      ('std', 'variance', 'var_', 'drift',
+                                       'convergence', 'plateau', 'stability')):
+                    continue
+                if basis != 'time_series' and any(term in lowered for term in
+                        ('time', 'ci95', 'acf', 'ess', 'effective_samples',
+                         'autocorrelation', 'plateau', 'drift', 'convergence',
+                         'stability', 'window')):
+                    continue
+                scalars.append(f'{key}: {value}')
+            if scalars:
+                label = ('诊断值（不用于科学结论）' if status == 'SUSPECT'
+                         else '冻结标量统计')
+                lines.append(f'{label}：' + '；'.join(scalars))
+        sampling = analysis.get('sampling')
+        if isinstance(sampling, Mapping):
+            labels = (('total_frames', '总帧数'), ('selected_frames', '所选帧数'),
+                      ('analyzed_frames', '分析帧数'), ('stride', '采样步长'))
+            counts = [f'{label} {sampling[key]}' for key, label in labels
+                      if type(sampling.get(key)) is int]
+            if counts:
+                lines.append('采样摘要：' + '；'.join(counts))
+        if stats or sampling:
+            lines.append('完整冻结统计与采样记录见 MD_analysis_report_trace.json。')
+        if analysis.get('reason'):
+            lines.append(f"Reason: {analysis['reason']}")
+        if analysis.get('warnings'):
+            lines.append(f"Warnings: {analysis['warnings']}")
+        sections_by_row.append('\n\n'.join(lines))
+    thesis_plots = [plot for plot in (big_thesis or {}).get('plots', [])
+                    if isinstance(plot, Mapping) and Path(str(plot.get('png', ''))).is_file()]
+    thesis_texts = []
+    for plot in thesis_plots:
+        png = Path(str(plot['png']))
+        evidence = _mapping(plot.get('evidence'))
+        thesis_texts.append('\n'.join([
+            f"Big-thesis plot: {plot.get('title', png.stem)}",
+            f"Metric: {str(plot.get('metric', 'unknown')).upper()}; unit: {plot.get('unit', 'unknown')}",
+            f"Source points: {evidence.get('source_point_count', 'not recorded')}; "
+            f"rendered points: {evidence.get('rendered_point_count', 'not recorded')}; "
+            f"sampling: {evidence.get('sampling_method', 'not recorded')}",
+            "Presentation rendering only; the underlying RMSD/RMSF values are unchanged.",
+        ]))
+    cover_title = 'AutoGMX Molecular Dynamics Analysis Report'
+    cover_subtitle = '自动图表、真实数值统计与审慎科学解读'
+    footer = 'See the Markdown/HTML report for complete Chinese interpretation and tables.'
+    font_path = _pdf_font_for_text([
+        cover_title, cover_subtitle, '\n'.join(cover_lines), footer,
+        *sections_by_row, *thesis_texts,
+    ])
+    if font_path is None:
+        return '缺少覆盖报告所需字形的字体，PDF 报告未生成'
+    font = FontProperties(fname=font_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
         prefix=f'.{report_path.name}.', suffix='.tmp', dir=report_path.parent,
     )
     os.close(descriptor)
     try:
-      with PdfPages(temporary) as pdf:
+      with matplotlib.rc_context({'pdf.fonttype': 42, 'savefig.bbox': 'tight'}):
+       with PdfPages(temporary) as pdf:
         cover = plt.figure(figsize=(8.27, 11.69))
-        cover.text(0.08, 0.91, "AutoGMX Molecular Dynamics Analysis Report",
-                   fontsize=20, weight="bold", color="#0b5960")
-        cover.text(0.08, 0.865, "自动图表、真实数值统计与审慎科学解读", fontsize=13)
-        lines = [
-            *[f"{key}: {value}" for key, value in summary.get('report_identity', {}).items()],
-            str(summary.get('legacy_warning') or ''),
-            '',
-            f"Trajectory: {summary.get('trajectory', 'not recorded')}",
-            f"Topology: {summary.get('topology_tpr', 'not recorded')}",
-            f"Ligands: {summary.get('ligands', 'not identified')}",
-            f"GROMACS: {summary.get('gromacs_version', 'not recorded')}",
-            "",
-            "Important: conclusions apply only to the sampled trajectory, force field,",
-            "protonation states and starting structure. An RMSD plateau alone does not",
-            "prove complete convergence, biological activity or binding affinity.",
-        ]
-        cover.text(0.08, 0.79, "\n".join(lines), fontsize=10, va="top", linespacing=1.55)
-        cover.text(0.08, 0.08, "See the Markdown/HTML report for complete Chinese interpretation and tables.",
-                   fontsize=9, color="#56636b")
-        plt.axis("off")
-        pdf.savefig(cover)
+        cover.canvas.draw()
+        cover_renderer = cover.canvas.get_renderer()
+        cover_font = font.copy()
+        cover_font.set_size(10)
+        cover_size = cover.get_window_extent(cover_renderer)
+        cover_wrapped = _pdf_wrap_lines(
+            '\n'.join(cover_lines), cover_renderer, cover_font,
+            cover_size.width * .84,
+        )
+        cover_line_height = cover.dpi * 10 * 1.55 / 72
+        cover_capacity = max(1, int(cover_size.height * (.79 - .15) /
+                                    cover_line_height))
+        for offset in range(0, len(cover_wrapped), cover_capacity):
+            if offset:
+                plt.close(cover)
+                cover = plt.figure(figsize=(8.27, 11.69))
+            cover.text(0.08, 0.91, cover_title, fontsize=20, weight="bold",
+                       color="#0b5960", fontproperties=font)
+            cover.text(0.08, 0.865, cover_subtitle, fontsize=13,
+                       fontproperties=font)
+            cover.text(0.08, 0.79,
+                       '\n'.join(cover_wrapped[offset:offset + cover_capacity]),
+                       fontsize=10, va="top", linespacing=1.55,
+                       fontproperties=font)
+            cover.text(0.08, 0.08, footer, fontsize=9, color="#56636b",
+                       fontproperties=font)
+            pdf.savefig(cover)
         plt.close(cover)
-        for record, analysis in zip(records, analyses):
+        for index, analysis in enumerate(analyses):
+            record = records[index] if index < len(records) else {}
             png = next(
                 (Path(str(item)) for item in record.get("files", [])
                  if str(item).lower().endswith(".png") and Path(str(item)).is_file()),
                 None,
             )
-            page = plt.figure(figsize=(8.27, 11.69))
-            if png is not None:
-                grid = page.add_gridspec(2, 1, height_ratios=[1.3, 1.7], hspace=0.16)
-                axis = page.add_subplot(grid[0])
-                try:
-                    axis.imshow(mpimg.imread(png))
-                except Exception:
-                    axis.text(0.5, 0.5, f"Unable to render {png.name}", ha="center")
-                axis.axis("off")
-                text_axis = page.add_subplot(grid[1])
-            else:
-                text_axis = page.add_subplot(111)
-            text_axis.axis("off")
-            text = "\n".join([
-                analysis["title"],
-                f"result_key: {analysis.get('result_key', '')}",
-                f"Status: {analysis.get('status', '')}",
-                str(analysis.get('evidence_text') or analysis['analysis']),
-                f"Reason: {analysis.get('reason', '')}",
-                f"Warnings: {analysis.get('warnings', '')}",
-                'Frame sampling: ' + json.dumps(analysis.get('sampling'), ensure_ascii=False),
-                'Artifact IDs: ' + json.dumps(analysis.get('artifact_ids', []), ensure_ascii=False),
-                "Limitation: " + str(analysis["caution"]),
-            ])
-            wrapped = "\n".join(textwrap.fill(line, width=100) for line in text.splitlines())
-            text_axis.text(0.02, 0.98, wrapped, va="top", fontsize=9, linespacing=1.45)
-            pdf.savefig(page)
-            plt.close(page)
-        for plot in (big_thesis or {}).get("plots", []):
-            if not isinstance(plot, Mapping):
-                continue
-            png = Path(str(plot.get("png", "")))
-            if not png.is_file():
-                continue
+            remaining = sections_by_row[index]
+            first_page = True
+            while True:
+                page = plt.figure(figsize=(8.27, 11.69))
+                if first_page and png is not None:
+                    grid = page.add_gridspec(2, 1, height_ratios=[1.3, 1.7], hspace=0.16)
+                    axis = page.add_subplot(grid[0])
+                    try:
+                        axis.imshow(mpimg.imread(png))
+                    except Exception:
+                        axis.text(0.5, 0.5, f"Unable to render {png.name}",
+                                  ha="center", fontproperties=font)
+                    axis.axis('off')
+                    text_axis = page.add_subplot(grid[1])
+                else:
+                    text_axis = page.add_subplot(111)
+                text_axis.axis('off')
+                page.canvas.draw()
+                renderer = page.canvas.get_renderer()
+                bounds = text_axis.get_window_extent(renderer)
+                body_font = font.copy()
+                body_font.set_size(9)
+                wrapped = _pdf_wrap_lines(remaining, renderer, body_font, bounds.width * .94)
+                line_height = page.dpi * 9 * 1.45 / 72
+                capacity = max(1, int(bounds.height * .90 / line_height))
+                shown, overflow = wrapped[:capacity], wrapped[capacity:]
+                text_axis.text(0.02, 0.98, '\n'.join(shown), va='top', fontsize=9,
+                               linespacing=1.45, fontproperties=font)
+                pdf.savefig(page)
+                plt.close(page)
+                if not overflow:
+                    break
+                remaining = '\n'.join(overflow)
+                first_page = False
+        for plot, description in zip(thesis_plots, thesis_texts):
+            png = Path(str(plot['png']))
             page = plt.figure(figsize=(8.27, 11.69))
             grid = page.add_gridspec(2, 1, height_ratios=[2.5, 0.7], hspace=0.12)
             axis = page.add_subplot(grid[0])
             try:
                 axis.imshow(mpimg.imread(png))
             except Exception:
-                axis.text(0.5, 0.5, f"Unable to render {png.name}", ha="center")
+                axis.text(0.5, 0.5, f"Unable to render {png.name}",
+                          ha="center", fontproperties=font)
             axis.axis("off")
             text_axis = page.add_subplot(grid[1])
             text_axis.axis("off")
-            evidence = _mapping(plot.get("evidence"))
-            evidence_line = (
-                f"Source points: {evidence.get('source_point_count', 'not recorded')}; "
-                f"rendered points: {evidence.get('rendered_point_count', 'not recorded')}; "
-                f"sampling: {evidence.get('sampling_method', 'not recorded')}"
-            )
-            description = "\n".join([
-                f"Big-thesis plot: {plot.get('title', png.stem)}",
-                f"Metric: {str(plot.get('metric', 'unknown')).upper()}; "
-                f"unit: {plot.get('unit', 'unknown')}",
-                evidence_line,
-                "Presentation rendering only; the underlying RMSD/RMSF values are unchanged.",
-            ])
-            text_axis.text(0.02, 0.98, description, va="top", fontsize=10, linespacing=1.5)
+            text_axis.text(0.02, 0.98, description, va="top", fontsize=10,
+                           linespacing=1.5, fontproperties=font)
             pdf.savefig(page)
             plt.close(page)
+      with open(temporary, 'r+b') as stream:
+          os.fsync(stream.fileno())
       # Commit only after PdfPages has closed successfully.  A failed render
       # therefore leaves an existing report PDF byte-identical.
       _replace_with_retry(temporary, report_path)
@@ -2434,12 +2678,13 @@ def generate_scientific_report(
             "object_b": object_b.get("name", ""),
             "object_b_component_id": object_b.get("component_id", ""),
             "atom_selection": _format_selections(_mapping(metadata.get("selections"))),
-            "time_range": _mapping(metadata.get("time_range")).get("display", ""),
+            "time_range": _mapping(metadata.get("time_range")).get("display", "")
+            if basis == "time_series" else "",
             "x_unit": units.get("x", ""),
-            "y_unit": units.get("y", ""),
+            "y_unit": analysis.get('ordinate_unit', units.get("y", "")),
             "question": metadata.get("question", ""),
             **{
-                key: stats.get(key, "")
+                key: stats.get(key, "") if basis != "snapshot" else ""
                 for key in ("mean", "median", "std", "iqr", "min", "max")
             },
             **time_fields,
@@ -2448,8 +2693,11 @@ def generate_scientific_report(
         })
     atomic_write_bytes(stats_path, handle.getvalue().encode("utf-8-sig"))
 
-    raw_warnings = [warning.message for result in result_snapshot.results for warning in result.warnings]
-    warnings = [_compact_warning(item) for item in raw_warnings]
+    # Summary prose follows each row's temporal guard; raw warnings stay in
+    # the frozen snapshot and render trace. Repeated source rows share warnings.
+    warnings = list(dict.fromkeys(
+        _compact_warning(item['warnings']) for item in analyses if item['warnings']
+    ))
     capabilities = [{
         'analysis': item['result_key'], 'status': item['status'],
         'missing_or_reason': item['reason'] or item['warnings'],
@@ -2609,8 +2857,15 @@ def generate_scientific_report(
                 "上方仅显示对象名和简明错误摘要。"
             )
 
-    frame_sources = [dict(row) for row in standard.get("frame_sources", [])
-                     if isinstance(row, Mapping)]
+    # ``frame_sources`` is descriptive runtime metadata rather than frozen
+    # scientific evidence.  Normalize PathLike values before the strict
+    # canonical JSON writer so WindowsPath instances cannot abort publication
+    # after all expensive analysis has completed.
+    frame_sources = [
+        _json_safe_report_value(dict(row))
+        for row in standard.get("frame_sources", [])
+        if isinstance(row, Mapping)
+    ]
     frame_sources_path = None
     if frame_sources:
         frame_sources_path = table_dir / "analysis_frame_sources.json"
@@ -2639,30 +2894,12 @@ def generate_scientific_report(
         lines.append("")
 
     lines.extend(["", "## 4. 图文结果", ""])
-    for analysis in analyses:
-        lines.extend([f"### {analysis['title']}", '',
-                      f"- result_key: `{analysis['result_key']}`",
-                      f"- 状态: {analysis['status']}"])
-        if analysis['warnings']:
-            lines.append(f"- 警告: {analysis['warnings']}")
-        if analysis['reason']:
-            lines.append(f"- 原因: {analysis['reason']}")
-        if analysis['evidence_text']:
-            lines.append(f"- {analysis['evidence_text']}")
-        if analysis['sampling']:
-            lines.append('- Frame sampling: ' + json.dumps(analysis['sampling'], ensure_ascii=False))
-        if analysis['artifact_ids']:
-            lines.append('- Artifact IDs: ' + json.dumps(analysis['artifact_ids'], ensure_ascii=False))
-        lines.append('')
     for index, (record, analysis) in enumerate(zip(figure_records, analyses), start=1):
         png = next(
             (Path(str(item)) for item in record.get("files", [])
              if str(item).lower().endswith(".png") and Path(str(item)).is_file()),
             None,
         )
-        if png is None:
-            continue
-        relative = Path(os.path.relpath(png, report_dir)).as_posix()
         stats = analysis.get("stats") or {}
         stability = analysis.get("stability") or {}
         basis = str(analysis.get("statistical_basis") or "unavailable")
@@ -2671,7 +2908,9 @@ def generate_scientific_report(
         object_b = _mapping(metadata.get("object_b"))
         lines.extend([
             f"### 图{index}：{analysis['title']}", "",
-            f"![{analysis['title']}]({relative})", "",
+            f"- result_key: `{analysis['result_key']}`",
+            f"- 状态: {analysis['status']}",
+            f"- 冻结来源: `{analysis.get('source') or '结果整体'}`", "",
             "**图注：**", analysis["caption"], "",
             "**关键结果：**",
             f"- 对象A：{object_a.get('name', '未记录')}（组件ID "
@@ -2685,14 +2924,13 @@ def generate_scientific_report(
             ),
             f"- 本图回答：{metadata.get('question', '旧版元数据未记录')}",
         ])
-        if analysis.get("embedded_key_result"):
-            lines.append(f"- {analysis['embedded_key_result']}")
-        sidecar = analysis.get("analysis_files", {}).get("markdown")
-        if sidecar and Path(str(sidecar)).is_file():
-            sidecar_relative = Path(
-                os.path.relpath(Path(str(sidecar)), report_dir)
-            ).as_posix()
-            lines.append(f"- [打开此图的独立结果解读文件]({sidecar_relative})")
+        if png is not None:
+            relative = Path(os.path.relpath(png, report_dir)).as_posix()
+            lines.extend(["", f"![{analysis['title']}]({relative})"])
+        if analysis['warnings']:
+            lines.append(f"- 警告：{analysis['warnings']}")
+        if analysis['reason']:
+            lines.append(f"- 原因：{analysis['reason']}")
         animation_raw = str(record.get("animation") or "")
         animation_path = Path(animation_raw) if animation_raw else None
         if animation_path is not None and animation_path.is_file():
@@ -2705,16 +2943,14 @@ def generate_scientific_report(
             )
             lines.insert(len(lines) - 1, "")
         if stats and basis == "time_series":
-            lines.extend([
-                f"- 均值：{_format(stats.get('mean'))}",
-                f"- 中位数：{_format(stats.get('median'))}",
-                f"- 标准差：{_format(stats.get('std'))}",
-                f"- 四分位距：{_format(stats.get('iqr'))}",
-                f"- 最小值–最大值：{_format(stats.get('min'))}–{_format(stats.get('max'))}",
-                f"- 自相关修正 95% CI：{_format(stats.get('ci95_low'))}–{_format(stats.get('ci95_high'))}",
-                f"- 有效独立样本数估计：{_format(stats.get('effective_samples'))} / "
-                f"{int(stats.get('n_frames', 0))} 帧",
-            ])
+            for key, label in (("mean", "均值"), ("median", "中位数"),
+                               ("std", "标准差"), ("iqr", "四分位距"),
+                               ("min", "最小值"), ("max", "最大值"),
+                               ("ci95_low", "95% CI 下限"),
+                               ("ci95_high", "95% CI 上限"),
+                               ("effective_samples", "有效样本数估计")):
+                if key in stats:
+                    lines.append(f"- {label}：{_format(stats[key])}")
         elif stats and basis == "snapshot":
             lines.extend([
                 f"- 单帧数值：{_format(stats.get('value'))}",
@@ -2722,7 +2958,7 @@ def generate_scientific_report(
             ])
         elif stats and basis == "residue_or_atom_positions":
             lines.extend([
-                f"- 报告位置数：{int(stats.get('n_frames', 0))}",
+                f"- 报告位置数：{int(stats.get('n_points', stats.get('n_frames', 0)))}",
                 f"- 中位数与四分位距：{_format(stats.get('median'))}；"
                 f"{_format(stats.get('q1'))}–{_format(stats.get('q3'))}",
                 f"- 最小值–最大值：{_format(stats.get('min'))}–{_format(stats.get('max'))}",
@@ -2730,19 +2966,19 @@ def generate_scientific_report(
             ])
         elif stats and basis == "eigenmodes":
             lines.extend([
-                f"- 模态数：{int(stats.get('n_frames', 0))}",
+                f"- 模态数：{int(stats.get('n_points', stats.get('n_frames', 0)))}",
                 f"- 特征值范围：{_format(stats.get('min'))}–{_format(stats.get('max'))}",
                 "- 横轴为特征向量序号，不报告有效独立帧数或平台。",
             ])
         elif stats and basis == "clusters":
             lines.extend([
-                f"- 簇数：{int(stats.get('n_frames', 0))}",
+                f"- 簇数：{int(stats.get('n_points', stats.get('n_frames', 0)))}",
                 f"- 簇大小范围：{_format(stats.get('min'))}–{_format(stats.get('max'))}",
                 "- 横轴为簇编号，不报告有效独立帧数或时间漂移。",
             ])
         elif stats and basis in {"sampled_conformations", "sampled_probability_surface"}:
             lines.extend([
-                f"- 已采样构象点数：{int(stats.get('n_frames', 0))}",
+                f"- 已采样构象点数：{int(stats.get('n_points', stats.get('n_frames', 0)))}",
                 "- 坐标覆盖与盆地数值见下方结果分析；不把坐标点当独立重复。",
             ])
         elif basis == "matrix_cells":
@@ -2756,11 +2992,15 @@ def generate_scientific_report(
             ])
         elif stats and basis == "histogram_bins":
             lines.extend([
-                f"- 分布箱数：{int(stats.get('n_frames', 0))}",
+                f"- 分布箱数：{int(stats.get('n_points', stats.get('n_frames', 0)))}",
                 "- 分布箱不是时间帧，不报告有效独立帧数或平台。",
             ])
         else:
-            lines.append("- 没有可核验的一维统计量；不会以占位均值代替缺失数据。")
+            for key, label in (("value", "数值"), ("mean", "均值"),
+                               ("median", "中位数"), ("min", "最小值"),
+                               ("max", "最大值"), ("n_points", "记录点数")):
+                if key in stats:
+                    lines.append(f"- {label}：{_format(stats[key])}")
         if stability:
             lines.append(
                 "- 描述性平台诊断："
@@ -2778,6 +3018,14 @@ def generate_scientific_report(
             "", "**需要结合的结果：**", analysis["related"],
             "", "**注意事项：**", analysis["caution"], "",
         ])
+        if analysis.get('validation_diagnostic'):
+            lines.extend(["**冻结验证诊断（仅供排查）：**",
+                          analysis['validation_diagnostic'], "",
+                          "[完整冻结验证记录](report_manifest.json)；JSON pointer：`"
+                          + analysis['validation_reference'].split('#', 1)[1] + "`。", ""])
+        if analysis['evidence_text']:
+            lines.extend(["<details><summary>冻结原始统计 JSON</summary>", "",
+                          f"`{analysis['evidence_text']}`", "", "</details>", ""])
 
     has_big_thesis_section = big_thesis_report.get("status") != "not_requested"
     if has_big_thesis_section:
@@ -2912,7 +3160,7 @@ def generate_scientific_report(
         'result_set_digest': result_snapshot.result_set_digest, 'trace': str(trace_path),
         "markdown": str(markdown_path),
         "html": str(html_path),
-        "pdf": str(pdf_path) if pdf_path.is_file() else None,
+        "pdf": str(pdf_path) if pdf_warning is None and pdf_path.is_file() else None,
         "simulation_summary": str(table_dir / "simulation_summary.csv"),
         "figure_statistics": str(stats_path),
         "capabilities": str(capability_path),
@@ -2922,6 +3170,7 @@ def generate_scientific_report(
         "warnings": [item for item in [legacy_warning, pdf_warning] if item],
     }
     manifest = report_dir / "report_manifest.json"
+    payload = normalize_runtime_metadata(payload)
     atomic_write_json(manifest, payload)
     payload["manifest"] = str(manifest)
     return payload

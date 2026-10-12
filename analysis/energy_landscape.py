@@ -284,18 +284,20 @@ def analyze_energy_landscape(
     """
     import numpy as np
 
-    from .plotting import read_xvg
+    from .plotting import pca_projection_data, read_xvg
 
     primary = read_xvg(Path(coordinate_xvg))
+    if second_xvg is None:
+        primary = pca_projection_data(primary)
     columns = primary["columns"]
     pair_only = second_xvg is None and len(columns) == 2
     primary_diagnostics = primary.get("diagnostics", {})
     if isinstance(primary_diagnostics, dict) and (
         primary_diagnostics.get("rejected_row_count")
         or (
-            not pair_only
-            and primary_diagnostics.get("time_axis_status")
-            not in {"UNKNOWN", "STRICTLY_INCREASING"}
+            primary_diagnostics.get("time_axis_status")
+            not in ({"UNKNOWN", "STRICTLY_INCREASING", "NOT_APPLICABLE"}
+                    if pair_only else {"UNKNOWN", "STRICTLY_INCREASING"})
         )
         or primary_diagnostics.get("nonfinite_values")
     ):

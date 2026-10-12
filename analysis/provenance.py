@@ -1,15 +1,15 @@
 """Deterministic, Qt-free run identity and full-file input provenance."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from uuid import uuid4
 
-from analysis.result_model import freeze_json, thaw_json
 
 
 # These names are intentionally separate from the historical run/result
@@ -82,14 +82,143 @@ def realized_analysis_definition_digest(
     return analysis_definition_digest(value)
 
 
+def _canonical_shape(value: object) -> tuple[bool, int]:
+    """Strictly validate without copying and estimate a safe whole-string bound."""
+    active: set[int] = set()
+    estimated_bytes = 0
+
+    def add_estimate(amount: int) -> None:
+        nonlocal estimated_bytes
+        if estimated_bytes <= 1_000_000:
+            estimated_bytes += amount
+
+    def validate(item: object) -> bool:
+        """Validate without copying; report whether stdlib iterencode can handle it."""
+        if isinstance(item, Mapping):
+            if id(item) in active:
+                raise ValueError("Cyclic JSON value")
+            active.add(id(item))
+            if any(not isinstance(key, str) for key in item):
+                raise TypeError("JSON object keys must be strings")
+            add_estimate(2 + len(item))
+            standard = isinstance(item, dict)
+            for key, child in item.items():
+                add_estimate(6 * len(key) + 3)
+                standard = validate(child) and standard
+            active.remove(id(item))
+            return standard
+        if isinstance(item, (list, tuple)):
+            if id(item) in active:
+                raise ValueError("Cyclic JSON value")
+            active.add(id(item))
+            add_estimate(2 + len(item))
+            standard = True
+            for child in item:
+                standard = validate(child) and standard
+            active.remove(id(item))
+            return standard
+        if item is None or type(item) in (str, bool, int):
+            if type(item) is str:
+                add_estimate(6 * len(item) + 2)
+            elif item is None:
+                add_estimate(4)
+            elif type(item) is bool:
+                add_estimate(5)
+            elif estimated_bytes <= 1_000_000:
+                add_estimate(len(str(item)))
+            return True
+        if type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("JSON numbers must be finite")
+            add_estimate(25)
+            return True
+        raise TypeError(f"Unsupported JSON value: {type(item).__name__}")
+
+    standard = validate(value)
+    return standard, estimated_bytes
+
+
+def iter_canonical_json(value: object) -> Iterator[str]:
+    """Yield legacy canonical JSON in bounded text chunks without copying the tree.
+
+    Mappings (including frozen mappings), lists and tuples are validated before
+    encoding; keys must be strings and leaves exact JSON scalar types. Non-finite
+    floats, cycles and unsupported objects fail. Chunks use legacy sorted-key,
+    compact encoding; UTF-8 errors surface when callers encode the text.
+    """
+    def emit(text: str) -> Iterator[str]:
+        for offset in range(0, len(text), 65536):
+            yield text[offset:offset + 65536]
+
+    standard, estimated_bytes = _canonical_shape(value)
+    active: set[int] = set()
+
+    def encode(item: object) -> Iterator[str]:
+        if isinstance(item, Mapping):
+            if id(item) in active:
+                raise ValueError("Cyclic JSON value")
+            active.add(id(item))
+            if any(not isinstance(key, str) for key in item):
+                raise TypeError("JSON object keys must be strings")
+            yield "{"
+            for index, key in enumerate(sorted(item)):
+                if index:
+                    yield ","
+                yield from emit(json.dumps(key, ensure_ascii=False))
+                yield ":"
+                yield from encode(item[key])
+            yield "}"
+            active.remove(id(item))
+        elif isinstance(item, (list, tuple)):
+            if id(item) in active:
+                raise ValueError("Cyclic JSON value")
+            active.add(id(item))
+            yield "["
+            for index, child in enumerate(item):
+                if index:
+                    yield ","
+                yield from encode(child)
+            yield "]"
+            active.remove(id(item))
+        elif item is None or type(item) in (str, bool, int):
+            yield from emit(json.dumps(item, ensure_ascii=False, allow_nan=False))
+        elif type(item) is float:
+            if not math.isfinite(item):
+                raise ValueError("JSON numbers must be finite")
+            yield json.dumps(item, allow_nan=False)
+        else:
+            raise TypeError(f"Unsupported JSON value: {type(item).__name__}")
+
+    parts: list[str] = []
+    size = 0
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False, allow_nan=False)
+    # The C encoder is faster for modest built-in trees; the one-megabyte
+    # conservative bound keeps its whole-string allocation controlled.
+    fragments = ([encoder.encode(value)] if standard and estimated_bytes <= 1_000_000
+                 else encoder.iterencode(value) if standard else encode(value))
+    for fragment in fragments:
+        for bounded in emit(fragment):
+            if size + len(bounded) > 65536 and parts:
+                yield "".join(parts)
+                parts.clear()
+                size = 0
+            parts.append(bounded)
+            size += len(bounded)
+    if parts:
+        yield "".join(parts)
+
+
 def canonical_json(value: object) -> str:
-    """Encode JSON values deterministically, rejecting lossy/non-finite values."""
-    return json.dumps(thaw_json(freeze_json(value)), sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False)
+    """Return exactly the legacy canonical JSON string for strict JSON data."""
+    return "".join(iter_canonical_json(value))
 
 
 def digest_json(value: object) -> str:
-    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256()
+    for chunk in iter_canonical_json(value):
+        hasher.update(chunk.encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def analysis_definition_digest(payload: object) -> AnalysisDefinitionDigest:

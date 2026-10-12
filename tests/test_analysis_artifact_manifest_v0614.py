@@ -43,6 +43,14 @@ def output(tmp_path):
     return path
 
 
+def numerical_results(writer):
+    """New publishers require every numerical artifact to be referenced."""
+    return [AnalysisResult(record.analysis_id, record.object_id,
+                           writer.provenance.run_id, writer.provenance.execution_id,
+                           record.status, artifacts=(record.artifact_id,))
+            for record in writer._records.values()]
+
+
 def test_record_hash_identity_serialization_and_frozen_copy(tmp_path, provenance):
     writer = ArtifactManifestWriter(tmp_path, provenance)
     path = output(tmp_path)
@@ -122,7 +130,7 @@ def test_two_revisions_commit_immutable_snapshots_and_hash_chain(tmp_path, prove
     first = writer.finalize(results=[result])
     history = tmp_path / 'manifest/history/execution-1/revision-0001.json'
     old = history.read_bytes()
-    second = writer.finalize(results=[result.to_dict()], publication_state='reports_complete')
+    second = writer.finalize(results=[result.to_dict()], publication_state='analysis_complete')
     assert first.revision == 1 and first.previous_manifest_sha256 is None
     assert second.revision == 2
     assert second.previous_manifest_sha256 == hashlib.sha256(old).hexdigest()
@@ -143,7 +151,7 @@ def test_two_revisions_commit_immutable_snapshots_and_hash_chain(tmp_path, prove
 def test_failed_replace_preserves_committed_manifest_and_retry(tmp_path, provenance, monkeypatch, failure_target):
     writer = ArtifactManifestWriter(tmp_path, provenance)
     register(writer, output(tmp_path))
-    first = writer.finalize()
+    first = writer.finalize(results=numerical_results(writer))
     current = tmp_path / 'manifest/artifact_manifest.json'
     old = current.read_bytes()
     real_replace = os.replace
@@ -156,11 +164,11 @@ def test_failed_replace_preserves_committed_manifest_and_retry(tmp_path, provena
     with monkeypatch.context() as patch:
         patch.setattr(os, 'replace', fail)
         with pytest.raises(OSError, match='injected'):
-            writer.finalize(publication_state='reports_complete')
+            writer.finalize(results=numerical_results(writer))
     assert current.read_bytes() == old
     assert hash_file_sha256(tmp_path / first.results_relative_path) == first.results_sha256
     assert not list((tmp_path / 'manifest').rglob('*.tmp'))
-    retried = writer.finalize(publication_state='reports_complete')
+    retried = writer.finalize(results=numerical_results(writer))
     assert retried.previous_manifest_sha256 == hashlib.sha256(old).hexdigest()
 
 
@@ -183,7 +191,7 @@ def test_rehash_before_publish_and_reject_new_execution(tmp_path, provenance):
     writer = ArtifactManifestWriter(tmp_path, provenance)
     path = output(tmp_path)
     register(writer, path)
-    writer.finalize()
+    writer.finalize(results=numerical_results(writer))
     other = ArtifactManifestWriter(tmp_path, replace(provenance, execution_id='other'))
     with pytest.raises(ValueError, match='lineage'):
         other.finalize()
@@ -214,8 +222,8 @@ def test_schema_validates_published_wire_model(tmp_path, provenance):
     jsonschema = pytest.importorskip('jsonschema')
     writer = ArtifactManifestWriter(tmp_path, provenance)
     register(writer, output(tmp_path))
-    manifest = writer.finalize().to_dict()
-    schema = json.loads((Path(__file__).parents[1] / 'docs/schemas/artifact-manifest-v1.schema.json').read_text(encoding='utf-8'))
+    manifest = writer.finalize(results=numerical_results(writer)).to_dict()
+    schema = json.loads((Path(__file__).parents[1] / 'docs/schemas/artifact-manifest-v2.schema.json').read_text(encoding='utf-8'))
     jsonschema.Draft202012Validator.check_schema(schema)
     jsonschema.validate(manifest, schema)
     for key, value in [('revision', 0), ('publication_state', 'unknown'), ('results_sha256', 'bad')]:
@@ -255,7 +263,8 @@ def test_publication_order_and_immutable_snapshots_present_at_commit(tmp_path, p
         return real_replace(source, target)
     monkeypatch.setattr(os, 'replace', observe)
     ArtifactManifestWriter(tmp_path, provenance).finalize()
-    assert replaced == ['run_manifest.json', 'artifact_manifest.json', 'analysis_results.json']
+    assert replaced == ['publication_transaction.json', 'run_manifest.json',
+                        'artifact_manifest.json', 'analysis_results.json', 'publication_transaction.json']
 
 
 @pytest.mark.parametrize('prior_publication', [False, True])
@@ -285,6 +294,14 @@ def test_finalize_mirror_failure_rolls_back_all_current_bytes(tmp_path, provenan
             next_writer.finalize(allow_new_execution=True)
     assert {path: path.read_bytes() for path in paths if path.is_file()} == old
     assert all(path.read_bytes() == data for path, data in history.items())
+    if not prior_publication:
+        # A failed first publication stays pending; retry cannot implicitly
+        # reclaim that failed generation. Use another output root.
+        with pytest.raises(ValueError, match='pending'):
+            next_writer.finalize(allow_new_execution=True)
+        from analysis.legacy_result_adapter import load_snapshot_or_legacy
+        assert load_snapshot_or_legacy(tmp_path).status is AnalysisStatus.INVALID
+        return
     retry = next_writer.finalize(allow_new_execution=True)
     assert retry.revision == (3 if prior_publication else 2)
     expected = hashlib.sha256(old[paths[1]]).hexdigest() if prior_publication else None
@@ -300,7 +317,7 @@ def test_corrupt_previous_snapshot_blocks_publication(tmp_path, provenance, targ
     path = {'history': 'manifest/history/execution-1/revision-0001.json',
             'results': first.results_relative_path, 'run': first.run_manifest_relative_path}[target]
     (tmp_path / path).write_text('{}')
-    with pytest.raises(ValueError, match='hash'):
+    with pytest.raises(ValueError, match='hash|history|immutable revision'):
         writer.finalize()
     assert current.read_bytes() == old
 

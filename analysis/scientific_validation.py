@@ -2162,6 +2162,12 @@ class XVGScientificValidator:
         axis = str(diagnostics.get("time_axis_status") or "").upper()
         if axis in {"NON_MONOTONIC_TIME_AXIS", "DUPLICATE_TIMESTAMPS", "NONFINITE_TIME_AXIS"}:
             return _invalid("NON_MONOTONIC_TIME_AXIS", "XVG scientific time axis is not strictly increasing", time_axis_status=axis)
+        if diagnostics.get("x_axis_semantics") == "NON_TEMPORAL":
+            if axis != "NOT_APPLICABLE" or diagnostics.get("duplicate_timestamps"):
+                return _invalid("XVG_AXIS_SEMANTICS_MISMATCH", "Non-time axis has contradictory time diagnostics")
+            return _pass("XVG rows are valid; the coordinate/index axis is not a time axis")
+        if axis == "NOT_APPLICABLE":
+            return _invalid("XVG_AXIS_SEMANTICS_MISMATCH", "Time validation cannot be skipped without a non-time axis")
         return _pass("XVG rows and scientific time axis are valid")
 
 

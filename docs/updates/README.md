@@ -2,24 +2,52 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 当前源码版本：0.6.28
+## 当前 M1 源码记录：0.6.34（2026-10-10 Task 3 文档快照，未发行）
+
+[M1 已批准设计](2026-10-10-m1-test-harness-design.md) · [实施计划](2026-10-10-m1-test-harness-plan.md) · [M1 分批证据与限制报告](M1_TEST_HARNESS_V0634_REPORT.md) · [版本记录](v0.6.34.md)。Task 1、Task 2 均独立规格通过 / 质量 Approved，分别为 0 Critical / 0 Important / 1 Minor（原始 logger 噪声）及 0 / 0 / 0。此 dated 快照尚未包含 Task 3 文档独立审查或 M1 最终整合复审；后续门禁见本机 [final-integration-review.md](D:/autogmx/tmp/sdd/2026-10-10-m1-harness/final-integration-review.md)，不预先声明其 verdict。
+
+| M1 独立批次 | 结果与范围 |
+| --- | --- |
+| sampling RED / 中间修正 | RED 12 failed / 12.92 s / exit 1；focused-01 为 2 failed / 10 passed / 90.94 s / exit 1，修正 source-mutation 异常预期；focused-02 为 5 passed / 8 deselected / 27.90 s / exit 0。全部失败证据保留 |
+| sampling 最终事务覆盖 | 259 passed / 832.38 s / exit 0，0 failures/errors/skips/pytest warnings；六个 consumer 加新 harness；原始 logger 177 TPR CRITICAL + 1 netCDF4 WARNING |
+| sampling 专用科学边界源码测试 | 65 passed / 36.78 s / exit 0，0 failures/errors/skips/pytest warnings；原始 logger 3 TPR CRITICAL + 1 netCDF4 WARNING；不是真实科学 runtime |
+| JUnit RED / GREEN | RED 2 failed / 10.73 s / exit 1；GREEN 3 passed / 1 skipped / 10.05 s / exit 0，0 failures/errors/pytest warnings；xunit2 suite evidence 与缺输入 skip 契约通过，真实 GROMACS 等价性 NOT RUN |
+
+已处理的是事务占位 XTC 误入 actual reader 与 RMSD record_property/xunit2 兼容性；actual sampling 仍 UNAVAILABLE，模拟 200 帧仍 planned-only。独立 calibration、full-series、JSON 证据和环境 skip 未弱化。SASA type/mass、offset reload、V15 unknown-mass、TPR 诊断、netCDF4 performance logger 与 Git 换行提示分别保留原分类；没有全局 warning suppression。原全量失败、旧 warning 数量和 WinError 1314 等跳过仍是历史证据，批次不相加，不宣称 all-full GREEN。Task 3 未重跑任何 suite、版本检查或 renderer；未提交、发行、打包、推送或运行新 UU/MD/远程验证。
+
+## I1 阶段源码记录：0.6.34（保留 2026-10-10 Task 2 快照：当时待最终整合复审，未发行）
 
 | 用途 | 文件 |
 | --- | --- |
-| 版本记录 | [v0.6.28](v0.6.28.md) |
-| 绑定证据与修复说明 | [数据集绑定报告](DATASET_BINDING_V17_2_1_REPORT.md) · [外部输入来源报告](EXTERNAL_INPUT_PROVENANCE_V17_2_1_REPORT.md) |
-| 源码回归与剩余真实运行门禁 | [V17.2.1 回归报告](V17_2_1_REGRESSION_REPORT.md) |
-| 设计与实施计划 | [V17.2.1 计划](2026-09-30-v17-2-1-input-binding-implementation-plan.md) · [预修复审计](DATASET_BINDING_PROVENANCE_V17_2_1_PRE_REPAIR_AUDIT.md) |
+| 版本记录 | [v0.6.34](v0.6.34.md) |
+| 最终修复前证据 | 原全量：4722 通过 / 2 失败 / 46 跳过 / 2 xfailed / 220 warnings / 12 subtests / 1986.97 s；fixture-only 闭合独立批次：5 通过 / 1 warning / 7.08 s，121 通过 / 13 warnings / 21.89 s；旧覆盖：533 通过 / 3 跳过 / 162 warnings / 923.85 s。均不认证随后六项修复的生产代码，不宣称全量全绿 |
+| 修复前独立复审（2026-10-10，历史） | I2–I6 ADDRESSED，I1 NOT ADDRESSED / Important；5 闭合 / 1 开放，0 额外新破坏。接受的列表索引别名 `#/items/01/metric_definitions` 在压缩后可 digest mismatch；旧独立诊断 1 failed / 0.83 s / exit 1，无 warnings/skips/xfails。原记录保持 |
+| I1 新修复与 Task 1 独立接受（2026-10-10） | RED 01：53 failed / 16 passed / 19 deselected / 11.80 s，含后来修正的控制断言；RED 02：52 failed / 17 passed / 19 deselected / 10.26 s；均 exit 1、无 warnings/skips/xfails。focused：119 passed / 20.03 s / exit 0，无 warnings/skips/xfails；17 文件 covering：524 passed / 3 WinError 1314 skips / 157 未抑制 XTCReader warnings / 585.92 s / exit 0，0 failures/xfails/subtests。规格 PASS、质量 APPROVED，0 Critical/Important、3 Minor；最终整合复审待完成 |
+| I1 修复前保留的门禁 | 旧定向：97 通过 / 1 fixture warning / 35.51 s / exit 0；旧24文件加 closure 覆盖：556 通过 / 3 Windows symlink 权限跳过 / 162 synthetic XTCReader warnings / 938.05 s / exit 0；旧52页PDF全部页视觉 PASS，43/43派生校验通过。均未覆盖 I1 别名案例。原版本/打包契约：186 通过 / 7 跳过 / 118.71 s |
+| 本次只读冻结检查 | 原 UU 三文件、既有派生 PDF SHA256、45 项冻结状态/统计/身份/digest 与 metadata resolution 非突变通过；版本检查 PASS / 0.6.34，29 份历史说明与五处 live 身份哈希不变。没有新科学报告/PDF渲染；本机证据 `D:\autogmx\evidence\i1-pointer-20261010-01` |
+| 既有 UU 派生渲染 | v0.6.33 冻结 45 项：27 SUCCESS / 12 SUSPECT / 4 INVALID / 2 BLOCKED；18 项解释抑制，统计/身份/digest 保持；52 页中文 PDF 视觉通过。本次没有新的 UU 运行 |
+| 真实复测与剩余问题 | [v0.6.31 真实发布审计](REMOTE_ANALYSIS_V0631_RETEST_20261003.md)：已完成，摘要一致；26 成功 / 19 非成功；[旧 v0.6.30 失败](REMOTE_ANALYSIS_V0630_RETEST_20261002.md) |
+| 已发行源码基线 | [v0.6.31 验证报告](ANALYSIS_PUBLICATION_V0631_REPORT.md)：当版全量 4191 通过；源码 ZIP / Linux TAR.GZ 哈希保持不变 |
+| 本版设计与实施计划 | [冻结报告、性能与诊断设计](2026-10-08-analysis-narrative-performance-diagnostics-design.md) · [实施计划](2026-10-08-analysis-narrative-performance-diagnostics-plan.md) |
+| I1 最小修复设计与计划 | [已批准设计](2026-10-10-i1-list-pointer-protection-design.md) · [实施计划](2026-10-10-i1-list-pointer-protection-plan.md) |
+| 先前设计与实施计划 | [v0.6.32 已批准设计](2026-10-03-pca-axis-semantics-design.md) · [实施计划](2026-10-03-pca-axis-semantics-plan.md)；v0.6.31：[设计](2026-10-02-analysis-publication-closure-design.md) · [计划](2026-10-02-analysis-publication-closure-plan.md) |
+| 来源冻结与绑定基线 | [数据集绑定报告](DATASET_BINDING_V17_2_1_REPORT.md) · [外部输入来源报告](EXTERNAL_INPUT_PROVENANCE_V17_2_1_REPORT.md) |
 | 真实 GROMACS/HPC 操作清单 | [V14 清单](REAL_GROMACS_PERFORMANCE_VALIDATION_CHECKLIST.md) · [SASA 清单](REAL_SASA_RUNTIME_VALIDATION_CHECKLIST.md) |
 
-v0.6.28 的源码门禁以 [V17.2.1 回归报告](V17_2_1_REGRESSION_REPORT.md) 的实测记录为准。本轮未生成源码、Linux 或 Windows 发行归档，也未推送 GitHub。真实 Windows/GROMACS、跨盘 IO 与 5+ GiB 性能为 **USER_VALIDATION_REQUIRED / NOT RUN**，不以源码测试替代。v0.6.27 的历史源码与归档门禁仍见 [V17 报告](TRAJECTORY_CAPABILITY_V17_REPORT.md)。
+截至 2026-10-10 Task 2 文档快照，I1 已在单独批准的最小修复中使用成功遍历的实际路径保护引用目标，Task 1 独立规格 PASS / 质量 APPROVED；当前最终整合复审仍待完成。后续结论见本机 `D:\autogmx\tmp\sdd\2026-10-10-i1-pointer-protection\final-integration-review.md`；本阶段报告与复审是同目录 `task-1-report.md`、`task-1-review.md`、`task-2-report.md`。此前 5/6 复审与 1-failure 诊断均保持为历史，未改写为新修复的通过证据。新复审的三项 Minor：157 reader 清理告警；独立日志 172 TPR CRITICAL 与 1 netCDF4 warning；4 条 Git LF-to-CRLF 提示，均继续跟踪，未豁免或全局抑制，不能声称每条告警均已独立证明来自历史。M1 fixture/JUnit 债务仍单列，三项 WinError 1314 跳过仍未执行。旧 43 项派生校验、52 页 PDF 视觉通过与 556-pass 覆盖仅支持各自修复前断言；本次只读重核哈希。大型 JSON 流式写入实测更慢，仅既有峰值内存下降与重复样例 33.3% 存储节省得到支持。原全量失败和 fixture-only 闭合分别保留，批次不相加，不宣称 all-full GREEN。没有提交、发行包、推送、新 UU/GROMACS/Linux/HPC、远程 GUI 或科学 runtime 验证；源码闭合与部署验证分开，post-delete owner syscall 平台不确定性继续保留。
 
 ## 历史版本
 
-发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.28 的记录见上方，历史验证结论不随版本递增而改写。
+发布记录按 `v<版本>.md` 命名，以下从新到旧排列。当前版本 0.6.34 的记录见上方，历史验证结论不随版本递增而改写。
 
 | 版本 | 主要内容 |
 | --- | --- |
+| [0.6.33](v0.6.33.md) | P0 stop/checkpoint 与 publication transaction 闭合；源码门禁证据与明确限制 |
+| [0.6.32](v0.6.32.md) | PCA/XVG 轴语义共享、真实时间保守门禁、缓存隔离；本地源码，未发行 |
+| [0.6.31](v0.6.31.md) | realized definition 与摘要 Path 发布、事务回滚、modern Rg 索引、总能量名称、GUI 诊断与安全停止竞态；[真实复测已完成，仍有科学问题](REMOTE_ANALYSIS_V0631_RETEST_20261003.md) |
+| [0.6.30](v0.6.30.md) | 报告轨迹来源的 Path 序列化修复；真实复测仍在 97% 失败，最终可信发布尚未闭合 |
+| [0.6.29](v0.6.29.md) | 原生分析产物准入与输入绑定修复；真实运行越过原输入失败点，但暴露报告发布路径异常 |
+| [0.6.28](v0.6.28.md) | 数据集绑定与外部输入来源 V17.2.1；[历史源码回归报告](V17_2_1_REGRESSION_REPORT.md)，真实失败见本版修复报告 |
 | [0.6.27](v0.6.27.md) | 单帧轨迹能力 V17、GUI 滚轮保护、跨会话续分析及对比来源；[当时的验证报告](TRAJECTORY_CAPABILITY_V17_REPORT.md) · [详细更新](RELEASE_NOTES_v0.6.27.md) |
 | [0.6.26](v0.6.26.md) | Analysis Closure V15；[当时的验证报告](ANALYSIS_CLOSURE_V15_REPORT.md) |
 | [0.6.25](v0.6.25.md) | 重型抽帧物化与科学中间结果复用；[V14 报告](ANALYSIS_INTERMEDIATE_REUSE_V14_REPORT.md) · [性能报告](PERFORMANCE_REUSE_V14_REPORT.md) · [SASA V14.3 报告](SASA_VALIDATION_REUSE_V14_REPORT.md) |

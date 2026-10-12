@@ -107,6 +107,14 @@ class ProcessStopOutcome:
         }
 
 
+@dataclass
+class _CheckpointObservation:
+    """Per-command verifier result, independent of publication success."""
+
+    verified: bool = False
+    result: object | None = None
+
+
 class CommandRunner:
     """Run commands without a shell and preserve a complete audit trail."""
 
@@ -453,15 +461,19 @@ class CommandRunner:
         request: Mapping[str, object] | None,
         before: Sequence[checkpoint_verifier.CheckpointSnapshot],
         cwd: Path,
+        observation: _CheckpointObservation | None = None,
     ) -> object | None:
         paths = [Path(path) for path in (record.checkpoint_paths or [])]
         if not paths:
             return None
-        self._publish_runtime(
-            "CHECKPOINT_PENDING", request=request, record=record, cwd=cwd,
-        )
         result = checkpoint_verifier.verify(
             paths, process_exited=not bool(record.alive), before=before,
+        )
+        if observation is not None:
+            observation.result = result
+            observation.verified = True
+        self._publish_runtime(
+            "CHECKPOINT_PENDING", request=request, record=record, cwd=cwd,
         )
         self._publish_runtime(
             result.status, request=request, record=record,
@@ -475,6 +487,131 @@ class CommandRunner:
         )
         return result
 
+    def _complete_stop(
+        self, record: ProcessRecord, process: object, *,
+        before: Sequence[checkpoint_verifier.CheckpointSnapshot],
+        request: Mapping[str, object] | None, cwd: Path,
+        outcome: ProcessStopOutcome | None = None,
+        failure: Exception | None = None, callback_error: Exception | None = None,
+        stdout: str = "", stderr: str = "",
+    ) -> ProcessStopOutcome:
+        """Use observed exit/verifier facts for both execution paths.
+
+        Once a protocol operation fails, subsequent publication is diagnostic
+        only. It must not replace the first error or authorize a safe result.
+        """
+        secondary_errors = []
+
+        def retain_error(exc):
+            nonlocal failure
+            if failure is None:
+                failure = exc
+            elif exc is not failure:
+                secondary_errors.append(exc)
+
+        code = process.poll()
+        record.exit_code = code
+        record.alive = code is None
+        observation = _CheckpointObservation()
+        if code is not None:
+            if outcome is None:
+                try:
+                    self._update_process_terminal(
+                        record, process, state="PROCESS_EXITED", cwd=cwd,
+                    )
+                except Exception as exc:
+                    retain_error(exc)
+            try:
+                self._verify_checkpoint(
+                    record, request=request, before=before, cwd=cwd,
+                    observation=observation,
+                )
+            except Exception as exc:
+                retain_error(exc)
+
+        checkpoint_state = getattr(observation.result, "status", None)
+        if outcome is None:
+            outcome = ProcessStopOutcome("PROCESS_EXITED" if code is not None else "FAILED")
+        outcome = replace(
+            outcome, pid=record.pid, alive=record.alive, exit_code=code,
+            checkpoint_state=checkpoint_state,
+        )
+        if code is not None:
+            terminal = "PROCESS_EXITED"
+            if request is not None:
+                if not record.checkpoint_paths or (
+                    observation.verified and bool(getattr(observation.result, "valid", False))
+                ):
+                    terminal = "STOPPED_SAFE"
+                else:
+                    terminal = checkpoint_state or "FAILED"
+            outcome = replace_outcome_state(outcome, terminal)
+            if failure is None and callback_error is None:
+                try:
+                    self._publish_runtime(
+                        terminal, request=request, record=record,
+                        outcome=outcome, cwd=cwd,
+                    )
+                except Exception as exc:
+                    retain_error(exc)
+
+        if failure is not None or callback_error is not None:
+            primary = callback_error if callback_error is not None else failure
+            if callback_error is not None and failure is not None:
+                secondary_errors.insert(0, failure)
+            message = f"控制台输出失败：{primary}" if callback_error is not None else f"停止协议失败：{primary}"
+            self._raise_stop_failure(
+                record, outcome, primary, request=request, cwd=cwd,
+                stdout=stdout, stderr=stderr, secondary_errors=secondary_errors,
+                observation=observation, message=message,
+            )
+        return outcome
+
+    def _raise_stop_failure(
+        self, record: ProcessRecord, outcome: ProcessStopOutcome,
+        primary: Exception, *, request: Mapping[str, object] | None,
+        cwd: Path, stdout: str, stderr: str,
+        secondary_errors: list[Exception] | None = None,
+        observation: _CheckpointObservation | None = None,
+        message: str | None = None,
+    ) -> None:
+        failed = replace_outcome_state(outcome, "FAILED")
+        secondary_errors = secondary_errors if secondary_errors is not None else []
+        # A diagnostic write can fail after partially writing state/logs.
+        # Memory observations never assert that those writes reached disk.
+        diagnostics = {
+            "state": "FAILED", **failed.details(),
+            "checkpoint_state": failed.checkpoint_state,
+            "exit_code": failed.exit_code, "alive": failed.alive,
+            "checkpoint_configured": bool(record.checkpoint_paths),
+            "checkpoint_verified": observation.verified if observation is not None else failed.checkpoint_state is not None,
+            "checkpoint": observation.result if observation is not None else None,
+            "observations_persisted": False,
+            "secondary_errors": secondary_errors,
+            "stdout": stdout, "stderr": stderr,
+        }
+        record.state = "FAILED"
+        try:
+            self._publish_runtime(
+                "FAILED", request=request, record=record, outcome=failed,
+                cwd=cwd, detail=f"停止协议失败：{primary}",
+            )
+        except Exception as exc:
+            secondary_errors.append(exc)
+        try:
+            self._append_command_record({
+                "command": list(record.command or []), "cwd": str(cwd),
+                "returncode": failed.exit_code, "stdout": stdout, "stderr": stderr,
+                "stop_state": "FAILED", "observations_persisted": False,
+                "alive": failed.alive, "checkpoint_state": failed.checkpoint_state,
+                "error_type": type(primary).__name__, "error_message": str(primary),
+            })
+        except Exception as exc:
+            secondary_errors.append(exc)
+        raise CommandExecutionError(
+            message or f"停止协议失败：{primary}", stop_diagnostics=diagnostics,
+        ) from primary
+
     def _finalize_exited(
         self,
         record: ProcessRecord,
@@ -483,21 +620,12 @@ class CommandRunner:
         before: Sequence[checkpoint_verifier.CheckpointSnapshot],
         request: Mapping[str, object] | None,
         cwd: Path,
+        stdout: str = "",
+        stderr: str = "",
     ) -> ProcessStopOutcome:
-        self._update_process_terminal(
-            record, process, state="PROCESS_EXITED", cwd=cwd,
-        )
-        checkpoint = self._verify_checkpoint(
-            record, request=request, before=before, cwd=cwd,
-        )
-        return ProcessStopOutcome(
-            "PROCESS_EXITED",
-            pid=getattr(process, "pid", None),
-            exit_code=getattr(process, "returncode", None),
-            alive=False,
-            checkpoint_state=(
-                getattr(checkpoint, "status", None) if checkpoint is not None else None
-            ),
+        return self._complete_stop(
+            record, process, before=before, request=request, cwd=cwd,
+            stdout=stdout, stderr=stderr,
         )
 
     @staticmethod
@@ -933,6 +1061,7 @@ class CommandRunner:
                     stdout, stderr = process.communicate()
                 stop_outcome = self._finalize_exited(
                     record, process, before=before, request=None, cwd=cwd,
+                    stdout=stdout or "", stderr=stderr or "",
                 )
                 return (
                     CommandResult(argv, 124, stdout or "", stderr or "", cwd),
@@ -945,6 +1074,7 @@ class CommandRunner:
                 )
                 stop_outcome = self._finalize_exited(
                     record, process, before=before, request=None, cwd=cwd,
+                    stdout=stdout or "", stderr=stderr or "",
                 )
                 return (
                     CommandResult(
@@ -954,44 +1084,44 @@ class CommandRunner:
                     False,
                     stop_outcome,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as expired:
                 input_payload = None
                 stop_request = self._matching_stop_request(cwd)
                 if stop_request is not None:
-                    self._publish_runtime(
-                        "STOP_REQUESTED", request=stop_request,
-                        record=record, cwd=cwd,
-                    )
-                    update_stop_request_status(
-                        self.stop_file,
-                        "STOP_REQUESTED",
-                        details={"command": list(argv), "cwd": str(cwd)},
-                    )
-                    stop_outcome = self._stop_outcome(
-                        process, argv=argv, record=record,
-                        request=stop_request, cwd=cwd,
-                    )
-                    if stop_outcome.state == "PROCESS_EXITED":
-                        stdout, stderr = process.communicate()
-                        checkpoint = self._verify_checkpoint(
-                            record, request=stop_request,
-                            before=before, cwd=cwd,
-                        )
-                        terminal = (
-                            "STOPPED_SAFE"
-                            if checkpoint is None or bool(getattr(checkpoint, "valid", False))
-                            else str(getattr(checkpoint, "status", "FAILED"))
-                        )
+                    failure = None
+                    try:
                         self._publish_runtime(
-                            terminal, request=stop_request,
-                            record=record, outcome=stop_outcome, cwd=cwd,
+                            "STOP_REQUESTED", request=stop_request,
+                            record=record, cwd=cwd,
                         )
-                        return (
-                            CommandResult(argv, 130, stdout or "", stderr or "", cwd),
-                            False, True, replace_outcome_state(stop_outcome, terminal),
+                        update_stop_request_status(
+                            self.stop_file,
+                            "STOP_REQUESTED",
+                            details={"command": list(argv), "cwd": str(cwd)},
                         )
+                        stop_outcome = self._stop_outcome(
+                            process, argv=argv, record=record,
+                            request=stop_request, cwd=cwd,
+                        )
+                    except Exception as exc:
+                        failure = exc
+                    # communicate retains already collected output on timeout;
+                    # do not discard it when a failed stop leaves a live child.
+                    stdout = expired.output or ""
+                    stderr = expired.stderr or ""
+                    if isinstance(stdout, bytes):
+                        stdout = stdout.decode("utf-8", errors="replace")
+                    if isinstance(stderr, bytes):
+                        stderr = stderr.decode("utf-8", errors="replace")
+                    if process.poll() is not None:
+                        stdout, stderr = process.communicate()
+                    stop_outcome = self._complete_stop(
+                        record, process, before=before, request=stop_request,
+                        cwd=cwd, outcome=stop_outcome, failure=failure,
+                        stdout=stdout or "", stderr=stderr or "",
+                    )
                     return (
-                        CommandResult(argv, 130, "", "", cwd),
+                        CommandResult(argv, 130, stdout or "", stderr or "", cwd),
                         False, True, stop_outcome,
                     )
 
@@ -1013,19 +1143,33 @@ class CommandRunner:
         )
         before = checkpoint_verifier.snapshot(checkpoint_paths)
         messages = queue.Queue(maxsize=128)
+        discard_output = threading.Event()
+
+        def enqueue(name, text):
+            # After a live return the caller is no longer a queue consumer.
+            # Existing readers keep draining the pipes, discarding later data
+            # with bounded memory. Timed puts also release a reader already
+            # waiting on a full queue when the caller switches modes.
+            while not discard_output.is_set():
+                try:
+                    messages.put((name, text), timeout=.05)
+                    return
+                except queue.Full:
+                    pass
+
         def reader(name, pipe):
             decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
             try:
                 while chunk := pipe.read1(8192):
                     text = decoder.decode(chunk)
                     if text:
-                        messages.put((name, text))
+                        enqueue(name, text)
                 final = decoder.decode(b'', final=True)
                 if final:
-                    messages.put((name, final))
+                    enqueue(name, final)
             finally:
                 pipe.close()
-                messages.put((name, None))
+                enqueue(name, None)
         readers = [threading.Thread(target=reader, args=(name, pipe), daemon=True)
                    for name, pipe in [('stdout', process.stdout), ('stderr', process.stderr)]]
         for thread in readers:
@@ -1050,6 +1194,8 @@ class CommandRunner:
         stop_outcome = None
         stop_request = None
         callback_error = None
+        dispatch_error = None
+        dispatch_complete = threading.Event()
         while True:
             try:
                 name, text = messages.get(timeout=.05)
@@ -1064,7 +1210,7 @@ class CommandRunner:
                             callback_error = exc
             except queue.Empty:
                 pass
-            if stop_thread is None and process.poll() is None:
+            if stop_thread is None and not dispatch_complete.is_set() and process.poll() is None:
                 request = self._matching_stop_request(cwd)
                 timed_out = timeout is not None and time.monotonic() - started >= timeout
                 cancelled = request is not None
@@ -1084,25 +1230,40 @@ class CommandRunner:
                             pass
                         continue
                     if request is not None:
-                        self._publish_runtime(
-                            "STOP_REQUESTED", request=request,
-                            record=record, cwd=cwd,
-                        )
-                        update_stop_request_status(
-                            self.stop_file, "STOP_REQUESTED",
-                            details={"command": list(argv), "cwd": str(cwd)},
-                        )
+                        try:
+                            self._publish_runtime(
+                                "STOP_REQUESTED", request=request,
+                                record=record, cwd=cwd,
+                            )
+                            update_stop_request_status(
+                                self.stop_file, "STOP_REQUESTED",
+                                details={"command": list(argv), "cwd": str(cwd)},
+                            )
+                        except Exception as exc:
+                            dispatch_error = exc
+                            dispatch_complete.set()
 
                     def dispatch_stop() -> None:
-                        nonlocal stop_outcome
-                        stop_outcome = self._stop_outcome(
-                            process, argv=argv, record=record,
-                            request=stop_request, cwd=cwd,
-                        )
-                    stop_thread = threading.Thread(target=dispatch_stop, daemon=True)
-                    stop_thread.start()
+                        nonlocal stop_outcome, dispatch_error
+                        try:
+                            stop_outcome = self._stop_outcome(
+                                process, argv=argv, record=record,
+                                request=stop_request, cwd=cwd,
+                            )
+                        except Exception as exc:
+                            dispatch_error = exc
+                        finally:
+                            dispatch_complete.set()
+                    if not dispatch_complete.is_set():
+                        stop_thread = threading.Thread(target=dispatch_stop, daemon=True)
+                        stop_thread.start()
             process_exited = process.poll() is not None
             if process_exited and closed >= 2:
+                break
+            if dispatch_complete.is_set() and dispatch_error is not None and not process_exited:
+                # A failed pre-signal dispatcher owes no future outcome. Keep
+                # the owned child alive and return failure to the caller.
+                discard_output.set()
                 break
             if (
                 stop_outcome is not None
@@ -1110,56 +1271,34 @@ class CommandRunner:
                 and not process_exited
             ):
                 # The GUI/CLI regains control while an unresolved process stays
-                # alive. Reader threads remain daemonized to drain any later
-                # output without blocking this return path.
+                # alive. Reader threads keep draining later output without a
+                # queue consumer or unbounded retained output after return.
+                discard_output.set()
                 break
         if process.poll() is not None:
-            if stop_outcome is None:
-                stop_outcome = self._finalize_exited(
-                    record, process, before=before, request=None, cwd=cwd,
-                )
-            elif stop_outcome.state == "PROCESS_EXITED":
-                # The stop dispatcher confirms exit; retain the post-exit
-                # checkpoint gate before choosing a workflow terminal state.
-                checkpoint = self._verify_checkpoint(
-                    record, request=stop_request, before=before, cwd=cwd,
-                )
-            else:
-                checkpoint = None
-        else:
-            checkpoint = None
+            # Pipe EOF can precede the stop dispatcher's outcome assignment.
+            # Observe its completed result before finalization/checkpoint
+            # classification; a later join could overwrite that decision.
+            # Do not join an unresolved live process's timeout/failure path.
+            if stop_thread is not None:
+                stop_thread.join()
+        elif stop_thread is not None and dispatch_complete.is_set():
+            stop_thread.join()
         for thread in readers:
             if process.poll() is not None:
                 thread.join(timeout=2)
         if writer:
             writer.join(timeout=2)
-        if stop_thread and process.poll() is not None:
-            stop_thread.join()
         code = 130 if cancelled else 124 if timed_out else process.returncode
         result = CommandResult(argv, code,
             ''.join(collected['stdout']).replace('\r\n', '\n').replace('\r', '\n'),
             ''.join(collected['stderr']).replace('\r\n', '\n').replace('\r', '\n'), cwd)
-        if callback_error is not None:
-            self._publish_runtime(
-                "FAILED", request=stop_request, record=record,
-                outcome=stop_outcome, cwd=cwd,
-                detail=f"控制台输出失败：{callback_error}",
-            )
-            raise CommandExecutionError(f'控制台输出失败：{callback_error}') from callback_error
-        if stop_outcome is not None and stop_outcome.state == "PROCESS_EXITED":
-            if stop_request is None or timed_out:
-                terminal = "PROCESS_EXITED"
-            else:
-                terminal = (
-                    "STOPPED_SAFE"
-                    if checkpoint is None or bool(getattr(checkpoint, "valid", False))
-                    else str(getattr(checkpoint, "status", "FAILED"))
-                )
-            stop_outcome = replace_outcome_state(stop_outcome, terminal)
-            self._publish_runtime(
-                terminal, request=stop_request, record=record,
-                outcome=stop_outcome, cwd=cwd,
-            )
+        stop_outcome = self._complete_stop(
+            record, process, before=before,
+            request=stop_request if not timed_out else None, cwd=cwd,
+            outcome=stop_outcome, failure=dispatch_error,
+            callback_error=callback_error, stdout=result.stdout, stderr=result.stderr,
+        )
         return result, timed_out, cancelled, stop_outcome
 
     def run(
@@ -1360,7 +1499,16 @@ class CommandRunner:
             "timeout_seconds": timeout,
             "environment_overrides": environment_overrides,
         }
-        self._append_command_record(record)
+        try:
+            self._append_command_record(record)
+        except Exception as exc:
+            if cancelled and stop_outcome is not None:
+                process_record = self._runtime_records[int(stop_outcome.pid or 0)]
+                self._raise_stop_failure(
+                    process_record, stop_outcome, exc, request=None, cwd=cwd,
+                    stdout=result.stdout, stderr=result.stderr,
+                )
+            raise
 
         combined = f"{result.stdout}\n{result.stderr}"
         # A command which observed changing sources must never leave a trusted

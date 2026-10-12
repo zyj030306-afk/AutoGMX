@@ -77,7 +77,9 @@ def test_runner_authenticates_sibling_verifier_before_any_top_level_code(tmp_pat
     cache_timestamp = int(time.time()) - 10
     os.utime(malicious_path, (cache_timestamp, cache_timestamp))
     pyc_path = Path(importlib.util.cache_from_source(str(verifier_path)))
-    pyc_path.parent.mkdir()
+    # The D: test wrapper routes PYTHONPYCACHEPREFIX to an isolated cache;
+    # create the complete parent chain without touching the source tree.
+    pyc_path.parent.mkdir(parents=True, exist_ok=True)
     py_compile.compile(
         str(malicious_path), cfile=str(pyc_path), dfile=str(verifier_path),
         doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,

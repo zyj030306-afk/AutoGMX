@@ -21,6 +21,9 @@ from analysis.batch_analysis import BatchItemStatus
 from analysis.plotting import read_xvg_text, split_nonmonotonic_x
 from analysis.artifact_manifest import ArtifactManifest, _safe_path
 from analysis.legacy_result_adapter import load_snapshot_or_legacy, _verified_publication
+from analysis.metadata_references import (
+    MetadataReferenceError, resolve_metadata_references, resolve_result_details,
+)
 from analysis.result_model import AnalysisStatus
 from analysis.result_registry import load_frozen_registry
 from analysis.scientific_identity import (
@@ -2251,7 +2254,7 @@ def discover_metric_sources(
                     or summary.get("result_set_digest") != snapshot.result_set_digest):
                 raise ValueError("Consumed summary identity differs from current publication")
             if isinstance(summary, Mapping) and isinstance(summary.get("provenance"), Mapping):
-                summary_provenance = summary["provenance"]
+                summary_provenance = resolve_metadata_references(summary["provenance"], summary)
         if dataset.result_snapshot_path is not None:
             path, warning = _safe_output_path(output_root, str(dataset.result_snapshot_path))
             if warning or path is None:
@@ -2270,7 +2273,11 @@ def discover_metric_sources(
         )
         if metric not in requested:
             continue
-        evidence = result.details.get("figure_analyses_by_source", {})
+        try:
+            resolved_details = resolve_result_details(result.details)
+        except MetadataReferenceError as exc:
+            return _summary_diagnostics(output_root, metrics, "invalid", str(exc))
+        evidence = resolved_details.get("figure_analyses_by_source", {})
         series_records = [records[artifact_id] for artifact_id in result.artifacts
                           if Path(records[artifact_id].relative_path).suffix.lower() == ".xvg"]
         for record in series_records or [None]:

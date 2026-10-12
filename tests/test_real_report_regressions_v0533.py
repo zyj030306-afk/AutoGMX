@@ -9,6 +9,38 @@ from analysis.standalone import ALL_ANALYSES, detect_ligand_resnames
 from analysis.standard import run_standard_analyses
 
 
+def _assert_unknown_hbond_fallback(root, tpr, xtc, data):
+    """An unreadable TPR cannot establish absent donor/acceptor chemistry."""
+    from analysis.artifact_manifest import ArtifactManifestWriter
+    from analysis.legacy_result_adapter import adapt_current_analysis
+    from analysis.provenance import build_run_provenance
+    from analysis.result_model import AnalysisStatus
+
+    outcome = next(item for item in data['analysis_outcomes'] if item['analysis'] == 'hbond')
+    parameters = outcome['provenance']['parameters']
+    assert outcome['status'] == 'produced'
+    assert parameters['element_preflight'] == 'unknown-elements'
+    assert parameters['initial_backend'] == 'modern-selection'
+    assert parameters['fallback_backend'] == 'hbond-legacy'
+    assert parameters['semantic_fallback'] is True
+    assert parameters['initial_failure_reason']
+    assert [attempt['subcommand'] for attempt in parameters['command_attempts']] == ['hbond', 'hbond-legacy']
+    provenance = build_run_provenance(root=root, project_id='unknown-hbond-regression',
+        workflow_version='0.6.34', analysis_version='0.6.34', tpr=tpr,
+        source_trajectory=xtc, analysis_trajectory=xtc, system_atom_count=4,
+        object_registry={}, execution_id='unknown-hbond-regression')
+    snapshot = adapt_current_analysis(root, standard=data,
+        provenance=provenance, artifacts=ArtifactManifestWriter(root, provenance)).freeze()
+    count = next(result for result in snapshot.results if result.analysis_id == 'hbond_count')
+    assert count.status is AnalysisStatus.SUSPECT
+    assert count.details['scientific_validation']['code'] == 'HBOND_BACKEND_SEMANTICS_WARNING'
+    assert not count.allows_scientific_interpretation
+    frozen_diagnostic = count.details['scientific_validation']['details']
+    assert frozen_diagnostic['initial_backend'] == 'modern-selection'
+    assert frozen_diagnostic['fallback_backend'] == 'legacy-subcommand'
+    assert frozen_diagnostic['initial_failure_reason'] == parameters['initial_failure_reason']
+
+
 def _gro_line(
     resid: int,
     resname: str,
@@ -140,10 +172,11 @@ def test_real_solution_components_are_not_ligand_groups(tmp_path: Path) -> None:
     ) == ["L01", "L02", "L03", "NH4"]
 
 
-def test_no_donor_hbond_is_one_concise_not_applicable_outcome(
+def test_no_donor_hbond_with_unknown_elements_keeps_concise_suspect_fallback(
     tmp_path: Path,
 ) -> None:
     tpr, xtc, edr, index = _analysis_inputs(tmp_path)
+    index.write_text('[ Protein ]\n1 2\n[ Ligand_L01 ]\n3 4\n', encoding='ascii')
     real_diagnostic = """
 Program:     gmx hbond, version 2025.1
 Inconsistency in user input:
@@ -164,23 +197,23 @@ website at https://manual.gromacs.org/current/user-guide/run-time-errors.html
         call[1] for call in runner.calls
         if len(call) > 1 and call[1].startswith("hbond")
     ]
-    assert hbond_calls == ["hbond"]
+    assert hbond_calls == ["hbond", "hbond-legacy"]
     outcomes = [
         item for item in result["analysis_outcomes"]
         if item["analysis"] == "hbond"
     ]
     assert len(outcomes) == 1
-    assert outcomes[0]["status"] == "not-applicable"
-    assert "donor or acceptor" in outcomes[0]["reason"]
+    _assert_unknown_hbond_fallback(tmp_path, tpr, xtc, result)
     assert len(result["warnings"]) == 2  # concise H-bond notice + missing EDR
     assert all("Program:" not in item for item in result["warnings"])
     assert all("legacy=" not in item for item in result["warnings"])
 
 
-def test_no_donor_acceptor_wording_variant_does_not_run_legacy(
+def test_no_donor_acceptor_wording_variant_with_unknown_elements_keeps_suspect_fallback(
     tmp_path: Path,
 ) -> None:
     tpr, xtc, edr, index = _analysis_inputs(tmp_path)
+    index.write_text('[ Protein ]\n1 2\n[ Ligand_L01 ]\n3 4\n', encoding='ascii')
     diagnostic = (
         "Inconsistency in user input: Selection Ligand_L01 has no hydrogen-bond "
         "donors; reference selection Protein has no hydrogen bond acceptors."
@@ -197,12 +230,8 @@ def test_no_donor_acceptor_wording_variant_does_not_run_legacy(
     assert [
         call[1] for call in runner.calls
         if len(call) > 1 and call[1].startswith("hbond")
-    ] == ["hbond"]
-    hbond = next(
-        item for item in result["analysis_outcomes"]
-        if item["analysis"] == "hbond"
-    )
-    assert hbond["status"] == "not-applicable"
+    ] == ["hbond", "hbond-legacy"]
+    _assert_unknown_hbond_fallback(tmp_path, tpr, xtc, result)
 
 
 def test_anaeig_receives_version_tolerant_group_input_and_provenance(

@@ -78,8 +78,18 @@ def _version(gmx: str, tmp_path: Path) -> str:
     return match.group(1)
 
 
+def _record_equivalence_evidence(tmp_path, result, record_testsuite_property):
+    evidence_path = tmp_path / "rmsd_gromacs_equivalence.json"
+    evidence_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    record_testsuite_property("rmsd_gromacs_equivalence", json.dumps({
+        "test_owner": "test_first_frame_rmsd_gromacs_equivalence.py::test_python_engine_matches_gmx_rms_over_the_full_series",
+        "evidence_path": str(evidence_path), "result": result,
+    }, sort_keys=True))
+    return evidence_path
+
+
 @pytest.mark.integration
-def test_python_engine_matches_gmx_rms_over_the_full_series(tmp_path: Path, record_property) -> None:
+def test_python_engine_matches_gmx_rms_over_the_full_series(tmp_path: Path, record_testsuite_property) -> None:
     gmx = _gmx()
     if gmx is None:
         pytest.skip("REAL_GMX_RMS_EQUIVALENCE = NOT RUN: GROMACS unavailable")
@@ -180,9 +190,7 @@ def test_python_engine_matches_gmx_rms_over_the_full_series(tmp_path: Path, reco
         "GMX_EQUIVALENCE_TOLERANCE": calibration.threshold_nm,
         "TIMESTAMP_TOLERANCE_PS": 1e-6,
     })
-    evidence_path = tmp_path / "rmsd_gromacs_equivalence.json"
-    evidence_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    record_property("rmsd_gromacs_equivalence", json.dumps(result, sort_keys=True))
+    evidence_path = _record_equivalence_evidence(tmp_path, result, record_testsuite_property)
     assert result["FULL_SERIES_EQUIVALENCE"] is True, (
         f"Full series RMSD mismatch; evidence: {evidence_path}"
     )

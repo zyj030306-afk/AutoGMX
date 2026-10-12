@@ -31,6 +31,10 @@ BUILD = ROOT / "build" / "windows-exe"
 PAYLOAD = BUILD / "payload"
 DIST = ROOT / "dist"
 PACKAGE_DIRS = ("analysis", "app", "compatibility", "config", "configs", "docs/updates", "environment", "examples", "installer", "templates", "vendor", "virtualization", "workflow")
+# These directories are also read relative to the frozen PyInstaller bundle
+# (rather than only from the staged application payload).  Keep them as
+# explicit PyInstaller data so compatibility reports work before installation.
+PYINSTALLER_DATA_DIRS = ("compatibility",)
 PACKAGE_FILES = (
     "docker-compose.yml", "Dockerfile", "autogmx_wsl.py", "environment-python.yml", "environment-python-win.yml",
     "environment.yml",
@@ -177,6 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         "--distpath", str(DIST), "--workpath", str(BUILD / "pyinstaller"), "--specpath", str(ROOT / "packaging"),
         "--version-file", str(version_file), "--add-data", f"{payload}{separator}payload",
     ]
+    for directory_name in PYINSTALLER_DATA_DIRS:
+        directory = ROOT / directory_name
+        if directory.is_dir():
+            pyinstaller_args.extend(["--add-data", f"{directory}{separator}{directory_name}"])
     for binary in runtime_binaries:
         pyinstaller_args.extend(["--add-binary", f"{binary}{separator}."])
     PyInstaller.__main__.run(pyinstaller_args)

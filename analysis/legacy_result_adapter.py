@@ -15,6 +15,7 @@ from analysis.artifact_manifest import (
     _file, _root, _safe_path,
 )
 from analysis.provenance import RunProvenance, build_run_id, digest_json, hash_file_sha256
+from analysis.metadata_references import metadata_reference
 from analysis.result_model import AnalysisFailure, AnalysisResult, AnalysisStatus, AnalysisWarning
 from analysis.result_registry import (
     AnalysisResultRegistry, FrozenAnalysisResultRegistry, load_frozen_registry,
@@ -254,6 +255,14 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
         distinct_outcomes = {id(outcome) for outcome, _ in entries}
         raw_status = first.get('status')
         status = _OUTCOME_STATUS.get(raw_status, AnalysisStatus.INVALID)
+        outcome_details = {}
+        if first.get('reason'):
+            outcome_details['reason'] = first['reason']
+        outcome_validation = first.get('scientific_validation')
+        if isinstance(outcome_validation, Mapping):
+            outcome_details['scientific_validation'] = dict(outcome_validation)
+        if isinstance(first.get('provenance'), Mapping):
+            outcome_details['provenance'] = dict(first['provenance'])
         failure = None
         if len(distinct_outcomes) != 1:
             status, failure = AnalysisStatus.INVALID, _failure('CONFLICTING_ANALYSIS_OUTCOMES', 'Multiple outcomes identify the same result')
@@ -267,19 +276,19 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                     )}[status]
             failure = _failure(
                 code,
-                first.get('reason')
-                or outcome_validation.get('message')
+                outcome_validation.get('message')
+                or first.get('reason')
                 or f'Current outcome: {raw_status}',
             )
         if status is not AnalysisStatus.SUCCESS:
             registry.register(AnalysisResult(
                 **identity, status=status, failure=failure, dependencies=dependencies,
-                details={
+                details={**outcome_details, **({
                     'capability_status': first.get('capability_status'),
                     'capability_reason': first.get('capability_reason'),
                     'frame_count': first.get('frame_count'),
                     'temporal_semantics': first.get('temporal_semantics'),
-                } if status is AnalysisStatus.NOT_APPLICABLE else {},
+                } if status is AnalysisStatus.NOT_APPLICABLE else {})},
             ))
             continue
 
@@ -318,7 +327,15 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
 
         warnings = inherited_warnings
         evidence = {}
-        details = {}
+        details = {key: value for key, value in outcome_details.items() if key != 'provenance'}
+        def retained_validation(validation):
+            record = validation.to_dict()
+            if aid.startswith('sasa'):
+                previous = details.get('scientific_validation') or {}
+                for field in ('membership_validation', 'geometry_validation', 'component_whole_validation'):
+                    if isinstance(previous.get(field), Mapping):
+                        record.setdefault(field, dict(previous[field]))
+            return record
         validation_failure = None
         try:
             for path, trace, raw in validated:
@@ -344,11 +361,12 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                         validator_kind, validator_evidence,
                     )
                     if validation.status is AnalysisStatus.INVALID:
+                        details['scientific_validation'] = retained_validation(validation)
                         validation_failure = _failure(validation.code, validation.message)
                         break
                     if validation.status is AnalysisStatus.SUSPECT:
                         warnings += (AnalysisWarning(validation.code, validation.message),)
-                        details['scientific_validation'] = validation.to_dict()
+                        details['scientific_validation'] = retained_validation(validation)
                         status = AnalysisStatus.SUSPECT
                     object_validations = [
                         validate_scientific_evidence(
@@ -362,25 +380,39 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                         None,
                     )
                     if invalid_identity is not None:
+                        details['selection_identity_validation'] = invalid_identity.to_dict()
                         validation_failure = _failure(invalid_identity.code, invalid_identity.message)
                         break
                 else:
                     validator_kind = str(trace.get('validation_kind') or trace.get('analysis') or '')
                     validation = validate_scientific_evidence(validator_kind, trace)
                     if validation.status is AnalysisStatus.INVALID:
+                        details['scientific_validation'] = retained_validation(validation)
                         validation_failure = _failure(validation.code, validation.message)
                         break
                     if validation.status is AnalysisStatus.SUSPECT:
                         warnings += (AnalysisWarning(validation.code, validation.message),)
-                        details['scientific_validation'] = validation.to_dict()
+                        details['scientific_validation'] = retained_validation(validation)
                         status = AnalysisStatus.SUSPECT
             if validation_failure is not None:
                 registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
-                    dependencies=dependencies, failure=validation_failure))
+                    dependencies=dependencies, failure=validation_failure,
+                    details={**outcome_details, **details}))
                 continue
             if evidence:
-                details['figure_analysis'] = next(iter(evidence.values()))
-                details['figure_analyses_by_source'] = evidence
+                # Keep one complete canonical analysis in the result details.
+                # Per-source lookup remains lossless through an integrity-
+                # checked reference to that canonical object; additional
+                # distinct sources retain their own canonical payloads.
+                canonical_source, canonical_analysis = next(iter(evidence.items()))
+                details['figure_analysis'] = canonical_analysis
+                details['figure_analyses_by_source'] = {
+                    path: (
+                        metadata_reference("#/figure_analysis", canonical_analysis)
+                        if path == canonical_source else item
+                    )
+                    for path, item in evidence.items()
+                }
             if aid == 'free_energy_basins' and basins:
                 details['basins'] = basins
             statistics = (dict(next(iter(evidence.values()))['stats']) if len(evidence) == 1 else
@@ -432,7 +464,8 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                 ),)
             if validation_failure is not None:
                 registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
-                    dependencies=dependencies, failure=validation_failure))
+                    dependencies=dependencies, failure=validation_failure,
+                    details={**outcome_details, **details}))
                 continue
             # Validate payloads before mutating the artifact writer.
             definition = digest_json({'analysis_id': aid, 'outputs': [dict(trace) for _, trace, _ in validated]})
@@ -485,8 +518,22 @@ def _has_trust_files(root):
 
 
 def _verified_publication(root, manifest=None):
-    """Verify the writer's authoritative revision, payload hashes and artifacts."""
+    """Public full verification with an unchanged committed reader generation."""
+    from .publication_transaction import publication_gate_before, publication_gate_after
     root = _root(root)
+    gate = publication_gate_before(root)
+    manifest, snapshot = _verified_publication_content(root, manifest)
+    publication_gate_after(root, gate, manifest)
+    return manifest, snapshot
+
+
+def _verified_publication_content(root, manifest=None, *, transaction=None, _report_rebuild=None):
+    """Existing complete content contract; invalid-state inspection needs token."""
+    root = _root(root)
+    missing_reports = frozenset()
+    if _report_rebuild is not None:
+        from .publication_transaction import _assert_report_rebuild_entry
+        missing_reports = _assert_report_rebuild_entry(root, _report_rebuild)
     if manifest is None:
         manifest = ArtifactManifest.from_dict(_json(_safe_path(root, 'manifest/artifact_manifest.json')))
     elif not isinstance(manifest, ArtifactManifest):
@@ -495,7 +542,8 @@ def _verified_publication(root, manifest=None):
     if current != manifest:
         raise ValueError('Supplied manifest is not the current committed revision')
     if manifest.publication_state == 'invalid':
-        raise ValueError('Publication is marked invalid')
+        from .publication_transaction import _assert_active
+        _assert_active(root, transaction)
     history = _safe_path(root, f'manifest/history/{manifest.execution_id}/revision-{manifest.revision:04d}.json')
     if hash_file_sha256(history) != digest_json(manifest.to_dict()):
         raise ValueError('Artifact manifest differs from its immutable revision')
@@ -544,6 +592,10 @@ def _verified_publication(root, manifest=None):
         raise ValueError('Manifest result_set_digest does not match numerical snapshot')
     records = {record.artifact_id: record for record in manifest.artifacts}
     for record in manifest.artifacts:
+        if record.relative_path in missing_reports:
+            if _safe_path(root, record.relative_path).exists():
+                raise ValueError('Deferred report appeared during rebuild admission')
+            continue
         _, size, digest = _file(root, record.relative_path)
         if (size, digest) != (record.size, record.sha256):
             raise ValueError('Artifact size/hash mismatch')
@@ -570,7 +622,8 @@ def _verified_publication(root, manifest=None):
     # summary/report bundle is present, partial bundles cannot be trusted.
     if control_records or any((root / relative).exists() for relative in PUBLICATION_CONTROL_PATHS.values()):
         for relative in PUBLICATION_CONTROL_PATHS.values():
-            _file(root, relative)
+            if relative not in missing_reports:
+                _file(root, relative)
             record = records_by_path.get(relative)
             if record is None or record.artifact_id not in control_records:
                 raise ValueError(f'Generated publication control is not registered: {relative}')
@@ -628,12 +681,19 @@ def _verified_publication(root, manifest=None):
         frozen = load_frozen_registry(_safe_path(root, compatibility_mirror), manifest.run_id, manifest.execution_id)
         if frozen != snapshot:
             raise ValueError('Compatibility result mirror differs from committed numerical snapshot')
+    if _report_rebuild is not None:
+        _assert_report_rebuild_entry(root, _report_rebuild)
     return manifest, snapshot
 
 
 def resolve_com_source(output_root, manifest=None) -> ResolvedSource:
     """Use verified manifest selection first; ambiguous legacy files stay unused."""
     root = Path(output_root)
+    from .publication_transaction import publication_gate_before, publication_gate_after
+    try:
+        gate = publication_gate_before(root)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return ResolvedSource(AnalysisStatus.INVALID, None, _failure('INVALID_TRUST_MANIFEST', exc))
     if manifest is not None or _has_trust_files(root):
         try:
             manifest, snapshot = _verified_publication(root, manifest)
@@ -652,6 +712,7 @@ def resolve_com_source(output_root, manifest=None) -> ResolvedSource:
                       if (root / prefix / name).is_file()]
         for path in candidates:
             _safe_path(root, path)
+        publication_gate_after(root, gate)
     except (OSError, ValueError) as exc:
         return ResolvedSource(AnalysisStatus.INVALID, None, _failure('INVALID_LEGACY_SOURCE', exc))
     if len(candidates) > 1:
@@ -663,6 +724,11 @@ def resolve_com_source(output_root, manifest=None) -> ResolvedSource:
 def load_snapshot_or_legacy(output_root) -> SnapshotLoadResult:
     """Fail closed on any incomplete trust publication; never invent run IDs."""
     root = Path(output_root)
+    from .publication_transaction import publication_gate_before, publication_gate_after
+    try:
+        gate = publication_gate_before(root)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return SnapshotLoadResult(AnalysisStatus.INVALID, None, _failure('INVALID_TRUST_MANIFEST', exc))
     if _has_trust_files(root):
         try:
             _, snapshot = _verified_publication(root)
@@ -688,6 +754,7 @@ def load_snapshot_or_legacy(output_root) -> SnapshotLoadResult:
             results.append(AnalysisResult(analysis_id='distance_com', object_id='legacy',
                 run_id=None, execution_id=None, status=AnalysisStatus.LEGACY_UNVERIFIED,
                 failure=com.failure, details={'scientific_interpretation_suppressed': True}))
+        publication_gate_after(root, gate)
         return SnapshotLoadResult(AnalysisStatus.LEGACY_UNVERIFIED, _freeze_results(None, None, results), None)
     except (OSError, ValueError, TypeError) as exc:
         return SnapshotLoadResult(AnalysisStatus.INVALID, None, _failure('INVALID_LEGACY_SOURCE', exc))

@@ -113,6 +113,65 @@ def read_xvg(path: Path) -> dict[str, Any]:
     return read_xvg_text(path.read_text(encoding="utf-8", errors="replace"), source=path)
 
 
+def xvg_time_axis_label(label: str) -> bool:
+    """Recognize a declared time axis, not a projection/index coordinate."""
+    return bool(re.search(
+        r"\btime\b|\b(?:fs|ps|ns|us|μs|µs|ms)\b"
+        r"|\b(?:femto|pico|nano|micro|milli)seconds?\b|\bseconds\b"
+        r"|\(\s*(?:s|second)\s*\)",
+        label, re.IGNORECASE,
+    ))
+
+
+def _xvg_axis_diagnostics(
+    diagnostics: dict[str, Any], columns: list[list[float]],
+    *, semantics: str, source: str,
+) -> None:
+    diagnostics["x_axis_semantics"] = semantics
+    diagnostics["axis_semantics_source"] = source
+    diagnostics["duplicate_timestamps"] = []
+    if semantics == "NON_TEMPORAL":
+        diagnostics["time_axis_status"] = "NOT_APPLICABLE"
+        return
+    times = columns[0] if columns else []
+    deltas = [b - a for a, b in zip(times, times[1:])]
+    diagnostics["duplicate_timestamps"] = [
+        times[index] for index, delta in enumerate(deltas) if delta == 0
+    ]
+    if not all(math.isfinite(value) for value in times):
+        diagnostics["time_axis_status"] = "NONFINITE_TIME_AXIS"
+    elif any(delta < 0 for delta in deltas):
+        diagnostics["time_axis_status"] = "NON_MONOTONIC_TIME_AXIS"
+    elif diagnostics["duplicate_timestamps"]:
+        diagnostics["time_axis_status"] = "DUPLICATE_TIMESTAMPS"
+    else:
+        diagnostics["time_axis_status"] = "STRICTLY_INCREASING"
+
+
+def pca_projection_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Apply the known PC-pair/time-PC-pair layout to an independent view.
+
+    A missing two-column label does not establish simulation timestamps.
+    Explicit time labels remain strict; three-column projections always
+    validate column zero as time, even if the header is mislabeled.
+    """
+    view = copy.deepcopy(data)
+    columns = view["columns"]
+    diagnostics = view["diagnostics"]
+    if len(columns) == 2 and diagnostics.get("axis_semantics_source") != "xaxis_label":
+        _xvg_axis_diagnostics(
+            diagnostics, columns, semantics="NON_TEMPORAL",
+            source="pca_projection_columns",
+        )
+        view["xlabel"], view["ylabel"] = "PC1", "PC2"
+    elif len(columns) >= 3:
+        _xvg_axis_diagnostics(
+            diagnostics, columns, semantics="TIME",
+            source="pca_projection_columns",
+        )
+    return view
+
+
 def read_xvg_text(text: str, *, source: Path) -> dict[str, Any]:
     """Parse already-read XVG content using the same numerical parser."""
     path = source
@@ -129,6 +188,7 @@ def read_xvg_text(text: str, *, source: Path) -> dict[str, Any]:
     }
     legends: dict[int, str] = {}
     xlabel, ylabel, title = "Time (ps)", "Value", path.stem
+    declared_xlabel = False
     for line_number, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
@@ -137,13 +197,16 @@ def read_xvg_text(text: str, *, source: Path) -> dict[str, Any]:
             legend = re.search(r"s(\d+)\s+legend\s+\"([^\"]+)\"", stripped)
             if legend:
                 legends[int(legend.group(1))] = legend.group(2)
-            for key, target in (("xaxis  label", "x"), ("yaxis  label", "y"), ("title", "title")):
-                if key in stripped:
-                    match = re.search(r'"([^\"]+)"', stripped)
-                    if match:
-                        if target == "x": xlabel = match.group(1)
-                        elif target == "y": ylabel = match.group(1)
-                        else: title = match.group(1)
+            match = re.match(r'@\s*(xaxis\s+label|yaxis\s+label|title)\s+"([^"]*)"', stripped)
+            if match:
+                key = match.group(1).split()[0]
+                if key == "xaxis":
+                    xlabel = match.group(2)
+                    declared_xlabel = bool(xlabel.strip())
+                elif key == "yaxis":
+                    ylabel = match.group(2)
+                else:
+                    title = match.group(2)
             continue
         if stripped.startswith(("#", "&")):
             continue
@@ -179,20 +242,12 @@ def read_xvg_text(text: str, *, source: Path) -> dict[str, Any]:
         raise ValueError(f"No numeric data in {path}")
     width = int(diagnostics["expected_columns"] or 0)
     columns = [[row[index] for row in rows] for index in range(width)]
-    times = columns[0] if columns else []
-    finite_times = all(math.isfinite(value) for value in times)
-    deltas = [times[index + 1] - times[index] for index in range(max(0, len(times) - 1))]
-    diagnostics["duplicate_timestamps"] = [
-        times[index] for index, delta in enumerate(deltas) if delta == 0
-    ]
-    if not finite_times:
-        diagnostics["time_axis_status"] = "NONFINITE_TIME_AXIS"
-    elif any(delta < 0 for delta in deltas):
-        diagnostics["time_axis_status"] = "NON_MONOTONIC_TIME_AXIS"
-    elif diagnostics["duplicate_timestamps"]:
-        diagnostics["time_axis_status"] = "DUPLICATE_TIMESTAMPS"
-    else:
-        diagnostics["time_axis_status"] = "STRICTLY_INCREASING"
+    _xvg_axis_diagnostics(
+        diagnostics, columns,
+        semantics=("TIME" if xvg_time_axis_label(xlabel) else "NON_TEMPORAL")
+        if declared_xlabel else "IMPLICIT_TIME",
+        source="xaxis_label" if declared_xlabel else "legacy_unlabelled_default",
+    )
     return {
         "columns": columns, "legends": legends, "xlabel": xlabel,
         "ylabel": ylabel, "title": title, "diagnostics": diagnostics,
@@ -747,7 +802,7 @@ def plot_pca_projection(path: Path, output_base: Path) -> list[Path]:
     import numpy as np
 
     _publication_style()
-    data = read_xvg(path)
+    data = pca_projection_data(read_xvg(path))
     columns = data["columns"]
     if len(columns) == 2:
         pc1, pc2 = (np.asarray(column, dtype=float) for column in columns)
@@ -786,7 +841,7 @@ def free_energy_landscape(
     import numpy as np
 
     _publication_style()
-    data = read_xvg(pc_xvg)
+    data = pca_projection_data(read_xvg(pc_xvg))
     columns = data["columns"]
     if len(columns) < 2:
         raise ValueError("PC projection requires PC1 and PC2 columns")
@@ -795,7 +850,7 @@ def free_energy_landscape(
         raise ValueError("MALFORMED_XVG_ROW or RAGGED_XVG_COLUMNS: FEL calculation is blocked")
     if diagnostics.get("nonfinite_values"):
         raise ValueError("NONFINITE_XVG_VALUE: FEL calculation is blocked")
-    if len(columns) >= 3 and diagnostics.get("time_axis_status") != "STRICTLY_INCREASING":
+    if diagnostics.get("time_axis_status") not in {"STRICTLY_INCREASING", "NOT_APPLICABLE"}:
         raise ValueError("NON_MONOTONIC_TIME_AXIS: FEL calculation is blocked")
     pair = columns[:2] if len(columns) == 2 else columns[1:3]
     x, y = (np.asarray(column) for column in pair)

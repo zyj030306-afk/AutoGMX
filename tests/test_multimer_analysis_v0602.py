@@ -776,3 +776,17 @@ def test_standalone_multimer_mode_reaches_index_and_preprocessor(
     )
     assert plan["multimer_mode"] is True
     assert plan["aggregate_fingerprint"] == contract.aggregate_fingerprint
+    assert plan["status"] == "preparation_only"
+    assert plan["trust_status"] == summary["trust_status"] == "LEGACY_UNVERIFIED"
+    assert Path(summary["analysis_plan"]).is_relative_to(tmp_path / "out" / "evidence")
+    assert not (tmp_path / "out" / "analysis_plan.json").exists()
+    assert plan["object_registry"]["aggregate_group"] == "Multimer_Aggregate"
+    assert plan["preprocessing_tasks"]
+    for role in ("geometry", "aligned"):
+        assert Path(plan["trajectory_roles"][role]["path"]).is_file()
+    assert (tmp_path / "out" / "processed" / "md_cluster.xtc").is_file()
+    assert (tmp_path / "out" / "processed" / "reference.gro").is_file()
+    assert (tmp_path / "out" / "index.ndx").is_file()
+    assert Path(summary["sampling_record"]).is_file()
+    assert not summary["cache_hit"] and not summary["report"]
+    assert not (tmp_path / "out" / "manifest" / ".publication.owner").exists()

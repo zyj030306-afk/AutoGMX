@@ -3,6 +3,7 @@
 import csv
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -149,18 +150,29 @@ def test_v0613_csv_and_alignment_exact_fixture(tmp_path):
 
 def test_real_adapter_uses_only_verified_registered_summary_metadata(tmp_path):
     from analysis.legacy_result_adapter import adapt_current_analysis
-    dataset, run, *_ = trusted(tmp_path)
+    dataset = _metric_dataset(tmp_path, "one", [_rmsd_spec()], trusted=False)
     summary = json.loads(dataset.summary_path.read_text(encoding="utf-8"))
     for outcome in summary["analysis_outcomes"]:
         for raw in outcome["outputs"]:
             trace = summary["provenance"][raw]
             trace.update(output=raw, status="produced",
                          outcome_id=f"{outcome['analysis']}:{outcome['target']}")
+    for name in ("fixture.tpr", "fixture.xtc"):
+        (dataset.output_dir / name).write_bytes((dataset.output_dir.name + name).encode())
+    from analysis.provenance import build_run_provenance
+    run = build_run_provenance(
+        root=dataset.output_dir, project_id="comparison-fixture", workflow_version="0.6.14",
+        analysis_version="0.6.14", tpr=Path("fixture.tpr"),
+        source_trajectory=Path("fixture.xtc"), analysis_trajectory=Path("fixture.xtc"),
+        system_atom_count=10, object_registry={}, execution_id="fixture-" + dataset.output_dir.name,
+    )
     draft = adapt_current_analysis(dataset.output_dir, standard=summary, provenance=run)
     snapshot = draft.freeze()
     assert snapshot.results[0].status is AnalysisStatus.SUCCESS
     assert "provenance" not in snapshot.results[0].details["figure_analysis"]
-    # Current summary may contain a decoy output, but cannot add a numerical source.
+    # Add the decoy only to the pre-publication summary.  The frozen numerical
+    # registry remains the original trusted result and cannot be redirected by
+    # this extra raw output.
     decoy = dataset.output_dir / "rmsd/decoy.xvg"
     decoy.write_text('0 999\n1 999\n', encoding="utf-8")
     summary["analysis_outcomes"].append(dict(analysis="rmsd", target="decoy",

@@ -111,7 +111,7 @@ def test_relocated_materialized_output_can_reuse_exact_analysis_checkpoint(tmp_p
     assert (resumed.external_command_launches, resumed.command_checkpoint_hits) == (0, 1)
 
 
-def test_publication_only_failure_reuses_completed_numerical_commands(tmp_path, monkeypatch):
+def test_first_publication_failure_preserves_checkpoints_but_refuses_pending_retry(tmp_path, monkeypatch):
     from analysis import standalone as sa
     from analysis.legacy_result_adapter import load_snapshot_or_legacy
     from workflow.runner import CommandResult
@@ -135,10 +135,15 @@ def test_publication_only_failure_reuses_completed_numerical_commands(tmp_path, 
     first_launches = runner.external_command_launches
     assert first_launches > 0
     assert list(runner.command_checkpoints.glob("*.json"))
-    sa.run_standalone_analysis(inputs, output, ["rmsf"], runner=runner, gmx=sys.executable, max_analysis_frames=0)
+    # A failed first publication leaves a durable pending marker.  A plain
+    # retry must not adopt that directory or fall back to its legacy summary;
+    # explicit recovery/adoption is required before another writer publishes.
+    with pytest.raises(ValueError, match="pending"):
+        sa.run_standalone_analysis(inputs, output, ["rmsf"], runner=runner,
+                                   gmx=sys.executable, max_analysis_frames=0)
     assert runner.external_command_launches == first_launches
-    assert runner.command_checkpoint_hits == first_launches
-    assert load_snapshot_or_legacy(output).status.value == "SUCCESS"
+    assert runner.command_checkpoint_hits == 0
+    assert load_snapshot_or_legacy(output).status.value != "SUCCESS"
 
 
 def test_persistent_inspection_reuses_relocated_source_with_large_exact_output_readonly(tmp_path):

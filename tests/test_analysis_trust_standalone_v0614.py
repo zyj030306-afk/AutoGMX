@@ -14,6 +14,7 @@ from analysis import standalone as sa
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
 from analysis.provenance import canonical_json, digest_json
 from analysis.standalone import _summary_output_paths
+from transaction_sampling import patch_unavailable_transaction_sampling, patch_unknown_planned_sampling
 
 
 _run_standalone_analysis = sa.run_standalone_analysis
@@ -161,6 +162,9 @@ def _resolved_test_capabilities():
 
 
 def _patch_coordinator(monkeypatch, *, report=True):
+    patch_unavailable_transaction_sampling(monkeypatch, sa)
+    patch_unknown_planned_sampling(monkeypatch, sa)
+
     def run_trust_fixture(*args, **kwargs):
         # This module exercises trust/report transactions with sentinel TPR/XTC
         # bytes. Sampling semantics are covered by the dedicated V14 tests, so
@@ -619,7 +623,7 @@ def test_trusted_cache_reuse_and_legacy_cache_are_distinct(tmp_path, monkeypatch
     assert not (legacy_root / "manifest" / "artifact_manifest.json").exists()
 
 
-def test_trusted_cache_relocates_after_role_hash_and_artifact_revalidation(
+def test_copied_schema2_cache_fails_closed_on_root_relocation(
     tmp_path, monkeypatch,
 ):
     original_summary = _run(tmp_path, monkeypatch)
@@ -637,26 +641,30 @@ def test_trusted_cache_relocates_after_role_hash_and_artifact_revalidation(
     moved_root = moved_project / "analysis"
     shutil.copytree(original_root, moved_root)
     moved_inputs = sa.discover_inputs([moved_tpr, moved_xtc, moved_gro])
+    preserved = {
+        path: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in [*moved_root.glob("manifest/history/**/*.json"),
+                     *moved_root.glob("analysis/**/*.xvg"),
+                     moved_root / "results/analysis_results.json"]
+    }
 
-    moved_summary = sa.run_standalone_analysis(
-        moved_inputs,
-        moved_root,
-        ["pca", "free_energy_landscape", "free_energy_basins"],
-        runner=_TrustRunner(),
-    )
-
-    assert moved_summary["cache_hit"] is True
-    assert moved_summary["trust_snapshot"]["result_set_digest"] == original_summary[
-        "trust_snapshot"
-    ]["result_set_digest"]
-    assert moved_summary["output_root"] == str(moved_root)
-    assert all(Path(path).is_file() for path in moved_summary["produced"])
-    assert all(
-        str(moved_project) in path
-        for path in moved_summary["input_locations"].values()
-    )
-    assert str(moved_tpr) == moved_summary["inputs"]["topology"]
-    assert str(moved_xtc) == moved_summary["inputs"]["trajectory"]
+    # Schema-2 publication markers bind the original absolute root. A copied
+    # cache must therefore stay INVALID and cannot be adopted as a cache hit;
+    # historical schema-1 relocation remains covered by the legacy fixtures.
+    moved_loaded = load_snapshot_or_legacy(moved_root)
+    assert moved_loaded.status.value == "INVALID"
+    assert moved_loaded.snapshot is None
+    with pytest.raises(ValueError, match="root mismatch|marker"):
+        sa.run_standalone_analysis(
+            moved_inputs,
+            moved_root,
+            ["pca", "free_energy_landscape", "free_energy_basins"],
+            runner=_TrustRunner(),
+        )
+    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest
+               for path, digest in preserved.items())
+    copied = json.loads((moved_root / "results/analysis_results.json").read_text(encoding="utf-8"))
+    assert copied["result_set_digest"] == original_summary["trust_snapshot"]["result_set_digest"]
 
 
 def test_v9_geometry_role_hash_change_forces_standalone_reanalysis(tmp_path, monkeypatch):

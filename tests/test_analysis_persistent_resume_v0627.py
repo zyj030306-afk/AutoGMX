@@ -457,6 +457,7 @@ def test_terminal_gui_handlers_persist_before_owner_release(tmp_path, monkeypatc
 
 def test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline(tmp_path, monkeypatch):
     from analysis import standalone as sa
+    from analysis.legacy_result_adapter import load_snapshot_or_legacy
 
     _patch_coordinator(monkeypatch)
     inputs, *_ = _project(tmp_path)
@@ -479,10 +480,24 @@ def test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline(tmp_pat
     assert first.external_command_launches > 0
     numerical = {Path(path): Path(path).read_bytes() for path in summary["produced"] if str(path).endswith(".xvg")}
     assert numerical
+    previous = load_snapshot_or_legacy(output)
+    assert previous.status.value == 'SUCCESS'
     artifacts = [Path(summary["plots"][0]), Path(summary["csv_files"][0]), Path(summary["report"]["html"])]
     assert [path.suffix for path in artifacts] == [".png", ".csv", ".html"]
+    derived_bytes = {path: path.read_bytes() for path in artifacts[:2]}
     for path in artifacts:
         path.unlink()
+    admission = sa._enter_standalone_report_rebuild
+    observed = []
+    def enter(transaction):
+        # Derived plot/CSV files are unregistered in this fixture. Check exact
+        # regeneration before entry; production verifies all registered records.
+        for path, content in derived_bytes.items():
+            assert content and path.read_bytes() == content
+        assert not artifacts[2].exists()
+        observed.append(transaction)
+        return admission(transaction)
+    monkeypatch.setattr(sa, '_enter_standalone_report_rebuild', enter)
     second = NumericalRunner(output / "logs", resume=True)
     resumed = sa.run_standalone_analysis(inputs, output, ["rmsf"], runner=second, max_analysis_frames=0)
     assert resumed["cache_hit"] is False
@@ -495,5 +510,13 @@ def test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline(tmp_pat
         assert [record["resumed"] for record in commands] == [False, True]
     assert all(path.read_bytes() == content for path, content in numerical.items())
     assert all(path.is_file() and path.stat().st_size for path in artifacts)
+    assert len(observed) == 1
+    loaded = load_snapshot_or_legacy(output)
+    assert loaded.status.value == 'SUCCESS'
+    assert loaded.snapshot.run_id == previous.snapshot.run_id
+    assert loaded.snapshot.execution_id != previous.snapshot.execution_id
+    assert resumed['trust_snapshot']['result_set_digest'] == loaded.snapshot.result_set_digest
+    assert [(item.key, item.status) for item in loaded.snapshot.results] == [
+        (item.key, item.status) for item in previous.snapshot.results]
     # No test writes occur after deletion: CSV is real export, PNG/report are
     # existing injected renderers invoked by the production coordinator.

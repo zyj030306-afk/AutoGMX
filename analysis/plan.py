@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Sequence
 
 from version import __version__
-from .artifact_manifest import _replace_with_retry
+from .artifact_manifest import _no_links, _replace_with_retry
 from .metric_pbc import resolve_metric_pbc_policy
 from .provenance import digest_json
+from .runtime_metadata import normalize_runtime_metadata
+from .metadata_references import compact_repeated_metadata
 from .sasa_surface import audit_sasa_surface
 from .selection_identity import build_selection_identity
 from .trajectory_roles import AnalysisTrajectoryRouter, METRIC_TRAJECTORY_ROLES
@@ -292,14 +296,14 @@ def build_realized_analysis_definition(
     *, planned: Mapping[str, Any],
     realized: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Combine a planned definition with observed execution evidence."""
+    """Combine observed evidence, normalizing only runtime path metadata."""
 
-    return {
+    return normalize_runtime_metadata({
         "schema_version": 1,
         "kind": "RealizedAnalysisDefinition",
         "planned_definition": dict(planned),
         "realized": dict(realized),
-    }
+    })
 
 
 def build_analysis_plan(
@@ -639,11 +643,21 @@ def build_analysis_plan(
 
 
 def write_analysis_plan(path: Path, plan: Mapping[str, Any]) -> Path:
+    path = Path(path).absolute()
+    _no_links(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(dict(plan), ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    compacted = compact_repeated_metadata(plan)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
     )
-    _replace_with_retry(temporary, path)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(compacted):
+                stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _no_links(path)
+        _replace_with_retry(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     return path

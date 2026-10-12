@@ -6,6 +6,7 @@ import os
 import re
 import math
 import json
+import hashlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -210,6 +211,12 @@ def _merge_sasa_validation_records(*records: Mapping[str, Any] | None) -> dict[s
     if not str(selected.get("message") or "").strip():
         selected["message"] = "SASA scientific validation status was aggregated"
     selected["allows_scientific_interpretation"] = worst == 1
+    # Severity chooses the primary failure, never the set of recorded checks.
+    for record in records:
+        if isinstance(record, Mapping):
+            for field in ("membership_validation", "geometry_validation", "component_whole_validation"):
+                if isinstance(record.get(field), Mapping):
+                    selected.setdefault(field, dict(record[field]))
     return selected
 
 
@@ -274,11 +281,15 @@ def _hbond_element_status(tpr: Path, index: Path) -> dict[str, str]:
         groups = read_index_atom_groups(index)
         result = {}
         for group, members in groups.items():
-            if not group.startswith('Ligand') or not members:
+            if not group.startswith('Ligand'):
                 continue
-            if min(members) < 1 or max(members) > topology.n_atoms:
+            if not members or min(members) < 1 or max(members) > topology.n_atoms:
+                result[group] = 'unknown-elements'
                 continue
-            values = {str(elements[i - 1]).upper() for i in members} if elements is not None else {''}
+            values = {
+                str(elements[i - 1]).strip().upper() if elements[i - 1] is not None else ''
+                for i in members
+            } if elements is not None else {''}
             result[group] = (
                 'unknown-elements' if '' in values
                 else 'no-candidates' if values <= {'C', 'H'}
@@ -1125,8 +1136,15 @@ def write_distance_selection_file(
     path: Path,
     receptor: str,
     ligand_groups: Sequence[str],
+    *,
+    runner: Any = None,
+    parents: Sequence[Path] = (),
 ) -> Path:
     """Write one named COM-distance selection per ligand."""
+    validate_output = getattr(runner, "validate_native_output", None)
+    register_input = getattr(runner, "register_native_input", None)
+    if callable(validate_output):
+        path = validate_output(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     receptor_group = _selection_group(receptor)
     lines = []
@@ -1137,7 +1155,11 @@ def write_distance_selection_file(
             f"{selection_name} com of group {receptor_group} "
             f"plus com of group {ligand_group};"
         )
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = "\n".join(lines) + "\n"
+    path.write_text(text, encoding="utf-8")
+    if callable(register_input):
+        register_input(path, parents=parents, role="distance_selection",
+                       expected_sha256=hashlib.sha256(text.replace("\n", os.linesep).encode("utf-8")).hexdigest())
     return path
 
 
@@ -2497,7 +2519,7 @@ def run_standard_analyses(
                 # does not feed an index group through stdin.
                 gyrate_args = [
                     gmx, "gyrate", "-s", str(tpr), "-f", str(fitted_xtc),
-                    "-sel", f'group "{group}"', "-o", str(out),
+                    "-n", str(index), "-sel", f'group "{group}"', "-o", str(out),
                 ]
                 if gyrate_pbc_flag:
                     gyrate_args.append(gyrate_pbc_flag)
@@ -2560,6 +2582,8 @@ def run_standard_analyses(
         hbond_dir = root / "hbond"
         hbond_dir.mkdir(parents=True, exist_ok=True)
         for ligand_group in ligand_groups:
+            element_check = element_status.get(ligand_group, 'unknown-elements')
+            known_no_candidates = element_check == 'no-candidates'
             label = ligand_label(ligand_group)
             out = hbond_dir / f"receptor_{label}_count.xvg"
             dist = hbond_dir / f"receptor_{label}_distance_distribution.xvg"
@@ -2573,6 +2597,12 @@ def run_standard_analyses(
                 reference="Backbone-fitted preprocessed trajectory",
                 metric="inter-group hydrogen bonds",
                 unit="mixed; see per-output metric",
+                parameters={
+                    "element_preflight": element_check,
+                    "element_preflight_scope": "explicit TPR elements; candidates do not establish donors/acceptors",
+                    "backend": hbond_backend,
+                    "backend_semantic_family": hbond_backend_family or "unresolved",
+                },
             )
             hbond_details = {
                 out: {
@@ -2591,7 +2621,7 @@ def run_standard_analyses(
                     "unit": "degrees",
                 },
             }
-            if element_status.get(ligand_group) == 'no-candidates':
+            if known_no_candidates:
                 record_outcome(
                     'hbond', f'receptor-{ligand_group}', 'not-applicable',
                     common_provenance=hbond_common,
@@ -2616,6 +2646,7 @@ def run_standard_analyses(
                 else hbond_geometry
             )
             hbond_parameters = {
+                **hbond_common["parameters"],
                 "backend": hbond_backend,
                 "backend_semantic_family": hbond_backend_family or "unresolved",
                 "gromacs_version": features.get("gromacs_version"),
@@ -2739,23 +2770,6 @@ def run_standard_analyses(
                     },
                 )
             else:
-                if _hbond_not_applicable(error) and element_status.get(ligand_group) not in {'unknown-elements', 'candidates'}:
-                    warnings.append(
-                        f"receptor-{ligand_group} hydrogen bonds not applicable: "
-                        "selected ligand group has no detectable donor or "
-                        "acceptor atoms"
-                    )
-                    record_outcome(
-                        "hbond",
-                        f"receptor-{ligand_group}",
-                        "not-applicable",
-                        common_provenance=hbond_common,
-                        reason=(
-                            "selected ligand group has no detectable "
-                            "hydrogen-bond donor or acceptor atoms"
-                        ),
-                    )
-                    continue
                 # Only a modern-selection failure may be retried with a
                 # separately probed hbond-legacy command.  A 2020.x legacy
                 # gmx hbond failure is not silently reinterpreted as another
@@ -2884,20 +2898,6 @@ def run_standard_analyses(
                 else:
                     concise_new = _concise_error(error)
                     concise_legacy = _concise_error(legacy_error)
-                    if _hbond_not_applicable(legacy_error):
-                        warnings.append(
-                            f"receptor-{ligand_group} hydrogen bonds not applicable: "
-                            "selected ligand group has no detectable donor or acceptor atoms"
-                        )
-                        record_outcome(
-                            "hbond", f"receptor-{ligand_group}", "not-applicable",
-                            common_provenance=hbond_common,
-                            reason=(
-                                "selected ligand group has no detectable "
-                                "hydrogen-bond donor or acceptor atoms"
-                            ),
-                        )
-                        continue
                     warnings.append(
                         f"receptor-{ligand_group} hydrogen bonds failed: "
                         f"selection={concise_new}; legacy={concise_legacy}"
@@ -2906,7 +2906,15 @@ def run_standard_analyses(
                         "hbond",
                         f"receptor-{ligand_group}",
                         "failed",
-                        common_provenance=hbond_common,
+                        common_provenance={**hbond_common, "parameters": {
+                            **hbond_parameters,
+                            "initial_backend": hbond_backend,
+                            "initial_failure_reason": concise_new,
+                            "fallback_backend": "hbond-legacy",
+                            "fallback_failure_reason": concise_legacy,
+                            "semantic_fallback": True,
+                            "fallback_result": "failed",
+                        }},
                         reason=(
                             f"selection implementation: {concise_new}; "
                             f"legacy implementation: {concise_legacy}"
@@ -2972,6 +2980,8 @@ def run_standard_analyses(
                 distance_dir / "receptor_ligand_distance.sel",
                 receptor,
                 ligand_groups,
+                runner=runner,
+                parents=[tpr, index],
             )
             batch_output = distance_dir / "receptor_ligands_com_distance.xvg"
             targets = [
@@ -3428,10 +3438,12 @@ def run_standard_analyses(
                     "output_atom_count": len(sasa_index_groups.get(output_group) or ()),
                 }
             )
+            sasa_checks = {"membership_validation": dict(membership)}
             component_whole = None
             if isolated:
                 component_whole_result = component_whole_results[output_group]
                 component_whole = component_whole_result.to_dict()
+                sasa_checks["component_whole_validation"] = component_whole
                 if component_whole_result.status is not AnalysisStatus.SUCCESS:
                     membership = {
                         "status": "INVALID", "code": component_whole_result.code,
@@ -3579,11 +3591,15 @@ def run_standard_analyses(
                 }),
             })
             prevalidated_sasa_geometry = None
+            if isolated and component_whole is not None:
+                provenance["scientific_validation"] = {**component_whole, **sasa_checks}
             if not isolated:
                 geometry_validation = validate_scientific_evidence(
                     "sasa_geometry", provenance,
                     runtime_context=validation_runtime,
                 )
+                sasa_checks["geometry_validation"] = geometry_validation.to_dict()
+                provenance["scientific_validation"] = {**geometry_validation.to_dict(), **sasa_checks}
                 prevalidated_sasa_geometry = make_sasa_prevalidated_geometry(
                     provenance, geometry_validation,
                     runtime_context=validation_runtime,
@@ -3596,10 +3612,15 @@ def run_standard_analyses(
                     }
             if membership.get("status") != "VALID":
                 reason = str(membership.get("code") or "SASA_SURFACE_UNAVAILABLE")
-                provenance["scientific_validation"] = {
+                membership_validation = {
                     "status": "INVALID", "code": reason,
                     "message": str(membership.get("reason") or reason),
+                    **sasa_checks,
                 }
+                provenance["scientific_validation"] = _merge_sasa_validation_records(
+                    provenance.get("scientific_validation") or membership_validation,
+                    membership_validation,
+                )
                 record_outcome(
                     "sasa", target, "invalid", common_provenance=provenance,
                     reason=reason,
@@ -3647,7 +3668,7 @@ def run_standard_analyses(
                         "surface/output selections and SASA artifact are valid"
                     ),
                 }
-                provenance["scientific_validation"] = validation
+                provenance["scientific_validation"] = {**validation, **sasa_checks}
                 record_outcome(
                     "sasa", target, "produced", output_paths=[out],
                     common_provenance=provenance,
@@ -3812,7 +3833,7 @@ def run_standard_analyses(
             ("pressure", "Pressure", "bar"),
             ("density", "Density", "kg/m^3"),
             ("potential_energy", "Potential", "kJ/mol"),
-            ("total_energy", "Total Energy", "kJ/mol"),
+            ("total_energy", "Total-Energy", "kJ/mol"),
             ("kinetic_energy", "Kinetic-En.", "kJ/mol"),
             ("volume", "Volume", "nm^3"),
             ("conserved_energy", "Conserved-En.", "kJ/mol"),

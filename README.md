@@ -2,24 +2,68 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前源码版本为 **0.6.28**（数据集绑定审计与外部科学输入来源 V17.2.1）。增加来源冻结、派生轨迹链路和发布前检查，继续支持外部 TPR/XTC/GRO/EDR/NDX；保留 v0.6.27 的单帧保护、滚轮保护与跨会话续分析。详见[更新说明索引](docs/updates/README.md)。本轮未生成发行包；真实 Windows/GROMACS runtime validation 仍需用户执行。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> 当前源码版本为 **0.6.34**（未发行候选）。截至 2026-10-10 Task 2 文档快照，I1 列表索引别名保护修复已获 Task 1 独立规格 PASS / 质量 APPROVED（0 Critical、0 Important、3 Minor），**最终整合复审待完成**；后续独立结论见本机 `D:\autogmx\tmp\sdd\2026-10-10-i1-pointer-protection\final-integration-review.md`。新 RED 01：53 failed / 16 passed / 19 deselected / 11.80 s（含一项后来修正的控制测试断言）；RED 02：52 failed / 17 passed / 19 deselected / 10.26 s；二者 exit 1、无 warnings/skips/xfails。新 focused：119 passed / 20.03 s / exit 0，无 warnings/skips/xfails；17 文件 covering：524 passed / 3 Windows symlink 权限 skips / 157 未抑制 XTCReader warnings / 585.92 s / exit 0，无 failures/xfails/subtests。三项 Minor 是 reader 清理告警、独立日志的 172 TPR CRITICAL 加 1 netCDF4 warning、4 条 Git LF-to-CRLF 提示，继续单独跟踪；M1 fixture/JUnit 债务未豁免。此前独立复审的 **I2–I6 ADDRESSED / I1 NOT ADDRESSED（5/6）**与别名诊断 1 failed / 0.83 s / exit 1 保留为修复前历史。既有 v0.6.33 UU 仍为 45 项：27 SUCCESS / 12 SUSPECT / 4 INVALID / 2 BLOCKED，18 项解释抑制；科学数值、身份及 digest 未变。旧 43 项派生校验、52 页 PDF 视觉 PASS、97-pass 定向和 556-pass 覆盖均为本次 I1 修复前证据；本次仅重核原文件/PDF 哈希，没有重新渲染。原全量 4722 passed / 2 failed / 46 skipped / 2 xfailed / 220 warnings / 12 subtests / 1986.97 s、旧 533 passed / 3 skipped / 162 warnings / 923.85 s、fixture-only 的 5 passed / 1 warning / 7.08 s 和 121 passed / 13 warnings / 21.89 s、版本/打包契约 186 passed / 7 skipped / 118.71 s 均保留且不相加，不宣称 all-full GREEN。只读版本检查仍为 0.6.34；29 份历史说明与五处 live 身份不变。未提交、打包、推送或执行新的 UU/GROMACS/Linux/HPC/远程 GUI 运行；源码闭合与部署验证分开。详见[更新说明索引](docs/updates/README.md)、[本版记录](docs/updates/v0.6.34.md)及[I1 设计](docs/updates/2026-10-10-i1-list-pointer-protection-design.md)和[计划](docs/updates/2026-10-10-i1-list-pointer-protection-plan.md)。
 
 ## Release version synchronization
 
 正式发行前先准备匹配的发布记录，再按以下顺序执行：
 
 ```text
-python packaging/versioning.py set 0.6.28
+python packaging/versioning.py set 0.6.34
 python packaging/versioning.py check
-python packaging/build_release_archives.py --source-only
-python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.28 --release-version 0.6.28
+python packaging/build_release_archives.py --source-only --output-dir D:\autogmx\releases\v0.6.34
+python packaging/build_server_release.py --linux-only --output-dir D:\autogmx\releases\v0.6.34 --release-version 0.6.34
 ```
+
+版本契约测试仍检查通用 `dist/v0.6.34` 命令文本；本机实际生成请使用上面的 `D:\autogmx\releases` 路径，避免把新归档写回 C:。本次未执行打包命令。
+`python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.34 --release-version 0.6.34`
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。
 
-Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.28` 传入，包装器会原样交给 Python 发行入口。以上是发行操作示例，并非本轮已运行的命令。本版源码 ZIP、Linux TAR.GZ、Windows EXE/成对归档均未构建；归档文件数、清单和校验和只能在实际构建后记录。
+Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.34` 传入，包装器会原样交给 Python 发行入口。源码测试、源码 ZIP、Linux TAR.GZ 和真实远程复测分别记录，不互相替代。
 
-## 0.6.28 Dataset Binding / External Input Provenance V17.2.1（当前源码）
+## 0.6.34 Analysis Narrative, Metadata and Diagnostics Closure（Task 2 快照：待最终整合复审，未发行）
+
+- 报告正文从冻结 canonical statistics 与来源绑定元数据生成中文解读；RMSD 保留真实持续漂移限制，PCA 保留 LOW、实际 cosine content 诊断和阻断依赖。非时间/n=1 不添加时间统计或稳定性断言；成功但无一维统计的矩阵/动画只展示冻结证据。
+- PDF 支持无 PNG 的可读正文；GUI 保留现有报告入口，新增失败详情完整流转。SASA 无效证据保留，无法读取 TPR 元素继续视为未知，现代氢键回退保持 SUSPECT。
+- I1 修复按成功遍历记录真实保护路径，保留已接受的列表/tuple 索引别名、Mapping `01`/`1` 区别与引用身份；69 个新增案例在 focused/covering 中通过，Task 1 独立接受。非 JSON 值与错误引用继续严格拒绝。大型流式 JSON 降低峰值内存，但实测更慢；重复样例存储节省 33.3%，不宣称普遍提速。
+- [本版记录](docs/updates/v0.6.34.md)分别列出源码批次、既有 UU 派生渲染与未执行的新远端运行；设计和计划见[索引](docs/updates/README.md)。
+
+## 0.6.33 P0 Stop/Checkpoint and Publication Transaction Closure（历史版本）
+
+- stop/checkpoint 状态机在 dispatcher 完成后判定终态，publication transaction 对关键输出覆盖失败回滚；保持 fail closed 与历史证据。
+- 动画结果只登记当前生成器确认的非空输出；非时间数据不携带 ACF/ESS/CI；重复大型科学元数据使用带 SHA-256 的 canonical reference，读者遇到引用损坏即拒绝。
+- 验证批次与限制见[本版记录](docs/updates/v0.6.33.md)；源码通过不等于真实 GROMACS/Linux/HPC、远程 GUI 或科学 runtime 通过。
+
+## 0.6.32 PCA/XVG Axis Semantics Closure（历史版本）
+
+- 解析、报告、数值 validator 共享 TIME / NON_TEMPORAL / IMPLICIT_TIME 语义；空间坐标与索引不误报时间倒退。
+- 无标签两列 PCA 不生成时间；三列严格校验时间。NaN/Inf、参差列、错误行、低置信度与依赖阻断保留；原始数值、采样、拟合和 PBC 不变。
+- 本地源码验证与 v0.6.31 远程证据分开记录。已发布的 v0.6.31 源码和 Linux 包保持不变；本版尚未打包、上传或远程运行。
+- 详见[本版记录](docs/updates/v0.6.32.md)与[验证报告](docs/updates/PCA_XVG_AXIS_V0632_REPORT.md)。
+
+## 0.6.31 Analysis Publication Closure（历史版本）
+
+- 当版修复后全量：4191 通过、0 失败、34 跳过、2 个预期失败。首次全量发现的安全停止竞态已于 2026-10-03 经批准修复；失败历史保留，源码 ZIP / Linux TAR.GZ 已生成并核验。随后真实远程完成，见[审计](docs/updates/REMOTE_ANALYSIS_V0631_RETEST_20261003.md)。
+- 显式元数据边界只将文本 PathLike 转为原路径字符串；未知对象、非字符串键、集合、bytes 和非有限数继续拒绝，冻结结果与全局 writer 不放宽。
+- realized definition、最终 plan/summary、manifest、mirror 和 cache 的异常覆盖发布回滚，数值命令检查点保留；GUI 失败写入 `logs/analysis_traceback.log`。
+- modern gyrate 传入本次 `index.ndx`；总能量按 EDR 名称 `Total-Energy` 提取，不硬编码菜单序号、不拼接替代值。轨迹采样、PBC、SASA 和 P450 科学参数不变。
+- 流式停止在已退出子进程的 dispatcher 完成后再判定 checkpoint 与终态；缺失、空和不可读 checkpoint 仍拒绝，信号失败/安全等待超时不自动 force。
+- 详见[本版记录](docs/updates/v0.6.31.md)及[验证报告](docs/updates/ANALYSIS_PUBLICATION_V0631_REPORT.md)。SASA/PCA/DCCM/动画的剩余真实问题仍单列。
+
+## 0.6.30 Windows Report Metadata Serialization（历史版本）
+
+- 报告发布前递归将 PathLike 元数据规范化为字符串，避免 WindowsPath 在最后阶段阻断 MD/HTML/PDF 报告；冻结结果仍由严格 JSON 合约校验。
+- 新增 WindowsPath 回归测试；分析命令、轨迹采样、PBC/SASA、P450/heme 和科学数值实现不变。
+- 详见[本版记录](docs/updates/v0.6.30.md)。
+
+## 0.6.29 Native Analysis Input Admission（历史版本）
+
+- 距离 `.sel` 和能力探测 JSON 在可信生成/缓存校验处显式登记，登记比对预期或实际解析的精确字节；不按扩展名自动接纳外来文件。
+- 执行与续分析都独立校验 `-sf`；保持拓扑/索引父来源、当前运行目录范围和文件变化拒绝。数值命令参数、PBC/SASA/采样和 P450 参数不变。
+- 详见[本版记录](docs/updates/v0.6.29.md)及[验证报告](docs/updates/NATIVE_INPUT_ADMISSION_V0629_REPORT.md)。旧失败日志、输入与检查点保留，MD 参数审核与新模拟另行确认。
+
+## 0.6.28 Dataset Binding / External Input Provenance V17.2.1（历史版本）
 
 - 三个同名数据集的 GUI→输入→计划→首条源命令追踪仍绑定 WT，错绑问题未复现；保留 dataset-ID 选择模型，仅增加诊断与断言。
 - 来源允许位于输出目录之外，派生产物仍严格限制在当前运行目录；输入变化、错绑、缺失和外来轨迹停止发布可信结果。RunProvenance schema 3 增加 EDR/用户 NDX，继续读取 schemas 1/2。
@@ -102,7 +146,7 @@ Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时�
 
 ## 0.6.12 历史章节：无体相盐
 
-0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。当前源码版本为 v0.6.28；平台发行状态以 [更新索引](docs/updates/README.md) 中本版实测记录为准。
+0.6.12 的无体相盐语义与发行记录保留在 [0.6.12 发布记录](docs/updates/v0.6.12.md)；0.6.13 双平台归档同样是历史记录。该历史阶段记录曾以 v0.6.28 为当前版本；当前版本见文档顶部及[更新索引](docs/updates/README.md)。
 
 ## 0.6.11 实时 MD 进度刷新
 

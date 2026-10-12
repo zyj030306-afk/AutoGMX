@@ -100,7 +100,7 @@ row['statistical_basis'] = basis
 
 ## Task 2: Readable PDF and GUI report-path contract
 
-**Files:** Modify `analysis/scientific_report.py::_write_pdf`; create `tests/test_analysis_report_pdf_v0634.py`; inspect/test the current `app/gui/main_window.py` report completion/open path without redesigning it.
+**Files:** Modify `analysis/scientific_report.py::_write_pdf` and its output payload; add only the required readable-PDF publication guards in `analysis/pipeline.py` and `analysis/standalone.py`; create `tests/test_analysis_report_pdf_v0634.py`; inspect/test the current `app/gui/main_window.py` report completion/open path without redesigning it.
 
 **Interfaces:** Consumes Task 1's aligned records/analyses; preserves `_write_pdf(report_path, records, analyses, summary, big_thesis=None) -> str | None` and `generate_scientific_report`'s existing report payload keys.
 
@@ -141,12 +141,14 @@ sections = [('图注', analysis.get('caption', '')),
 
 Check actual required glyphs in the selected font rather than family-name existence alone. On font failure return an explicit warning through the existing warning channel; preserve old PDF bytes on an unsuccessful write and do not expose a stale PDF as the current output. Keep same-directory temp/fsync/replace behavior. Do not change global plotting style for unrelated figures.
 
+Execution ruling: `PUBLICATION_CONTROL_PATHS` requires PDF. Keep this contract fail-closed: full publication must require this render's newly successful readable PDF, not merely any pre-existing file at its path. Direct MD/HTML generation can return its paths and a font warning, but the standalone/pipeline transaction must reject/roll back an incomplete bundle. Do not silently make PDF optional or publish an unreadable diagnostic substitute. A Linux/HPC installation without an appropriate CJK font has an explicit deployment limitation.
+
 - [ ] **Step 4: Run Task 2 GREEN plus Task 1 and existing report/publication boundary tests.**
 - [ ] **Step 5: Save diff/report and pass task review.**
 
 ## Task 3: Lossless repeated metadata and compatible bounded JSON I/O
 
-**Files:** Modify `analysis/metadata_references.py`, `analysis/provenance.py`, `analysis/artifact_manifest.py`, `analysis/plan.py`; audit/change only required reader and normalization boundaries in `analysis/pipeline.py` and `analysis/standalone.py`; create `tests/test_analysis_large_metadata_v0634.py` and `tests/test_analysis_streaming_json_v0634.py`.
+**Files:** Modify `analysis/metadata_references.py`, `analysis/provenance.py`, `analysis/artifact_manifest.py`, `analysis/plan.py`; audit/change only required reader and normalization boundaries in `analysis/pipeline.py`, `analysis/standalone.py`, `analysis/runtime_metadata.py` and `analysis/comparison.py`; create `tests/test_analysis_large_metadata_v0634.py` and `tests/test_analysis_streaming_json_v0634.py`.
 
 **Interfaces:** Preserve `canonical_json(value) -> str`, `digest_json(value) -> str`, `atomic_write_json(path, value)`, `compact_repeated_metadata(payload, *, keys, min_bytes=8192)`, and existing reference schema 1. If needed introduce `iter_canonical_json(value) -> Iterator[str]` and consume it only at strict writer/digest boundaries; declare its validation/encoding semantics in its docstring.
 
@@ -157,8 +159,8 @@ def test_parent_child_compaction_round_trip():
     from analysis.metadata_references import compact_repeated_metadata, resolve_metadata_references
     leaf = {'frames': list(range(5000)), 'status': 'VALID'}
     roles = {'sasa_spatial_definition': leaf}
-    payload = {'trajectory_roles': roles, 'realized': {'trajectory_roles': roles},
-               'spatial_analysis': {'sasa_spatial_definition': leaf}}
+    payload = {'spatial_analysis': {'sasa_spatial_definition': leaf},
+               'trajectory_roles': roles, 'realized': {'trajectory_roles': roles}}
     stored = compact_repeated_metadata(payload, keys=('trajectory_roles', 'sasa_spatial_definition'))
     assert resolve_metadata_references(stored, stored) == payload
 
@@ -179,6 +181,8 @@ Cover local namespaces, escaped pointers, repeated parent/different parents, exi
 - [ ] **Step 3: Make reference ownership non-overlapping and digest-safe.**
 
 Only exact repeated mappings at `ligand_image_definition`, `trajectory_roles`, `spatial_analysis`, `sasa_spatial_definition`, `metric_definitions` and canonical UTF-8 size >=8192 are candidates. Protect canonical subtrees and targets from descendant rewrite or ancestor removal. Memoize exact repeated object/digest work only within one immutable serialization operation; never a persistent identity-only cache over mutable payloads. Verify expanded equality and expanded scientific digests. Preserve all unique and frame-level evidence.
+
+Reader audit targets are concrete: standalone `_load_complete_analysis_cache` accesses `trajectory_roles`; pipeline's summary validation recomputes the realized-definition digest and inspects role records; comparison `discover_metric_sources` currently expands the whole summary just to supplement per-output provenance. Resolve referenced definitions before these accesses/digest checks, but do not add full-summary expansion at identity-only readers. Normalization currently copies repeated values before compaction; remove redundant copying only with an operation-local, validated mechanism and measured evidence.
 
 - [ ] **Step 4: Implement and benchmark bounded canonical I/O without changing bytes.**
 

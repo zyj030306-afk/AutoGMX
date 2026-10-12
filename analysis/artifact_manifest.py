@@ -17,7 +17,8 @@ import json
 import time
 
 from analysis.provenance import (
-    RunProvenance, canonical_json, digest_json, hash_file_sha256, normalize_relative_path,
+    RunProvenance, canonical_json, digest_json, hash_file_sha256, iter_canonical_json,
+    normalize_relative_path,
 )
 from analysis.result_model import AnalysisResult, AnalysisStatus, freeze_json, thaw_json
 
@@ -186,10 +187,15 @@ class ArtifactManifest:
     # treating publication-control artifacts as numerical results.
     result_set_digest: str
     artifacts: tuple[ArtifactRecord, ...]
+    publication_transaction_id: str | None = None
 
     def __post_init__(self):
-        if type(self.schema_version) is not int or self.schema_version != 1:
+        if type(self.schema_version) is not int or self.schema_version not in (1, 2):
             raise ValueError('Unsupported artifact manifest schema version')
+        if self.schema_version == 2:
+            _digest(self.publication_transaction_id, 'publication_transaction_id')
+        elif self.publication_transaction_id is not None:
+            raise ValueError('Schema 1 cannot carry a publication transaction identity')
         if type(self.revision) is not int or self.revision < 1:
             raise ValueError('revision must be a positive integer')
         _execution_id(self.execution_id)
@@ -218,11 +224,15 @@ class ArtifactManifest:
     def to_dict(self):
         value = {field.name: getattr(self, field.name) for field in fields(self) if field.name != 'artifacts'}
         value['artifacts'] = [record.to_dict() for record in self.artifacts]
+        if self.schema_version == 1:
+            value.pop('publication_transaction_id')
         return value
 
     @classmethod
     def from_dict(cls, value):
         data = dict(value)
+        if data.get('schema_version') == 1 and 'publication_transaction_id' in data:
+            raise ValueError('Schema 1 forbids publication_transaction_id')
         data['artifacts'] = tuple(ArtifactRecord.from_dict(record) for record in data['artifacts'])
         return cls(**data)
 
@@ -280,14 +290,30 @@ def atomic_write_json(path, value):
     An exception before os.replace leaves the old file untouched. Filesystem
     power-loss durability is platform dependent; this is process atomicity.
     """
-    atomic_write_bytes(path, canonical_json(value).encode('utf-8'))
+    path = Path(path).absolute()
+    _no_links(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            for chunk in iter_canonical_json(value):
+                stream.write(chunk.encode('utf-8'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        _no_links(path)
+        _replace_with_retry(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _immutable_json(path, value):
     # Exclusive creation never modifies an earlier revision. A failed write may
     # leave an uncommitted file; the next publication reserves a fresh revision.
     with path.open('xb') as stream:
-        stream.write(canonical_json(value).encode('utf-8'))
+        for chunk in iter_canonical_json(value):
+            stream.write(chunk.encode('utf-8'))
         stream.flush()
         os.fsync(stream.fileno())
 
@@ -319,52 +345,15 @@ class ArtifactManifestWriter:
         self._records[key] = record
         return record
 
-    def finalize(self, *, results=(), publication_state='analysis_complete', allow_new_execution=False):
-        results = tuple(results)
-        # Publishing the current manifest and writing the required results
-        # mirror are one logical operation.  The lower-level API is used by
-        # callers outside standalone.py, so it must provide the same
-        # cross-file rollback guarantee as the coordinator.
-        current_paths = (
-            _safe_path(self.root, 'manifest/run_manifest.json'),
-            _safe_path(self.root, 'manifest/artifact_manifest.json'),
-            _safe_path(self.root, 'results/analysis_results.json'),
-        )
-        prior_bytes = {path: path.read_bytes() for path in current_paths if path.is_file()}
-        try:
-            manifest = publish_manifest_revision(
-                self.root, self.provenance, tuple(self._records.values()),
-                results=results, publication_state=publication_state,
-                allow_new_execution=allow_new_execution,
-            )
-            from .result_registry import FrozenAnalysisResultRegistry, write_frozen_registry
-            copied = tuple(
-                item if isinstance(item, AnalysisResult) else AnalysisResult.from_dict(item)
-                for item in results
-            )
-            ordered = tuple(sorted(copied, key=lambda item: item.key))
-            payload = {
-                'schema_version': 1, 'run_id': self.provenance.run_id,
-                'execution_id': self.provenance.execution_id,
-                'results': [item.to_dict() for item in ordered],
-            }
-            snapshot = FrozenAnalysisResultRegistry(
-                1, self.provenance.run_id, self.provenance.execution_id,
-                digest_json(payload), ordered,
-            )
-            write_frozen_registry(self.root / 'results' / 'analysis_results.json', snapshot)
-            return manifest
-        except Exception:
-            for path in current_paths:
-                if path in prior_bytes:
-                    if not path.is_file() or path.read_bytes() != prior_bytes[path]:
-                        atomic_write_bytes(path, prior_bytes[path])
-                elif path.is_file():
-                    path.unlink()
-            raise
+    def finalize(self, *, results=(), publication_state='analysis_complete', allow_new_execution=False,
+                 transaction=None):
+        return publish_manifest_revision(self.root, self.provenance, tuple(self._records.values()),
+            results=results, publication_state=publication_state,
+            allow_new_execution=allow_new_execution, transaction=transaction)
 
 
-def publish_manifest_revision(root, provenance, artifacts, *, results=(), publication_state='analysis_complete', allow_new_execution=False):
+def publish_manifest_revision(root, provenance, artifacts, *, results=(), publication_state='analysis_complete',
+                              allow_new_execution=False, transaction=None):
     """Publish a revision; failures keep the prior current commit authoritative.
 
     results is a sequence of AnalysisResult instances or their to_dict payloads.
@@ -388,25 +377,66 @@ def publish_manifest_revision(root, provenance, artifacts, *, results=(), public
         _, size, digest = _file(root, record.relative_path)
         if size != record.size or digest != record.sha256:
             raise ValueError(f'Artifact changed since registration: {record.relative_path}')
+    from .publication_transaction import PublicationTransaction, _assert_active, _diagnostic
+    if transaction is None:
+        with PublicationTransaction(root, provenance) as owned:
+            manifest = publish_manifest_revision(root, provenance, artifacts, results=result_payloads,
+                publication_state=publication_state, allow_new_execution=allow_new_execution,
+                transaction=owned)
+            owned.commit()
+            return manifest
+    marker = _assert_active(root, transaction)
+    if (marker['run_id'], marker['execution_id']) != (provenance.run_id, provenance.execution_id):
+        raise ValueError('Publication transaction provenance lineage mismatch')
     directory = _safe_path(root, 'manifest')
     directory.mkdir(exist_ok=True)
     lock = _safe_path(root, 'manifest/.publish.lock')
     descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    cleanup_attempted = False
+
+    def cleanup_lock(primary=None):
+        try:
+            lock.unlink()
+        except BaseException as secondary:
+            if primary is None:
+                raise
+            # Keep the exact publication failure, including interruption
+            # types and traceback. Cleanup context is best effort only.
+            try:
+                _diagnostic(primary, f'Publication lock cleanup failed: {secondary}')
+            except BaseException:
+                pass
+
     try:
         os.close(descriptor)
-        return _publish_locked(root, directory, provenance, artifacts, result_payloads, publication_state,
-                               allow_new_execution=allow_new_execution)
-    finally:
-        lock.unlink()
+        cleanup_attempted = True
+        try:
+            result = _publish_locked(root, directory, provenance, artifacts, result_payloads, publication_state,
+                                     allow_new_execution=allow_new_execution, transaction=transaction)
+        except BaseException as primary:
+            cleanup_lock(primary)
+            raise
+        # A completed publication still has to release its nested lock. Let
+        # this cleanup error reach the transaction, which rolls back and
+        # leaves the reader fail-closed when this is the first publish.
+        cleanup_lock()
+        return result
+    except BaseException as primary:
+        if not cleanup_attempted:
+            cleanup_lock(primary)
+        raise
 
 
-def _publish_locked(root, directory, provenance, artifacts, results, state, *, allow_new_execution=False):
+def _publish_locked(root, directory, provenance, artifacts, results, state, *, allow_new_execution=False,
+                    transaction):
     current = _safe_path(root, 'manifest/artifact_manifest.json')
     previous_digest = None
     revision = 1
     history = _safe_path(root, f'manifest/history/{provenance.execution_id}')
     if current.exists():
-        previous = ArtifactManifest.from_dict(json.loads(current.read_text(encoding='utf-8')))
+        from .result_registry import _unique_object, _reject_constant
+        previous = ArtifactManifest.from_dict(json.loads(current.read_text(encoding='utf-8'),
+            object_pairs_hook=_unique_object, parse_constant=_reject_constant))
         if not allow_new_execution:
             _lineage(previous, provenance)
         previous_digest = hash_file_sha256(current)
@@ -449,13 +479,13 @@ def _publish_locked(root, directory, provenance, artifacts, results, state, *, a
     results_payload = dict(numerical_payload, result_set_digest=result_set_digest)
     # Validate the complete record before writing any immutable snapshots.
     manifest = ArtifactManifest(
-        schema_version=1, run_id=provenance.run_id, execution_id=provenance.execution_id,
+        schema_version=2, run_id=provenance.run_id, execution_id=provenance.execution_id,
         revision=revision, previous_manifest_sha256=previous_digest, publication_state=state,
         run_manifest_relative_path=normalize_relative_path(root, run_path),
         run_manifest_sha256=digest_json(run_payload),
         results_relative_path=normalize_relative_path(root, results_path),
         results_sha256=digest_json(results_payload), result_set_digest=result_set_digest,
-        artifacts=artifacts,
+        artifacts=artifacts, publication_transaction_id=transaction.transaction_id,
     )
     _immutable_json(run_path, run_payload)
     _immutable_json(results_path, results_payload)
@@ -463,4 +493,9 @@ def _publish_locked(root, directory, provenance, artifacts, results, state, *, a
     atomic_write_json(_safe_path(root, 'manifest/run_manifest.json'), run_payload)
     # The only authoritative commit point; always last.
     atomic_write_json(current, manifest.to_dict())
+    from .result_registry import FrozenAnalysisResultRegistry, write_frozen_registry
+    copied = tuple(AnalysisResult.from_dict(item) for item in ordered_results)
+    snapshot = FrozenAnalysisResultRegistry(1, provenance.run_id, provenance.execution_id,
+        result_set_digest, copied)
+    write_frozen_registry(_safe_path(root, 'results/analysis_results.json'), snapshot)
     return manifest

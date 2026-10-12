@@ -20,6 +20,7 @@ from analysis.artifact_manifest import (
     atomic_write_bytes, atomic_write_json, publish_manifest_revision,
 )
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
+from analysis.publication_transaction import _diagnostic
 from analysis.provenance import RunProvenance, canonical_json, digest_json
 from analysis.report_consistency import (
     ReportRenderTrace, RenderedResult, validate_report_consistency,
@@ -2144,107 +2145,91 @@ def report(config: Mapping[str, Any]) -> tuple[Path, Path]:
         return outputs
     solvent_report = root / "reports" / "solvent_selection_report.md"
     append_gromacs_command_evidence(solvent_report, root / "logs" / "commands.log")
-    _set_workflow_nodes(root, ["report"], "running", "Generating scientific report")
-    before = {path: path.read_bytes() for path in checkpoint_outputs if path.is_file()}
     consistency = None
     try:
-        with _publication_transaction(analysis_root):
-            generated_outputs = generate_report(root, config, result_snapshot=snapshot)
-            final = _read_report_trace(trace_path)
-            detailed = _read_report_trace(detailed_trace)
-            consistency = validate_report_consistency(final, detailed, current_execution=True)
-            if any(getattr(final, k) != v or getattr(detailed, k) != v for k, v in identity.items()):
-                consistency = ReportConsistencyReport("FAIL", consistency.numeric_comparison_performed,
-                    (*consistency.issues, ConsistencyIssue("SNAPSHOT_IDENTITY_MISMATCH", "Trace differs from current snapshot")))
-            expected_final = {result.key: RenderedResult(
-                result.key, result.status,
-                result.statistics if result.allows_scientific_interpretation else {},
-                result.sampling, result.warnings, result.artifacts,
-                result.allows_scientific_interpretation,
-            ) for result in snapshot.results}
-            if {item.result_key: item for item in final.rendered_results} != expected_final:
-                consistency = ReportConsistencyReport("FAIL", consistency.numeric_comparison_performed,
-                    (*consistency.issues, ConsistencyIssue("SNAPSHOT_RESULT_MISMATCH", "Final trace fields differ from frozen results")))
-            _write_consistency_evidence(consistency_path, consistency, identity)
-            if consistency.status != "PASS":
-                raise ValidationError(f"Dual-report consistency failed: {consistency.status}")
-            writer = ArtifactManifestWriter(analysis_root, provenance)
-            for oid, relative in FINAL_REPORT_CONTROL_PATHS.items():
-                destination = analysis_root / relative
-                if destination != consistency_path:
-                    atomic_write_bytes(destination, (root / "reports" / destination.name).read_bytes())
-                writer.register_file(destination, analysis_id="publication_control", object_id=oid,
-                    status=AnalysisStatus.NOT_APPLICABLE, method="dual-report publication", method_version="1",
-                    analysis_definition_digest=digest_json({"renderer": "final_report"}),
-                    source_hashes={"result_set_digest": snapshot.result_set_digest})
-            records = [item for item in manifest.artifacts if not (
-                item.analysis_id == "publication_control" and item.object_id in FINAL_REPORT_CONTROL_PATHS)]
-            records.extend(writer._records.values())
-            publish_manifest_revision(analysis_root, provenance, records, results=snapshot.results,
-                                      publication_state="reports_complete")
-            verified = load_snapshot_or_legacy(analysis_root)
-            if verified.status is not AnalysisStatus.SUCCESS:
-                raise ValidationError(f"Final report publication failed verification: {verified.failure}")
-            checkpoints.complete("final_report", checkpoint_outputs, inputs=report_inputs)
-    except Exception as exc:
-        # Keep attempted reports for diagnosis, restore the public pair, and
-        # publish an invalid revision without promoting failed final controls.
-        from uuid import uuid4
-        diagnostic = analysis_root / "evidence" / ("report-failure-" + uuid4().hex)
-        secondary_errors = []
-
-        def attempt_recovery(label, action, *args, **kwargs):
+        # The final report pair and its checkpoint live at the workflow root,
+        # outside the analysis publication root. Capture those exact paths
+        # before rendering so rollback cannot expose a partial report.
+        transaction_controls = (*checkpoint_outputs, checkpoints.marker("final_report"),
+                                root / "workflow_state.json")
+        with _publication_transaction(
+            analysis_root, provenance, control_paths=transaction_controls,
+        ) as transaction:
             try:
-                action(*args, **kwargs)
-                return True
-            except Exception as secondary:
-                secondary_errors.append(f"{label}: {secondary}")
-                return False
-
-        def copy_diagnostic(path):
-            if path.is_file():
-                atomic_write_bytes(diagnostic / path.name, path.read_bytes())
-
-        def restore_output(path):
-            if path in before:
-                atomic_write_bytes(path, before[path])
-            elif path.is_file():
-                path.unlink()
-
-        for path in checkpoint_outputs:
-            attempt_recovery(f"diagnostic copy {path.name}", copy_diagnostic, path)
-            if path != consistency_path:
-                # Every public output is attempted even if an earlier copy or
-                # restoration failed. Optional diagnostics never gate cleanup.
-                attempt_recovery(f"restore {path.name}", restore_output, path)
-        if consistency is None or consistency.status == "PASS":
-            consistency = ReportConsistencyReport("FAIL", False,
-                (ConsistencyIssue("REPORT_PUBLICATION_FAILED", str(exc)),))
-        if not attempt_recovery("consistency evidence", _write_consistency_evidence,
-                                consistency_path, consistency, identity):
-            # A blocked canonical diagnostic destination must not prevent
-            # invalidation of the current execution.
-            attempt_recovery("fallback consistency evidence", _write_consistency_evidence,
-                             diagnostic / "report_consistency.json", consistency, identity)
-        try:
-            publish_manifest_revision(analysis_root, provenance,
-                [item for item in manifest.artifacts if not (
-                    item.analysis_id == "publication_control" and item.object_id in FINAL_REPORT_CONTROL_PATHS)],
-                results=snapshot.results, publication_state="invalid")
-        except Exception as invalid_exc:
-            secondary_errors.append(f"invalidation: {invalid_exc}")
-            attempt_recovery("invalidation diagnostic", atomic_write_json,
-                             diagnostic / "invalidation_failure.json", {"error": str(invalid_exc)})
-            attempt_recovery("failed consistency diagnostic", _write_consistency_evidence,
-                             diagnostic / "report_consistency.json", consistency, identity)
-            # Invalidation itself may be interrupted. Preserve the last good
-            # commit's consistency control along with its restored report pair.
-            attempt_recovery("restore prior consistency", restore_output, consistency_path)
-        attempt_recovery("failed workflow state", _set_workflow_nodes,
-                         root, ["report"], "failed", "Report generation failed")
-        detail = "; secondary recovery errors: " + "; ".join(secondary_errors) if secondary_errors else ""
-        raise ValidationError(f"Final report publication failed: {exc}{detail}") from exc
-    _set_workflow_nodes(root, ["report"], "passed", "Scientific report generated")
+                # Workflow state is part of the transaction controls.  Do not
+                # publish a running/failed state before ownership is acquired.
+                _set_workflow_nodes(root, ["report"], "running", "Generating scientific report")
+                generated_outputs = generate_report(root, config, result_snapshot=snapshot)
+                final = _read_report_trace(trace_path)
+                detailed = _read_report_trace(detailed_trace)
+                consistency = validate_report_consistency(final, detailed, current_execution=True)
+                if any(getattr(final, k) != v or getattr(detailed, k) != v for k, v in identity.items()):
+                    consistency = ReportConsistencyReport("FAIL", consistency.numeric_comparison_performed,
+                        (*consistency.issues, ConsistencyIssue("SNAPSHOT_IDENTITY_MISMATCH", "Trace differs from current snapshot")))
+                expected_final = {result.key: RenderedResult(
+                    result.key, result.status,
+                    result.statistics if result.allows_scientific_interpretation else {},
+                    result.sampling, result.warnings, result.artifacts,
+                    result.allows_scientific_interpretation,
+                ) for result in snapshot.results}
+                if {item.result_key: item for item in final.rendered_results} != expected_final:
+                    consistency = ReportConsistencyReport("FAIL", consistency.numeric_comparison_performed,
+                        (*consistency.issues, ConsistencyIssue("SNAPSHOT_RESULT_MISMATCH", "Final trace fields differ from frozen results")))
+                _write_consistency_evidence(consistency_path, consistency, identity)
+                if consistency.status != "PASS":
+                    raise ValidationError(f"Dual-report consistency failed: {consistency.status}")
+                writer = ArtifactManifestWriter(analysis_root, provenance)
+                for oid, relative in FINAL_REPORT_CONTROL_PATHS.items():
+                    destination = analysis_root / relative
+                    if destination != consistency_path:
+                        atomic_write_bytes(destination, (root / "reports" / destination.name).read_bytes())
+                    writer.register_file(destination, analysis_id="publication_control", object_id=oid,
+                        status=AnalysisStatus.NOT_APPLICABLE, method="dual-report publication", method_version="1",
+                        analysis_definition_digest=digest_json({"renderer": "final_report"}),
+                        source_hashes={"result_set_digest": snapshot.result_set_digest})
+                records = [item for item in manifest.artifacts if not (
+                    item.analysis_id == "publication_control" and item.object_id in FINAL_REPORT_CONTROL_PATHS)]
+                records.extend(writer._records.values())
+                publish_manifest_revision(analysis_root, provenance, records, results=snapshot.results,
+                                          publication_state="reports_complete", transaction=transaction)
+                # Public readers stay blocked while the marker is pending; use
+                # the exact writer token for candidate verification and commit it
+                # only after the final-report checkpoint has been written.
+                from analysis.publication_transaction import verify_publication_candidate
+                verify_publication_candidate(analysis_root, transaction)
+                checkpoints.complete("final_report", checkpoint_outputs, inputs=report_inputs)
+                _set_workflow_nodes(root, ["report"], "passed", "Scientific report generated")
+                transaction.commit()
+            except BaseException as primary:
+                # Preserve attempted evidence while the transaction still owns
+                # controls. Diagnostics never replace the primary exception.
+                from analysis.publication_transaction import _assert_active
+                from uuid import uuid4
+                diagnostic = analysis_root / "evidence" / ("report-failure-" + uuid4().hex)
+                try:
+                    _assert_active(analysis_root, transaction)
+                    for path in checkpoint_outputs:
+                        try:
+                            if path.is_file():
+                                atomic_write_bytes(diagnostic / path.name, path.read_bytes())
+                        except BaseException as secondary:
+                            _diagnostic(primary, "Report diagnostic copy failed", secondary=secondary)
+                    try:
+                        failure = consistency
+                        if failure is None or failure.status == "PASS":
+                            failure = ReportConsistencyReport("FAIL", False,
+                                (ConsistencyIssue("REPORT_PUBLICATION_FAILED", str(primary)),))
+                        _write_consistency_evidence(diagnostic / "report_consistency.json", failure, identity)
+                    except BaseException as secondary:
+                        _diagnostic(primary, "Report diagnostic write failed", secondary=secondary)
+                except BaseException as secondary:
+                    _diagnostic(primary, "Report diagnostics ownership unavailable", secondary=secondary)
+                raise
+    except Exception as exc:
+        # The owned transaction already attempted every control restoration.
+        # Never mutate public controls or initiate a second publication here:
+        # entry failure or owner loss may mean another writer owns this root.
+        raise ValidationError(f"Final report publication failed: {exc}") from exc
     return generated_outputs
 
 

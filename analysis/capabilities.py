@@ -472,6 +472,10 @@ def probe_analysis_features(
     run.  The more expensive help calls are reused only when both version text
     and executable file identity still match.
     """
+    validate_output = getattr(runner, "validate_native_output", None)
+    register_input = getattr(runner, "register_native_input", None)
+    if callable(validate_output):
+        cache_path = validate_output(cache_path)
     work = Path(cwd or cache_path.parent)
     work.mkdir(parents=True, exist_ok=True)
     ok_version, raw_version = _call_help(runner, [gmx, "--version"], work)
@@ -481,7 +485,8 @@ def probe_analysis_features(
     ).hexdigest()
 
     try:
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        cached_bytes = cache_path.read_bytes()
+        cached = json.loads(cached_bytes.decode("utf-8"))
     except (OSError, ValueError, TypeError):
         cached = {}
     if (
@@ -493,6 +498,9 @@ def probe_analysis_features(
     ):
         result = dict(cached)
         result["cache_hit"] = True
+        if callable(register_input):
+            register_input(cache_path, role="runtime_capabilities",
+                           expected_sha256=hashlib.sha256(cached_bytes).hexdigest())
         return result
 
     help_text: dict[str, str] = {}
@@ -616,9 +624,14 @@ def probe_analysis_features(
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = cache_path.with_suffix(cache_path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    if callable(validate_output):
+        validate_output(temporary)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    temporary.write_text(text, encoding="utf-8")
+    if callable(validate_output):
+        validate_output(cache_path)
     os.replace(temporary, cache_path)
+    if callable(register_input):
+        register_input(cache_path, role="runtime_capabilities",
+                       expected_sha256=hashlib.sha256(text.replace("\n", os.linesep).encode("utf-8")).hexdigest())
     return payload

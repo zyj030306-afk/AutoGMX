@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
@@ -49,6 +50,93 @@ class AnimationUnavailable(RuntimeError):
             "trajectory": str(self.trajectory),
             "error": self.error,
         }
+
+
+def _animation_output_paths(animation: Mapping[str, Any]) -> tuple[list[Path], str | None]:
+    """Return the current animation files, rejecting stale/missing outputs.
+
+    The generator result is the only authority for a current animation.  A
+    file left by an earlier execution must never be discovered and promoted by
+    the publication adapter.  The summary JSON, MP4 and all current preview
+    files are retained as one owned result set.
+    """
+    raw_values: list[Any] = [
+        animation.get("mp4"),
+        animation.get("summary_json"),
+        animation.get("preview"),
+        *(animation.get("preview_files") or ()),
+    ]
+    outputs: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_values:
+        if not raw:
+            continue
+        try:
+            path = Path(str(raw)).expanduser().resolve()
+        except (OSError, TypeError, ValueError) as exc:
+            return [], f"Animation output path is invalid: {exc}"
+        if path in seen:
+            continue
+        seen.add(path)
+        outputs.append(path)
+    if not outputs:
+        return [], "Animation generator returned no current output files"
+    missing = [str(path) for path in outputs if not path.is_file() or path.stat().st_size <= 0]
+    if missing:
+        return [], "Current animation output is missing or empty: " + ", ".join(missing)
+    return outputs, None
+
+
+def record_animation_outcome(
+    standard: dict[str, Any],
+    animation: Mapping[str, Any],
+    provenance: Any,
+) -> dict[str, Any]:
+    """Record the generator's current animation result for trusted publication."""
+    outcome_id = "trajectory_animation:system"
+    outputs, output_error = _animation_output_paths(animation)
+    unavailable = str(animation.get("status") or "").casefold() in {
+        "unavailable", "failed", "error",
+    }
+    status = "produced" if not unavailable and output_error is None else "failed"
+    reason = output_error or str(animation.get("error") or animation.get("reason") or "")
+    outcome = {
+        "id": outcome_id,
+        "analysis": "trajectory_animation",
+        "target": "system",
+        "status": status,
+        "outputs": [str(path) for path in outputs],
+        "reason": reason or None,
+        "frame_count": animation.get("trajectory_frames"),
+        "rendered_frames": animation.get("rendered_frames"),
+        "temporal_semantics": "TIME_SERIES",
+    }
+    outcomes = [
+        item for item in standard.setdefault("analysis_outcomes", [])
+        if not (isinstance(item, Mapping) and item.get("id") == outcome_id)
+    ]
+    outcomes.append(outcome)
+    standard["analysis_outcomes"] = outcomes
+    provenance_map = standard.setdefault("provenance", {})
+    for path in outputs:
+        provenance_map[str(path)] = {
+            "analysis": "trajectory_animation",
+            "validation_kind": "trajectory_animation",
+            "outcome_id": outcome_id,
+            "status": status,
+            "output": str(path),
+            "run_id": getattr(provenance, "run_id", None),
+            "execution_id": getattr(provenance, "execution_id", None),
+            "metric": "qualitative whole-trajectory structural overview",
+            "unit": "nm",
+            "signature": animation.get("signature"),
+            "trajectory_frames": animation.get("trajectory_frames"),
+            "sampled_frame_indices": animation.get("sampled_frame_indices"),
+            "rendered_frames": animation.get("rendered_frames"),
+            "reused_frames": animation.get("reused_frames"),
+            "fps": animation.get("fps"),
+        }
+    return outcome
 
 
 _TRAJECTORY_READ_ERRORS = (OSError, EOFError, ValueError, RuntimeError, IndexError)

@@ -8,7 +8,7 @@ import statistics
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from workflow.checkpoint import CheckpointStore
 from workflow.errors import ValidationError
@@ -26,6 +26,9 @@ from .artifact_manifest import (
     PUBLICATION_CONTROL_PATHS, atomic_write_bytes, atomic_write_json,
     publish_manifest_revision, _replace_with_retry,
 )
+from .publication_transaction import (
+    PublicationTransaction, verify_publication_candidate, publication_gate_before, _diagnostic,
+)
 from .legacy_result_adapter import adapt_current_analysis, load_snapshot_or_legacy, outcome_was_produced
 from .provenance import (
     analysis_definition_digest, build_run_provenance, digest_json,
@@ -34,6 +37,10 @@ from .provenance import (
 )
 from .scientific_validation import validate_scientific_evidence
 from .result_model import AnalysisStatus
+from .runtime_metadata import normalize_runtime_metadata
+from .metadata_references import (
+    MetadataReferenceError, compact_repeated_metadata, resolve_metadata_references,
+)
 from .result_registry import write_frozen_registry
 from .scientific_identity import ANALYSIS_IMPLEMENTATION_GENERATION
 from .trajectory_capability import (
@@ -81,33 +88,21 @@ LOG = logging.getLogger("autogmx.analysis")
 
 
 @contextmanager
-def _publication_transaction(root: Path):
-    """Restore the visible report bundle on any interrupted publication.
+def _publication_transaction(root: Path, provenance=None, *, control_paths=()):
+    """Open the shared commit-last publication transaction.
 
-    Numerical outputs and immutable history are not publication controls. A
-    failed execution may leave unreferenced history, but cannot replace the
-    previous visible controls with an incomplete current bundle.
+    All coordinator callers pass the run provenance so the pending marker is
+    bound to the exact execution.  ``control_paths`` is reserved for the
+    workflow's external final-report pair and is captured before callbacks
+    mutate it.
     """
-    paths = {root / relative for relative in PUBLICATION_CONTROL_PATHS.values()}
-    paths.update(root / relative for relative in (
-        "manifest/run_manifest.json", "manifest/artifact_manifest.json",
-        "results/analysis_results.json",
-    ))
-    for folder in ("report", "tables"):
-        paths.update((root / folder).rglob("*"))
-    before = {path: path.read_bytes() for path in paths if path.is_file()}
-    try:
-        yield
-    except BaseException:
-        for folder in ("report", "tables"):
-            paths.update((root / folder).rglob("*"))
-        for path in paths:
-            if path in before:
-                if not path.is_file() or path.read_bytes() != before[path]:
-                    atomic_write_bytes(path, before[path])
-            elif path.is_file():
-                path.unlink()
-        raise
+    if provenance is None:
+        raise ValueError("Publication provenance is required")
+    transaction = PublicationTransaction(
+        root, provenance, control_paths=tuple(control_paths),
+    )
+    with transaction:
+        yield transaction
 
 
 def _configured_multimer_mode(config: Mapping[str, Any]) -> bool:
@@ -492,6 +487,9 @@ def _validate_analysis_summary(
     planned_definition_digest: str | None = None,
     backend_fingerprint: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
+    # Validate root-bound ownership before historical relocation can write a
+    # published plan. Schema-2 controls are never rebound outside a publisher.
+    generation = publication_gate_before(summary_path.parent)
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -607,6 +605,10 @@ def _validate_analysis_summary(
         # adoption/trust gate.
         realized = summary.get("realized_analysis_definition")
         if isinstance(realized, Mapping):
+            try:
+                realized = resolve_metadata_references(realized, summary)
+            except MetadataReferenceError as exc:
+                return None, f"SCIENTIFIC_CACHE_MISS: invalid realized definition reference: {exc}"
             realized_planned = realized.get("planned_definition")
             if isinstance(realized_planned, Mapping):
                 try:
@@ -676,6 +678,8 @@ def _validate_analysis_summary(
         plan.get("input_locations") != current_locations
         or any((plan.get("inputs") or {}).get(role) != value for role, value in current_plan_inputs.items())
     ):
+        if generation is not None:
+            return None, "SCIENTIFIC_CACHE_MISS: schema-2 plan locations require owned republication"
         plan["input_locations"] = current_locations
         plan["inputs"] = {**(plan.get("inputs") or {}), **current_plan_inputs}
         atomic_write_json(plan_path, plan)
@@ -690,6 +694,10 @@ def _validate_analysis_summary(
         summary["inputs"] = input_summary
     if planned_definition_digest is not None:
         roles = summary.get("trajectory_roles")
+        try:
+            roles = resolve_metadata_references(roles, summary)
+        except MetadataReferenceError as exc:
+            return None, f"SCIENTIFIC_CACHE_MISS: invalid trajectory role reference: {exc}"
         if not isinstance(roles, Mapping):
             return None, "SCIENTIFIC_CACHE_MISS: trajectory role evidence is absent"
         for role in ("geometry", "aligned", "SASAAnalysisTrajectory", "ReceptorRelativeLigandTrajectory"):
@@ -747,6 +755,7 @@ def _load_resumable_replica_summary(
     backend_fingerprint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Load or safely adopt a completed replica; preserve conflicting results."""
+    publication_gate_before(summary_path.parent)
     marker_name = f"analysis_r{replica:03d}"
     multimer_mode = _configured_multimer_mode(config)
 
@@ -877,6 +886,8 @@ def _analyze_replica(
     analysis_root: Path,
     plots_root: Path,
     skip_free_energy: bool = False,
+    publication_callback: Callable[[], None] | None = None,
+    publication_control_paths: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Run the complete configured analysis for one independent replica."""
     runner.raise_if_cancelled()
@@ -1119,7 +1130,7 @@ def _analyze_replica(
         if key in planned_definition["scientific_options"]
     })
     analysis_plan["input_content_identity"] = _input_content_identity(analysis_inputs)
-    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    plan_path = analysis_root / "analysis_plan.json"
     processed = preprocess_trajectory(
         gmx, tpr, xtc, index, analysis_root / "processed", groups, runner,  # type: ignore[arg-type]
         frame_stride=int(sampling.get("frame_stride", 1)),
@@ -1215,7 +1226,7 @@ def _analyze_replica(
             if key in planned_definition["scientific_options"]
         },
     })
-    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    plan_path = analysis_root / "analysis_plan.json"
     sampling_path.write_text(
         json.dumps(sampling, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -1294,7 +1305,7 @@ def _analyze_replica(
             "sasa_spatial_definition", "ligand_image_definition",
         ) if isinstance(spatial_analysis.get(key), Mapping)
     })
-    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    plan_path = analysis_root / "analysis_plan.json"
     role_counts: dict[str, int] = {}
     for role, record in (processed.get("trajectory_roles") or {}).items():
         if isinstance(record, Mapping) and isinstance(record.get("frame_count"), int):
@@ -1323,7 +1334,7 @@ def _analyze_replica(
     analysis_plan["requested_analyses"] = list(selected_analyses)
     analysis_plan["realized_analyses"] = list(realized_selection)
     analysis_plan["not_applicable_analyses"] = blocked_selection
-    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    plan_path = analysis_root / "analysis_plan.json"
     sampling["trajectory_capability_realized"] = capability_profile.as_dict()
     sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
     standard = run_standard_analyses(
@@ -1722,6 +1733,8 @@ def _analyze_replica(
             else None
         ),
     )
+    from .animation import record_animation_outcome
+    record_animation_outcome(standard, animation, provenance)
     realized_payload = {
         "input_identity": {
             "tpr_sha256": provenance.tpr.sha256,
@@ -1824,13 +1837,22 @@ def _analyze_replica(
         "execution_digest": execution_identity,
         "presentation_digest": presentation_identity,
     })
-    plan_path = write_analysis_plan(analysis_root / "analysis_plan.json", analysis_plan)
+    plan_path = analysis_root / "analysis_plan.json"
     draft = adapt_current_analysis(
         analysis_root, selected_analyses, standard=standard,
         figure_records=figure_records, basins=basin_analysis, provenance=provenance,
     )
     result_snapshot = draft.freeze()
-    with _publication_transaction(analysis_root):
+    with _publication_transaction(
+        analysis_root, provenance,
+        control_paths=(
+            checkpoints.marker(f"analysis_r{replica:03d}"),
+            *publication_control_paths,
+        ),
+    ) as transaction:
+        # Publish the fully realized plan only after the pending marker is
+        # durable. Progress planning above remains in memory until this point.
+        write_analysis_plan(plan_path, analysis_plan)
         boundary.source_identity()
         runner.raise_if_cancelled()
         scientific_report = generate_scientific_report(
@@ -1857,6 +1879,13 @@ def _analyze_replica(
             language=str(config.get("analysis", {}).get("language", "zh")),
             result_snapshot=result_snapshot,
         )
+        expected_pdf = analysis_root / "report" / "MD_analysis_report.pdf"
+        if (scientific_report.get("pdf") != str(expected_pdf)
+                or not expected_pdf.is_file()):
+            raise ValueError(
+                "Trusted report PDF is unavailable or unreadable: "
+                + "; ".join(scientific_report.get("warnings", []))
+            )
         reuse_summary_path, reuse_counters = write_reuse_summary(
             analysis_root, runner, standard,
         )
@@ -1941,6 +1970,7 @@ def _analyze_replica(
             },
         }
         output = summary_path
+        summary = compact_repeated_metadata(normalize_runtime_metadata(summary, copy=False))
         atomic_write_json(output, summary)
         for object_id, relative in PUBLICATION_CONTROL_PATHS.items():
             draft.artifacts.register_file(
@@ -1953,17 +1983,20 @@ def _analyze_replica(
         publish_manifest_revision(
             analysis_root, provenance, tuple(draft.artifacts._records.values()),
             results=result_snapshot.results, publication_state="analysis_complete",
-            allow_new_execution=True,
+            allow_new_execution=True, transaction=transaction,
         )
         write_frozen_registry(analysis_root / "results" / "analysis_results.json", result_snapshot)
         boundary.verify_sources()
-        verified = load_snapshot_or_legacy(analysis_root)
-        if verified.status is not AnalysisStatus.SUCCESS:
-            raise ValidationError(f"Analysis trust publication failed verification: {verified.failure}")
+        # Public loading is fail-closed while the marker is pending.  Verify
+        # the exact candidate with the writer-only token, then commit last.
+        verify_publication_candidate(analysis_root, transaction)
+        checkpoints.complete(
+            f"analysis_r{replica:03d}", [output], inputs=analysis_inputs,
+        )
+        if publication_callback is not None:
+            publication_callback()
         boundary.source_identity()
-    checkpoints.complete(
-        f"analysis_r{replica:03d}", [output], inputs=analysis_inputs,
-    )
+        transaction.commit()
     return summary
 
 
@@ -2126,14 +2159,18 @@ def analyze_project(
                 replica=1, analysis_root=project_root / "analysis",
                 plots_root=project_root / "plots",
                 skip_free_energy=skip_free_energy,
+                publication_control_paths=(progress_path,),
+                publication_callback=lambda: write_progress(
+                    status="complete", replicas_completed=1, current_replica=None,
+                    estimated_remaining_seconds=0.0, eta_confidence="complete",
+                ),
             )
-        except Exception as exc:
-            write_progress(status="failed", current_replica=1, error=f"{type(exc).__name__}: {exc}")
+        except BaseException as exc:
+            try:
+                write_progress(status="failed", current_replica=1, error=f"{type(exc).__name__}: {exc}")
+            except BaseException as secondary:
+                _diagnostic(exc, "Failed analysis-progress diagnostic", secondary=secondary)
             raise
-        write_progress(
-            status="complete", replicas_completed=1, current_replica=None,
-            estimated_remaining_seconds=0.0, eta_confidence="complete",
-        )
         return summary
 
     summaries: list[dict[str, Any]] = []
