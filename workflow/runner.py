@@ -706,6 +706,39 @@ class CommandRunner:
             return self._input_identity(paths)
         return self.bounded_fingerprint_registry.fingerprints(paths)
 
+    @staticmethod
+    def _effective_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
+        """Return the exact environment passed to the child process.
+
+        Windows environment names are case-insensitive at the process-launch
+        boundary, so explicit overrides replace inherited names case-foldedly.
+        POSIX retains its normal case-sensitive mapping semantics.
+        """
+        effective = {str(key): str(value) for key, value in os.environ.items()}
+        if environment is None:
+            return effective
+        if os.name == "nt":
+            positions = {key.casefold(): key for key in effective}
+            for raw_key, raw_value in environment.items():
+                key, value = str(raw_key), str(raw_value)
+                existing = positions.get(key.casefold())
+                if existing is not None:
+                    del effective[existing]
+                effective[key] = value
+                positions[key.casefold()] = key
+        else:
+            effective.update({str(key): str(value) for key, value in environment.items()})
+        return effective
+
+    @staticmethod
+    def _environment_identity(environment: Mapping[str, str]) -> dict[str, object]:
+        if os.name == "nt":
+            items = sorted(((str(key).casefold(), str(value)) for key, value in environment.items()))
+        else:
+            items = sorted((str(key), str(value)) for key, value in environment.items())
+        canonical = json.dumps(items, ensure_ascii=False, separators=(",", ":"), sort_keys=False).encode("utf-8")
+        return {"schema_version": 1, "sha256": hashlib.sha256(canonical).hexdigest()}
+
     def _command_checkpoint(
         self,
         argv: Sequence[str],
@@ -713,7 +746,13 @@ class CommandRunner:
         stdin: str | None,
         required_inputs: Sequence[Path],
         expected_outputs: Sequence[Path],
+        effective_environment: Mapping[str, str] | None = None,
+        environment_identity: Mapping[str, object] | None = None,
     ) -> tuple[Path, dict[str, object]]:
+        if effective_environment is None:
+            effective_environment = self._effective_environment(None)
+        if environment_identity is None:
+            environment_identity = self._environment_identity(effective_environment)
         identity: dict[str, object] = {
             "schema_version": 2,
             "autogmx_version": __version__,
@@ -723,6 +762,7 @@ class CommandRunner:
             "stdin": stdin,
             "inputs": self._input_identity(required_inputs),
             "outputs": [str(Path(path).expanduser().resolve()) for path in expected_outputs],
+            "environment_identity": dict(environment_identity),
         }
         scope = current_exact_analysis_command_scope()
         if scope is not None:
@@ -775,6 +815,7 @@ class CommandRunner:
                             **{key: value for key, value in item.items() if key not in {"path", "mtime_ns"}}}
                            for item in identity["inputs"]],
                 "outputs": [role_path(path) for path in expected_outputs],
+                "environment_identity": dict(environment_identity),
             }
         encoded = json.dumps(
             identity.get("scientific_identity", identity), sort_keys=True, ensure_ascii=False,
@@ -902,16 +943,20 @@ class CommandRunner:
         stdin: str | None = None,
         required_inputs: Sequence[Path] = (),
         expected_outputs: Sequence[Path] = (),
+        env: Mapping[str, str] | None = None,
     ) -> CheckpointInspection:
         """Inspect resume evidence without acquiring a lease or writing markers."""
         required = [Path(path) for path in required_inputs]
         expected = [Path(path) for path in expected_outputs]
+        effective_environment = self._effective_environment(env)
+        environment_identity = self._environment_identity(effective_environment)
         if any(not path.is_file() for path in required):
             return CheckpointInspection(
                 False, None, None, ("required_input_missing",),
             )
         path, identity = self._command_checkpoint(
             tuple(str(item) for item in command), Path(cwd), stdin, required, expected,
+            effective_environment, environment_identity,
         )
         inspection, _ = self._command_checkpoint_evidence(path, identity, expected)
         return inspection
@@ -924,16 +969,20 @@ class CommandRunner:
         stdin: str | None = None,
         required_inputs: Iterable[Path] = (),
         expected_outputs: Iterable[Path] = (),
+        env: Mapping[str, str] | None = None,
     ) -> bool:
         """Return whether verified command evidence can reuse current outputs."""
         if not self.resume:
             return False
         required = [Path(path) for path in required_inputs]
         expected = [Path(path) for path in expected_outputs]
+        effective_environment = self._effective_environment(env)
+        environment_identity = self._environment_identity(effective_environment)
         if any(not path.is_file() for path in required):
             return False
         path, identity = self._command_checkpoint(
             tuple(str(item) for item in command), Path(cwd), stdin, required, expected,
+            effective_environment, environment_identity,
         )
         inspection, _ = self._command_checkpoint_evidence(path, identity, expected)
         return inspection.reusable
@@ -1348,6 +1397,8 @@ class CommandRunner:
         display = self._display(argv)
         stamp = datetime.now(timezone.utc).isoformat()
         environment_overrides = self._audited_environment_overrides(env)
+        process_env = self._effective_environment(env)
+        environment_identity = self._environment_identity(process_env)
         self.logger.info("RUN cwd=%s command=%s", cwd, display)
         self.raise_if_cancelled()
 
@@ -1356,6 +1407,7 @@ class CommandRunner:
         if self.resume and expected_paths:
             checkpoint_path, checkpoint_identity = self._command_checkpoint(
                 argv, cwd, stdin, required_paths, expected_paths,
+                process_env, environment_identity,
             )
             inspection, checkpoint = self._command_checkpoint_evidence(
                 checkpoint_path, checkpoint_identity, expected_paths,
@@ -1445,9 +1497,6 @@ class CommandRunner:
         else:
             with self._runtime_lock:
                 self.external_command_launches += 1
-            process_env = os.environ.copy()
-            if env:
-                process_env.update({str(k): str(v) for k, v in env.items()})
             process_options: dict[str, object] = {}
             if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
                 # The GUI already captures stdout/stderr into its log panel.
