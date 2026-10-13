@@ -22,6 +22,7 @@ from analysis.result_registry import (
     _reject_constant, _unique_object,
 )
 from analysis.scientific_validation import validate_scientific_evidence
+from analysis.report_evidence import normalize_frozen_report_evidence
 
 
 _OUTCOME_STATUS = {
@@ -97,7 +98,7 @@ def _object_id(outcome):
 def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
                            figure_records=(), basins=None, provenance=None, artifacts=None,
                            *, analysis_outcomes=None, output_provenance=None,
-                           minimum_box_dimension_nm=None) -> AnalysisSnapshotDraft:
+                           minimum_box_dimension_nm=None, report_evidence=None) -> AnalysisSnapshotDraft:
     """Adapt explicit current outcomes; never discover outputs to infer success.
 
     ``standard`` accepts the unchanged run_standard_analyses dictionary. The
@@ -221,6 +222,58 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
             return f'{upstream}::{matches[0][1]}'
         return f'{upstream}::{obj}'
 
+    def with_report_evidence(details, outcome, aid, obj, status):
+        """Bind one normalized producer record to its final result identity."""
+        copied = dict(details or {})
+        if not isinstance(report_evidence, Mapping) or not isinstance(outcome, Mapping):
+            return copied
+        outcome_id = outcome.get('id') or f"{outcome.get('analysis')}:{outcome.get('target') or obj}"
+        raw = report_evidence.get(outcome_id)
+        if not isinstance(raw, Mapping):
+            return copied
+        record = normalize_frozen_report_evidence(raw)
+        result_key = f'{aid}::{obj}'
+        expected = (
+            record.get('run_id') == provenance.run_id,
+            record.get('execution_id') == provenance.execution_id,
+            record.get('outcome_id') == outcome_id,
+            record.get('analysis') == str(outcome.get('analysis') or ''),
+            record.get('target') == str(outcome.get('target') or 'system'),
+        )
+        if record.get('available') is True and not all(expected):
+            record = {
+                'schema_version': 1, 'available': False,
+                'reason': 'result_association_mismatch',
+                'run_id': provenance.run_id, 'execution_id': provenance.execution_id,
+                'outcome_id': str(outcome_id),
+                'analysis': str(outcome.get('analysis') or ''),
+                'target': str(outcome.get('target') or 'system'),
+            }
+        record['result_key'] = result_key
+        record['result_status'] = status.value
+        if record.get('available') is True:
+            sources = []
+            for source in record.get('frame_sources', []):
+                sources.append({**dict(source), 'result_key': result_key})
+            record['frame_sources'] = sources
+            if aid.startswith('pca'):
+                validation = copied.get('scientific_validation')
+                validation = validation if isinstance(validation, Mapping) else {}
+                validation_details = validation.get('details')
+                diagnostics = (validation_details.get('diagnostics')
+                               if isinstance(validation_details, Mapping) else None)
+                if isinstance(diagnostics, Mapping):
+                    record['pca_diagnostics'] = dict(diagnostics)
+                    record['pca_diagnostics_reason'] = ''
+                else:
+                    record['pca_diagnostics'] = None
+                    record['pca_diagnostics_reason'] = 'result_local_diagnostics_unavailable'
+            else:
+                record['pca_diagnostics'] = None
+                record['pca_diagnostics_reason'] = 'not_pca_result'
+        copied['report_evidence'] = normalize_frozen_report_evidence(record)
+        return copied
+
     order = lambda key: (_CHAIN.index(key[0]) + 1 if key[0] in _CHAIN else 0, key)
     for (aid, obj), entries in sorted(grouped.items(), key=lambda item: order(item[0])):
         identity = dict(analysis_id=aid, object_id=obj, run_id=provenance.run_id,
@@ -233,18 +286,31 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
             # A capability gate is a deliberate mathematical non-applicability,
             # not an execution failure inherited from the unavailable PCA.
             if entries and entries[0][0].get('status') == 'not-applicable':
+                na_details = {
+                    'capability_status': entries[0][0].get('capability_status'),
+                    'capability_reason': entries[0][0].get('capability_reason'),
+                    'frame_count': entries[0][0].get('frame_count'),
+                    'temporal_semantics': entries[0][0].get('temporal_semantics'),
+                }
                 registry.register(AnalysisResult(
                     **identity, status=AnalysisStatus.NOT_APPLICABLE,
                     dependencies=dependencies,
-                    details={'capability_status': entries[0][0].get('capability_status'),
-                             'capability_reason': entries[0][0].get('capability_reason'),
-                             'frame_count': entries[0][0].get('frame_count'),
-                             'temporal_semantics': entries[0][0].get('temporal_semantics')},
+                    details=with_report_evidence(
+                        na_details, entries[0][0], aid, obj, AnalysisStatus.NOT_APPLICABLE,
+                    ),
                 ))
                 continue
             decision = registry.dependency(dependencies[0])
             if not decision.allows_scientific_interpretation:
-                registry.register(registry.blocked_from_dependency(**dict(analysis_id=aid, object_id=obj), dependency=decision))
+                blocked = registry.blocked_from_dependency(
+                    **dict(analysis_id=aid, object_id=obj), dependency=decision,
+                )
+                registry.register(replace(
+                    blocked,
+                    details=with_report_evidence(
+                            {}, entries[0][0] if entries else None, aid, obj, AnalysisStatus.BLOCKED,
+                    ),
+                ))
                 continue
             inherited_warnings = decision.warnings
         if not entries:
@@ -283,12 +349,12 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
         if status is not AnalysisStatus.SUCCESS:
             registry.register(AnalysisResult(
                 **identity, status=status, failure=failure, dependencies=dependencies,
-                details={**outcome_details, **({
+                details=with_report_evidence({**outcome_details, **({
                     'capability_status': first.get('capability_status'),
                     'capability_reason': first.get('capability_reason'),
                     'frame_count': first.get('frame_count'),
                     'temporal_semantics': first.get('temporal_semantics'),
-                } if status is AnalysisStatus.NOT_APPLICABLE else {})},
+                } if status is AnalysisStatus.NOT_APPLICABLE else {})}, first, aid, obj, status),
             ))
             continue
 
@@ -322,7 +388,13 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
         except (OSError, TypeError, ValueError) as exc:
             failure = _failure('INVALID_OUTPUT_ARTIFACT', exc)
         if failure:
-            registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID, failure=failure, dependencies=dependencies))
+            registry.register(AnalysisResult(
+                **identity, status=AnalysisStatus.INVALID, failure=failure,
+                dependencies=dependencies,
+                details=with_report_evidence(
+                    outcome_details, first, aid, obj, AnalysisStatus.INVALID,
+                ),
+            ))
             continue
 
         warnings = inherited_warnings
@@ -397,7 +469,9 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
             if validation_failure is not None:
                 registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
                     dependencies=dependencies, failure=validation_failure,
-                    details={**outcome_details, **details}))
+                    details=with_report_evidence(
+                        {**outcome_details, **details}, first, aid, obj, AnalysisStatus.INVALID,
+                    )))
                 continue
             if evidence:
                 # Keep one complete canonical analysis in the result details.
@@ -465,12 +539,15 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
             if validation_failure is not None:
                 registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
                     dependencies=dependencies, failure=validation_failure,
-                    details={**outcome_details, **details}))
+                    details=with_report_evidence(
+                        {**outcome_details, **details}, first, aid, obj, AnalysisStatus.INVALID,
+                    )))
                 continue
             # Validate payloads before mutating the artifact writer.
             definition = digest_json({'analysis_id': aid, 'outputs': [dict(trace) for _, trace, _ in validated]})
             method = str(validated[0][1].get('metric') or aid)
-            result = AnalysisResult(**identity, status=status, statistics=statistics, details=details,
+            result = AnalysisResult(**identity, status=status, statistics=statistics,
+                details=with_report_evidence(details, first, aid, obj, status),
                 dependencies=dependencies, warnings=warnings, method=method,
                 method_version=provenance.analysis_version, analysis_definition_digest=definition)
             artifact_ids = []
@@ -486,7 +563,10 @@ def adapt_current_analysis(output_root, selected_analyses=(), standard=None,
             registry.register(replace(result, artifacts=tuple(artifact_ids)))
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             registry.register(AnalysisResult(**identity, status=AnalysisStatus.INVALID,
-                dependencies=dependencies, failure=_failure('INVALID_NUMERICAL_OUTPUT', exc)))
+                dependencies=dependencies, failure=_failure('INVALID_NUMERICAL_OUTPUT', exc),
+                details=with_report_evidence(
+                    outcome_details, first, aid, obj, AnalysisStatus.INVALID,
+                )))
     return draft
 
 

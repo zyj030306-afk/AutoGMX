@@ -30,7 +30,7 @@ def _actual_count(record: Mapping[str, Any]) -> int | None:
     if record.get("time_axis_status") != "OK":
         return None
     value = record.get("frame_count")
-    return int(value) if isinstance(value, int) and value >= 0 else None
+    return int(value) if type(value) is int and value >= 0 else None
 
 
 def build_frame_sources(
@@ -50,6 +50,7 @@ def build_frame_sources(
             known[key] = {
                 "role": str(role), "path": key, "sha256": raw.get("sha256"),
                 "actual_frame_count": _actual_count(raw),
+                "actual_reader_status": str(raw.get("time_axis_status") or "UNAVAILABLE"),
                 "sampling_policy": "full_selected_interval",
             }
     heavy_key = _path_key(heavy_sampling.get("trajectory"))
@@ -64,6 +65,10 @@ def build_frame_sources(
             "role": "aligned", "path": heavy_key,
             "sha256": heavy_digest,
             "actual_frame_count": _actual_count(heavy_actual) if isinstance(heavy_actual, Mapping) else None,
+            "actual_reader_status": (
+                str(heavy_actual.get("time_axis_status") or "UNAVAILABLE")
+                if isinstance(heavy_actual, Mapping) else "UNAVAILABLE"
+            ),
             "sampling_policy": (
                 "capped" if heavy_sampling.get("sampling_policy") == "capped"
                 else "full_selected_interval"
@@ -101,6 +106,7 @@ def build_frame_sources(
             path = role_paths.get(role)
         evidence = known.get(path or "", {})
         rows.append({
+            "outcome_id": str(outcome.get("id") or f"{analysis}:{outcome.get('target') or 'system'}"),
             "analysis": analysis,
             "target": str(outcome.get("target") or ""),
             "status": str(outcome.get("status") or "unknown"),
@@ -112,6 +118,7 @@ def build_frame_sources(
                 else evidence.get("sha256")
             ) or evidence.get("sha256"),
             "actual_frame_count": evidence.get("actual_frame_count"),
+            "actual_reader_status": evidence.get("actual_reader_status", "UNAVAILABLE"),
             "sampling_policy": evidence.get("sampling_policy", "unknown"),
             "derived_source": (
                 str(projection_source) if analysis in {

@@ -66,6 +66,7 @@ from .plotting import (
 )
 from .scientific_report import build_figure_metadata, generate_scientific_report
 from .frame_sources import build_frame_sources
+from .report_evidence import build_bound_report_evidence
 from .reuse_context import write_reuse_summary
 from .standard import legacy_ligand_group_names, run_standard_analyses
 from .trajectory import (
@@ -1816,6 +1817,16 @@ def _analyze_replica(
         sampling.get("heavy_analyses") or {},
         projection_source=analysis_root / "pca" / "pc1_pc2.xvg",
     )
+    report_evidence = build_bound_report_evidence(
+        standard=standard,
+        outcomes=standard.get("analysis_outcomes", []),
+        trajectory_capability=capability_profile.as_dict(),
+        frame_sources=standard.get("frame_sources", []),
+        run_id=provenance.run_id,
+        execution_id=provenance.execution_id,
+        trajectory_roles=processed.get("trajectory_roles") or {},
+        heavy_sampling=sampling.get("heavy_analyses") or {},
+    )
     realized_definition = build_realized_analysis_definition(
         planned=planned_definition, realized=realized_payload,
     )
@@ -1841,6 +1852,7 @@ def _analyze_replica(
     draft = adapt_current_analysis(
         analysis_root, selected_analyses, standard=standard,
         figure_records=figure_records, basins=basin_analysis, provenance=provenance,
+        report_evidence=report_evidence,
     )
     result_snapshot = draft.freeze()
     with _publication_transaction(

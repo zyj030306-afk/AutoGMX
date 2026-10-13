@@ -26,8 +26,12 @@ from .plotting import _publication_style, pca_projection_data, read_xvg, xvg_tim
 from .artifact_manifest import atomic_write_bytes, atomic_write_json, _replace_with_retry
 from .runtime_metadata import normalize_runtime_metadata
 from .legacy_result_adapter import load_snapshot_or_legacy
-from .metadata_references import is_metadata_reference, metadata_reference
+from .metadata_references import (
+    MetadataReferenceError, is_metadata_reference, metadata_reference,
+    resolve_metadata_references,
+)
 from .provenance import digest_json
+from .report_evidence import normalize_frozen_report_evidence
 from .result_model import AnalysisStatus, thaw_json
 from .result_registry import FrozenAnalysisResultRegistry
 from .report_consistency import RenderedResult, ReportRenderTrace
@@ -214,6 +218,95 @@ def _mapping(value: Any) -> dict[str, Any]:
 def _json_safe_report_value(value: Any) -> Any:
     """Apply the shared finite runtime rule to descriptive report metadata."""
     return normalize_runtime_metadata(value)
+
+
+def _frozen_summary_evidence(snapshot):
+    """Return one association-checked, conflict-checked frozen projection."""
+    reasons = []
+    records = []
+    for result in snapshot.results:
+        try:
+            details = resolve_metadata_references(thaw_json(result.details))
+        except MetadataReferenceError:
+            reasons.append(f"{result.key}:metadata_reference_invalid")
+            continue
+        value = details.get("report_evidence") if isinstance(details, Mapping) else None
+        if not isinstance(value, Mapping):
+            reasons.append(f"{result.key}:report_evidence_missing")
+            continue
+        record = normalize_frozen_report_evidence(value)
+        if record.get("available") is not True:
+            reasons.append(f"{result.key}:{record.get('reason') or 'unavailable'}")
+            continue
+        if (record.get("result_key") != result.key
+                or record.get("run_id") != snapshot.run_id
+                or record.get("execution_id") != snapshot.execution_id
+                or record.get("result_status") != result.status.value):
+            reasons.append(f"{result.key}:result_association_mismatch")
+            continue
+        records.append((result, record))
+
+    pca_candidates = [
+        (record["pca_diagnostics"], result.key, result.status.value)
+        for result, record in records
+        if isinstance(record.get("pca_diagnostics"), Mapping)
+    ]
+    pca_diagnostics = None
+    pca_result_keys = []
+    pca_statuses = []
+    if pca_candidates:
+        pca_digests = {digest_json(item[0]) for item in pca_candidates}
+        if len(pca_digests) == 1:
+            pca_diagnostics = pca_candidates[0][0]
+            pca_result_keys = [item[1] for item in pca_candidates]
+            pca_statuses = sorted({item[2] for item in pca_candidates})
+        else:
+            reasons.append("pca_diagnostics_conflict")
+
+    capability_candidates = [record["trajectory_capability"] for _, record in records
+                             if isinstance(record.get("trajectory_capability"), Mapping)]
+    trajectory_capability = None
+    if capability_candidates:
+        capability_digests = {digest_json(item) for item in capability_candidates}
+        if len(capability_digests) == 1:
+            trajectory_capability = capability_candidates[0]
+        else:
+            reasons.append("trajectory_capability_conflict")
+
+    sources = []
+    by_source = {}
+    conflict = False
+    for result, record in records:
+        for row in record.get("frame_sources", []):
+            if not isinstance(row, Mapping) or row.get("result_key") != result.key:
+                conflict = True
+                continue
+            key = (row.get("result_key"), row.get("trajectory_role"),
+                   row.get("trajectory_path"))
+            row_digest = digest_json(row)
+            if key in by_source and by_source[key] != row_digest:
+                conflict = True
+            else:
+                by_source[key] = row_digest
+                sources.append(dict(row))
+    if conflict:
+        sources = []
+        reasons.append("frame_source_conflict")
+    projection = {
+        "schema_version": 1,
+        "run_id": snapshot.run_id,
+        "execution_id": snapshot.execution_id,
+        "result_set_digest": snapshot.result_set_digest,
+        "available": bool(pca_diagnostics or trajectory_capability or sources),
+        "reason": "; ".join(dict.fromkeys(reasons)),
+        "pca_diagnostics": pca_diagnostics,
+        "pca_result_keys": pca_result_keys,
+        "pca_result_statuses": pca_statuses,
+        "trajectory_capability": trajectory_capability,
+        "frame_sources": sources,
+        "result_keys": [result.key for result, _ in records],
+    }
+    return normalize_runtime_metadata(projection)
 
 
 def _text_list(value: Any) -> list[str]:
@@ -2361,6 +2454,14 @@ def _write_pdf(
         from matplotlib.backends.backend_pdf import PdfPages
     except ImportError:
         return "matplotlib 不可用，PDF 报告未生成"
+    frozen_summary = summary.get('frozen_summary_evidence')
+    frozen_summary = frozen_summary if isinstance(frozen_summary, Mapping) else {}
+    frozen_capability = frozen_summary.get('trajectory_capability')
+    frozen_capability = frozen_capability if isinstance(frozen_capability, Mapping) else {}
+    frozen_sources = frozen_summary.get('frame_sources')
+    frozen_sources = frozen_sources if isinstance(frozen_sources, Sequence) else []
+    frozen_pca = frozen_summary.get('pca_diagnostics')
+    frozen_pca = frozen_pca if isinstance(frozen_pca, Mapping) else {}
     cover_lines = [
         *[f"{key}: {value}" for key, value in summary.get('report_identity', {}).items()],
         str(summary.get('legacy_warning') or ''), '',
@@ -2371,6 +2472,19 @@ def _write_pdf(
         "Important: conclusions apply only to the sampled trajectory, force field,",
         "protonation states and starting structure. An RMSD plateau alone does not",
         "prove complete convergence, biological activity or binding affinity.",
+        '',
+        (f"Frozen summary evidence: {frozen_summary.get('reason') or 'available'}"),
+        ("Actual selected frames: " + str(
+            frozen_capability.get('selected_frame_count', 'unknown/not recorded')
+        )),
+        ("Frozen PCA diagnostics: " + (
+            json.dumps(frozen_pca, ensure_ascii=False, sort_keys=True)
+            if frozen_pca else 'unknown/not recorded'
+        )),
+        *[
+            "Frozen frame source: " + json.dumps(dict(row), ensure_ascii=False, sort_keys=True)
+            for row in frozen_sources if isinstance(row, Mapping)
+        ],
     ]
     sections_by_row = []
     for analysis in analyses:
@@ -2630,6 +2744,11 @@ def generate_scientific_report(
     if not isinstance(sampling, Mapping):
         sampling = {}
     figure_records, analyses, rendered = _snapshot_report_rows(result_snapshot, figure_records, output_root)
+    frozen_summary = _frozen_summary_evidence(result_snapshot)
+    frozen_pca_diagnostics = frozen_summary.get("pca_diagnostics")
+    frozen_trajectory_capability = frozen_summary.get("trajectory_capability")
+    frozen_frame_sources = frozen_summary.get("frame_sources") or []
+    frozen_evidence_reason = str(frozen_summary.get("reason") or "")
     stats_path = table_dir / "figure_statistics.csv"
     handle = io.StringIO(newline="")
     fieldnames = [
@@ -2757,9 +2876,16 @@ def generate_scientific_report(
             len(lines),
         )
         lines[section_index:section_index] = multimer_lines
-    pca_diagnostics = _mapping(standard.get("pca_diagnostics"))
+    pca_diagnostics = _mapping(frozen_pca_diagnostics)
     heuristic_lines = _pca_confidence_report_lines(pca_diagnostics)
     if heuristic_lines:
+        pca_statuses = set(frozen_summary.get("pca_result_statuses") or ())
+        if pca_statuses & {AnalysisStatus.INVALID.value, AnalysisStatus.SUSPECT.value,
+                           AnalysisStatus.BLOCKED.value}:
+            heuristic_lines = [
+                "- 冻结 PCA 失败/可疑诊断（仅供排查，不作正常科学结论）。",
+                *heuristic_lines,
+            ]
         section_index = next(
             (index for index, line in enumerate(lines) if str(line).startswith("## 2.")),
             len(lines),
@@ -2767,11 +2893,19 @@ def generate_scientific_report(
         lines[section_index:section_index] = [
             "## PCA convergence diagnostics", "", *heuristic_lines, "",
         ]
+    elif frozen_evidence_reason or selected:
+        section_index = next((index for index, line in enumerate(lines) if str(line).startswith("## 2.")), len(lines))
+        lines[section_index:section_index] = [
+            "## PCA convergence diagnostics", "",
+            f"- 冻结 PCA 诊断：未知/未记录；原因：{frozen_evidence_reason or '冻结证据不可用'}。", "",
+        ]
     if sampling:
         stride = max(1, int(sampling.get("frame_stride", 1) or 1))
         original = sampling.get("original_total_frames", sampling.get("original_frames"))
-        selected_interval = sampling.get("selected_interval_frames")
-        analyzed = sampling.get("estimated_analyzed_frames")
+        # Planned/preflight counts are intentionally excluded from scientific
+        # report projection; only materialized reader evidence is eligible.
+        selected_interval = None
+        analyzed = None
         actual = sampling.get("actual_sampling") if isinstance(sampling.get("actual_sampling"), Mapping) else {}
         heavy = sampling.get("heavy_analyses") if isinstance(sampling.get("heavy_analyses"), Mapping) else {}
         actual_count = actual.get("frame_count", actual.get("actual_frame_count"))
@@ -2824,7 +2958,7 @@ def generate_scientific_report(
                 **{key: str(value).replace("|", "/") for key, value in row.items()}
             )
         )
-    trajectory_capability = standard.get("trajectory_capability")
+    trajectory_capability = frozen_trajectory_capability
     if isinstance(trajectory_capability, Mapping):
         lines.extend(["", "### 轨迹能力", ""])
         selected_count = trajectory_capability.get("selected_frame_count")
@@ -2839,6 +2973,9 @@ def generate_scientific_report(
                         f"- {name}：{item.get('status')}；帧数 "
                         f"{item.get('frame_count', '未知')}；原因 {item.get('reason') or '无'}。"
                     )
+    else:
+        lines.extend(["", "### 轨迹能力", "",
+                      f"- 所选区间实际帧数：未知/未记录；原因：{frozen_evidence_reason or '冻结证据不可用'}。"])
     if warnings:
         lines.extend(["", "### 运行警告", ""])
         lines.extend(f"- {warning}" for warning in warnings)
@@ -2857,21 +2994,58 @@ def generate_scientific_report(
                 "上方仅显示对象名和简明错误摘要。"
             )
 
-    # ``frame_sources`` is descriptive runtime metadata rather than frozen
-    # scientific evidence.  Normalize PathLike values before the strict
-    # canonical JSON writer so WindowsPath instances cannot abort publication
-    # after all expensive analysis has completed.
-    frame_sources = [
-        _json_safe_report_value(dict(row))
-        for row in standard.get("frame_sources", [])
-        if isinstance(row, Mapping)
-    ]
-    frame_sources_path = None
-    if frame_sources:
-        frame_sources_path = table_dir / "analysis_frame_sources.json"
-        atomic_write_json(frame_sources_path, {
-            "schema_version": 1, "frame_sources": frame_sources,
+    # Every report format below consumes this one frozen projection.
+    frame_sources = [_json_safe_report_value(dict(row)) for row in frozen_frame_sources]
+    frame_sources_path = table_dir / "analysis_frame_sources.json"
+    atomic_write_json(frame_sources_path, {
+        "schema_version": 1, "available": bool(frame_sources),
+        "run_id": result_snapshot.run_id,
+        "execution_id": result_snapshot.execution_id,
+        "result_set_digest": result_snapshot.result_set_digest,
+        "reason": "" if frame_sources else (frozen_evidence_reason or "冻结证据不可用"),
+        "frame_sources": frame_sources,
+    })
+    summary_evidence_path = table_dir / "analysis_summary_evidence.csv"
+    summary_rows = []
+    if isinstance(frozen_pca_diagnostics, Mapping):
+        summary_rows.append({
+            "section": "pca_diagnostics",
+            "result_keys": ";".join(frozen_summary.get("pca_result_keys") or ()),
+            "value": json.dumps(frozen_pca_diagnostics, ensure_ascii=False, sort_keys=True),
+            "reason": "",
         })
+    if isinstance(frozen_trajectory_capability, Mapping):
+        summary_rows.append({
+            "section": "trajectory_capability",
+            "result_keys": ";".join(frozen_summary.get("result_keys") or ()),
+            "value": json.dumps(frozen_trajectory_capability, ensure_ascii=False, sort_keys=True),
+            "reason": "",
+        })
+    summary_rows.extend({
+        "section": "frame_source", "result_keys": str(row.get("result_key") or ""),
+        "value": json.dumps(row, ensure_ascii=False, sort_keys=True), "reason": "",
+    } for row in frame_sources)
+    if not summary_rows:
+        summary_rows.append({
+            "section": "unavailable", "result_keys": "", "value": "",
+            "reason": frozen_evidence_reason or "frozen_report_evidence_unavailable",
+        })
+    summary_handle = io.StringIO(newline="")
+    summary_writer = csv.DictWriter(
+        summary_handle,
+        fieldnames=("run_id", "execution_id", "result_set_digest", "section",
+                    "result_keys", "value", "reason"),
+    )
+    summary_writer.writeheader()
+    for row in summary_rows:
+        summary_writer.writerow({
+            "run_id": result_snapshot.run_id,
+            "execution_id": result_snapshot.execution_id,
+            "result_set_digest": result_snapshot.result_set_digest,
+            **row,
+        })
+    atomic_write_bytes(summary_evidence_path, summary_handle.getvalue().encode("utf-8-sig"))
+    if frame_sources:
         lines.extend([
             "", "### 指标实际轨迹来源", "",
             "以下帧数仅来自已读取的物化轨迹证据；未测得时不以计划值替代。"
@@ -3135,7 +3309,8 @@ def generate_scientific_report(
         pdf_path, figure_records, analyses,
         dict(summary, report_identity={name: getattr(result_snapshot, name)
              for name in ('run_id', 'execution_id', 'result_set_digest')},
-             legacy_warning=legacy_warning), big_thesis_report
+             legacy_warning=legacy_warning,
+             frozen_summary_evidence=frozen_summary), big_thesis_report
     )
     trace = ReportRenderTrace(1, 'scientific_report', result_snapshot.run_id,
                               result_snapshot.execution_id, result_snapshot.result_set_digest,
@@ -3144,6 +3319,7 @@ def generate_scientific_report(
         'schema_version': 1, 'renderer_id': 'scientific_report',
         'run_id': result_snapshot.run_id, 'execution_id': result_snapshot.execution_id,
         'result_set_digest': result_snapshot.result_set_digest,
+        'summary_evidence': frozen_summary,
         'rendered_results': [{
             'result_key': item.result_key, 'status': item.status.value,
             'statistics': thaw_json(item.statistics),
@@ -3165,6 +3341,8 @@ def generate_scientific_report(
         "figure_statistics": str(stats_path),
         "capabilities": str(capability_path),
         "frame_sources": str(frame_sources_path) if frame_sources_path is not None else None,
+        "summary_evidence_csv": str(summary_evidence_path),
+        "summary_evidence": frozen_summary,
         "figure_analyses": analyses,
         "big_thesis_plots": big_thesis_report,
         "warnings": [item for item in [legacy_warning, pdf_warning] if item],

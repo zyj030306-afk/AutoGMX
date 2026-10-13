@@ -64,6 +64,7 @@ from .plotting import (
 )
 from .scientific_report import generate_scientific_report
 from .frame_sources import build_frame_sources
+from .report_evidence import build_bound_report_evidence
 from .reuse_context import write_reuse_summary
 from .artifact_manifest import (
     ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS, publish_manifest_revision,
@@ -3008,11 +3009,21 @@ def run_standalone_analysis(
         object_registry=object_registry, start_ps=start_ps, end_ps=end_ps,
         trajectory_frames=sampling.get("selected_interval_frames"),
     )
+    report_evidence = build_bound_report_evidence(
+        standard=standard,
+        outcomes=standard.get("analysis_outcomes", []),
+        trajectory_capability=capability_profile.as_dict(),
+        frame_sources=standard.get("frame_sources", []),
+        run_id=provenance.run_id,
+        execution_id=provenance.execution_id,
+        trajectory_roles=processed.get("trajectory_roles") or {},
+        heavy_sampling=sampling.get("heavy_analyses") or {},
+    )
     from .animation import record_animation_outcome
     record_animation_outcome(standard, animation, provenance)
     draft = adapt_current_analysis(
         output_dir, chosen, standard=standard, figure_records=figure_records,
-        basins=basins, provenance=provenance,
+        basins=basins, provenance=provenance, report_evidence=report_evidence,
     )
     result_snapshot = draft.freeze()
 
