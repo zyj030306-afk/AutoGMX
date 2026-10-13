@@ -210,6 +210,12 @@ def test_external_standard_injection_is_absent_from_all_report_formats_and_real_
     assert all(value not in pdf_text for value in forbidden)
     if has_evidence:
         assert "LOW" in pdf_text
+        assert "pca_projection::system" in pdf_text and "INVALID" in pdf_text
+        assert "diagnostic_only" in pdf_text and "investigation only" in pdf_text
+        rows = list(csv.DictReader(Path(report["summary_evidence_csv"]).open(encoding="utf-8-sig")))
+        pca_row = next(row for row in rows if row["section"] == "pca_diagnostics")
+        assert pca_row["result_statuses"] == "INVALID"
+        assert "diagnostic_only" in pca_row["usage"]
     else:
         assert "report_evidence_missing" in pdf_text
 
@@ -275,6 +281,240 @@ def test_missing_conflicting_and_metadata_referenced_evidence_are_conservative(t
     conflict = scientific_report._frozen_summary_evidence(registry.freeze())
     assert conflict["trajectory_capability"] is None
     assert "trajectory_capability_conflict" in conflict["reason"]
+
+
+@pytest.mark.parametrize("conflicting_field", [None, "actual_frame_count", "trajectory_sha256"])
+def test_same_materialized_source_across_objects_requires_matching_measurements(tmp_path,
+                                                                               conflicting_field):
+    path, digest, role = materialized(tmp_path)
+    records = []
+    for target in ("first", "second"):
+        oid = f"pca:{target}"
+        measured_role = dict(role)
+        measured_count = 43 if target == "second" and conflicting_field == "actual_frame_count" else 42
+        measured_role["frame_count"] = measured_count
+        record = build_bound_report_evidence(
+            standard={}, outcomes=[outcome(path, digest, oid=oid, target=target)],
+            trajectory_capability=None,
+            frame_sources=[source(path, digest, oid=oid, target=target,
+                                  actual_frame_count=measured_count)],
+            run_id=RUN, execution_id=EXECUTION, trajectory_roles={"aligned": measured_role},
+        )[oid]
+        assert record["available"] is True
+        frozen = attach(record, result_key=f"pca_projection::{target}")
+        # The consumer does not reread bytes: a contradictory individually
+        # schema-valid hash must still be rejected across frozen results.
+        if target == "second" and conflicting_field == "trajectory_sha256":
+            frozen["frame_sources"][0]["trajectory_sha256"] = "0" * 64
+        records.append(AnalysisResult("pca_projection", target, RUN, EXECUTION,
+                                     AnalysisStatus.SUCCESS, details={"report_evidence": frozen}))
+    registry = AnalysisResultRegistry(RUN, EXECUTION)
+    for result in records:
+        registry.register(result)
+    snapshot = registry.freeze()
+    before = snapshot.to_dict()
+    projection = scientific_report._frozen_summary_evidence(snapshot)
+    if conflicting_field:
+        assert projection["frame_sources"] == [] and projection["available"] is False
+        assert "frame_source_conflict" in projection["reason"]
+        assert {item["result_key"] for item in projection["component_reasons"]["frame_sources"]} == {
+            "pca_projection::first", "pca_projection::second"}
+    else:
+        assert [row["actual_frame_count"] for row in projection["frame_sources"]] == [42, 42]
+        assert {row["result_key"] for row in projection["frame_sources"]} == {
+            "pca_projection::first", "pca_projection::second"}
+    assert snapshot.to_dict() == before
+
+
+def test_partially_available_summary_preserves_component_reasons_in_every_format(tmp_path):
+    *_rest, record = built_record(tmp_path)
+    record["trajectory_capability"] = None
+    record["trajectory_capability_reason"] = "capability_not_realized"
+    snapshot = snapshot_with(attach(record))
+    projection = scientific_report._frozen_summary_evidence(snapshot)
+    assert projection["available"] is True
+    assert projection["frame_sources"][0]["actual_frame_count"] == 42
+    expected = {"trajectory_capability": "capability_not_realized",
+                "pca_diagnostics": "result_local_diagnostics_unavailable"}
+    for component, reason in expected.items():
+        assert projection["component_reasons"][component] == [
+            {"result_key": "pca_projection::system", "reason": reason}]
+    report = scientific_report.generate_scientific_report(
+        tmp_path / "render", {}, ["pca"], {}, [], result_snapshot=snapshot)
+    for key in ("markdown", "html", "summary_evidence_csv", "trace", "manifest"):
+        text = Path(report[key]).read_text(encoding="utf-8-sig")
+        assert all(reason in text for reason in expected.values())
+    rows = list(csv.DictReader(Path(report["summary_evidence_csv"]).open(encoding="utf-8-sig")))
+    for component, reason in expected.items():
+        assert any(row["section"] == component and row["reason"] == reason
+                   and row["result_keys"] == "pca_projection::system" and row["value"] == ""
+                   for row in rows)
+    pypdf = pytest.importorskip("pypdf")
+    pdf_text = "\n".join(page.extract_text() or "" for page in pypdf.PdfReader(report["pdf"]).pages)
+    assert all(reason in pdf_text for reason in expected.values())
+
+
+def test_source_conflict_only_suppresses_affected_rows_and_retains_reasons_across_formats(tmp_path):
+    shared_path, shared_hash, shared_role = materialized(tmp_path / "shared")
+    independent_path, independent_hash, independent_role = materialized(tmp_path / "independent")
+    registry = AnalysisResultRegistry(RUN, EXECUTION)
+    for target, path, digest, role, count in (
+            ("first", shared_path, shared_hash, shared_role, 42),
+            ("second", shared_path, shared_hash, shared_role, 43),
+            ("independent", independent_path, independent_hash, independent_role, 42)):
+        oid = f"pca:{target}"
+        record = build_bound_report_evidence(
+            standard={}, outcomes=[outcome(path, digest, oid=oid, target=target)],
+            trajectory_capability=None,
+            frame_sources=[source(path, digest, oid=oid, target=target, actual_frame_count=count)],
+            run_id=RUN, execution_id=EXECUTION,
+            trajectory_roles={"aligned": {**role, "frame_count": count}},
+        )[oid]
+        assert record["available"] is True
+        frozen = attach(record, result_key=f"pca_projection::{target}",
+                        diagnostics={"PCAConfidenceAssessment": {"level": "LOW"}})
+        registry.register(AnalysisResult("pca_projection", target, RUN, EXECUTION,
+                                         AnalysisStatus.SUCCESS, details={"report_evidence": frozen}))
+    snapshot = registry.freeze()
+    before = snapshot.to_dict()
+    projection = scientific_report._frozen_summary_evidence(snapshot)
+    assert [row["result_key"] for row in projection["frame_sources"]] == ["pca_projection::independent"]
+    report = scientific_report.generate_scientific_report(
+        tmp_path / "render", {}, ["pca"], {}, [], result_snapshot=snapshot)
+    for key in ("markdown", "html", "summary_evidence_csv", "frame_sources", "trace", "manifest"):
+        assert "frame_source_conflict" in Path(report[key]).read_text(encoding="utf-8-sig")
+    frame_json = json.loads(Path(report["frame_sources"]).read_text(encoding="utf-8"))
+    assert frame_json["available"] is True
+    assert [row["actual_frame_count"] for row in frame_json["frame_sources"]] == [42]
+    assert {item["result_key"] for item in frame_json["component_reasons"]} == {
+        "pca_projection::first", "pca_projection::second"}
+    assert "指标实际轨迹来源证据缺失" in Path(report["markdown"]).read_text(encoding="utf-8")
+    pypdf = pytest.importorskip("pypdf")
+    pdf_text = "\n".join(page.extract_text() or "" for page in pypdf.PdfReader(report["pdf"]).pages)
+    assert "frame_source_conflict" in pdf_text
+    assert snapshot.to_dict() == before
+
+
+@pytest.mark.parametrize("corruption", ["pointer", "digest", "source_hash"])
+def test_frozen_consumer_rejects_corrupt_reference_or_hash_without_external_fallback(tmp_path,
+                                                                                  corruption):
+    *_rest, record = built_record(tmp_path)
+    frozen = attach(record)
+    reference = metadata_reference("#/canonical_report_evidence", frozen)
+    if corruption == "pointer":
+        reference["$ref"] = reference["source"] = "#/missing"
+    elif corruption == "digest":
+        reference["sha256"] = "0" * 64
+    else:
+        frozen["frame_sources"][0]["trajectory_sha256"] = "invalid hash"
+        reference = metadata_reference("#/canonical_report_evidence", frozen)
+    snapshot = snapshot_with(details={"canonical_report_evidence": frozen,
+                                      "report_evidence": reference})
+    projection = scientific_report._frozen_summary_evidence(snapshot)
+    assert projection["available"] is False
+    assert projection["frame_sources"] == [] and projection["trajectory_capability"] is None
+    assert ("invalid_schema" if corruption == "source_hash" else "metadata_reference_invalid") in projection["reason"]
+
+
+@pytest.mark.parametrize("producer", ["standalone", "pipeline"])
+def test_real_coordinators_bind_observed_materialized_evidence_before_adapter_and_freeze(
+        tmp_path, monkeypatch, producer):
+    from analysis import pipeline, standalone, trajectory
+    from analysis.metadata_references import resolve_metadata_references
+    from analysis.result_model import thaw_json
+    from test_analysis_trust_standalone_v0614 import _patch_coordinator, _project, _TrustRunner
+    from test_analysis_trust_pipeline_v0614 import _setup
+
+    if producer == "standalone":
+        _patch_coordinator(monkeypatch)
+        inputs, *_ = _project(tmp_path)
+        coordinator = standalone
+    else:
+        config, store = _setup(tmp_path, monkeypatch)
+        for name in standalone.ALL_ANALYSES:
+            config["analysis"][name] = name == "pca"
+        coordinator = pipeline
+
+    observed = {}
+
+    def simulated_reader(path, **_kwargs):
+        path = Path(path).resolve()
+        assert path.is_file() and path.read_bytes()
+        observed[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return trajectory.sampling_evidence_from_timestamps(range(42))
+
+    # Commands materialize fixture bytes; only the trajectory reader is
+    # simulated. Preserve the production role/path/hash and boundary admission.
+    preprocess = coordinator.preprocess_trajectory
+
+    def observed_preprocess(*args, **kwargs):
+        processed = preprocess(*args, **kwargs)
+        for role in processed["trajectory_roles"].values():
+            role.update(simulated_reader(role["path"]).as_dict())
+        return processed
+
+    monkeypatch.setattr(coordinator, "preprocess_trajectory", observed_preprocess)
+    monkeypatch.setattr(trajectory, "read_actual_sampling_evidence", simulated_reader)
+    monkeypatch.setattr(coordinator, "read_actual_sampling_evidence", simulated_reader)
+    adapter = coordinator.adapt_current_analysis
+    renderer = coordinator.generate_scientific_report
+    captured = {}
+
+    def checking_adapter(*args, **kwargs):
+        evidence = kwargs["report_evidence"]
+        outcomes = {item["id"]: item for item in kwargs["standard"]["analysis_outcomes"]}
+        bound = [record for record in evidence.values()
+                 if record["available"] and record["analysis"] == "pca"]
+        assert bound
+        for record in bound:
+            assert normalize_frozen_report_evidence(record) == record
+            assert record["run_id"] == kwargs["provenance"].run_id
+            assert record["execution_id"] == kwargs["provenance"].execution_id
+            row = record["frame_sources"][0]
+            current = outcomes[record["outcome_id"]]
+            assert (row["outcome_id"], row["analysis"], row["target"]) == (
+                current["id"], current["analysis"], current["target"])
+            assert row["trajectory_sha256"] == observed[row["trajectory_path"]]
+            assert row["actual_frame_count"] == 42 and row["actual_reader_status"] == "OK"
+            assert record["trajectory_capability"]["selected_frame_count"] == 42
+            assert current["provenance"]["parameters"]["trajectory_path"] == row["trajectory_path"]
+            assert current["provenance"]["parameters"]["trajectory_sha256"] == row["trajectory_sha256"]
+        captured["standard"] = kwargs["standard"]
+        captured["bound"] = bound
+        return adapter(*args, **kwargs)
+
+    def checking_renderer(*args, result_snapshot=None, **kwargs):
+        before = result_snapshot.to_dict()
+        projection = scientific_report._frozen_summary_evidence(result_snapshot)
+        pca_results = [result for result in result_snapshot.results
+                       if result.analysis_id == "pca_projection"]
+        assert pca_results
+        for result in pca_results:
+            record = resolve_metadata_references(thaw_json(result.details))["report_evidence"]
+            assert record["available"] is True and record["result_key"] == result.key
+            assert record["result_status"] == result.status.value
+            assert record["frame_sources"][0]["actual_frame_count"] == 42
+        # Mutate the actual producer-owned caller dict after the complete
+        # adapter/freeze flow. Frozen evidence and lineage must be unchanged.
+        captured["standard"]["frame_sources"][0]["actual_frame_count"] = 999
+        captured["standard"]["trajectory_capability"] = {"selected_frame_count": 999}
+        captured["standard"]["pca_diagnostics"] = {"injected": "HIGH"}
+        assert scientific_report._frozen_summary_evidence(result_snapshot) == projection
+        assert result_snapshot.to_dict() == before
+        captured["snapshot"] = result_snapshot
+        return renderer(*args, result_snapshot=result_snapshot, **kwargs)
+
+    monkeypatch.setattr(coordinator, "adapt_current_analysis", checking_adapter)
+    monkeypatch.setattr(coordinator, "generate_scientific_report", checking_renderer)
+    if producer == "standalone":
+        summary = standalone.run_standalone_analysis(
+            inputs, tmp_path / "out", ["pca"], runner=_TrustRunner(), max_analysis_frames=0)
+    else:
+        summary = pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
+    snapshot = captured["snapshot"]
+    assert summary["trust_snapshot"] == {key: getattr(snapshot, key) for key in (
+        "run_id", "execution_id", "result_set_digest")}
+    assert scientific_report._frozen_summary_evidence(snapshot)["frame_sources"]
 
 
 @pytest.mark.parametrize("missing_at", ["source", "materialized"])
@@ -354,7 +594,6 @@ def test_suspect_and_blocked_diagnostics_are_labeled_and_status_stays_frozen(tmp
     frozen = attach(record, status=status.value, diagnostics=diagnostics)
     snapshot = snapshot_with(frozen, status=status)
     before = snapshot.to_dict()
-    monkeypatch.setattr(scientific_report, "_write_pdf", lambda *_: None)
     report = scientific_report.generate_scientific_report(
         tmp_path / "render", {}, ["pca"],
         {"pca_diagnostics": {"PCAConfidenceAssessment": {"level": "HIGH"}}}, [],
@@ -363,6 +602,10 @@ def test_suspect_and_blocked_diagnostics_are_labeled_and_status_stays_frozen(tmp
     markdown = Path(report["markdown"]).read_text(encoding="utf-8")
     assert "冻结 PCA 失败/可疑诊断" in markdown and "LOW" in markdown
     assert all("HIGH" not in text for text in report_texts(report))
+    pypdf = pytest.importorskip("pypdf")
+    pdf_text = "\n".join(page.extract_text() or "" for page in pypdf.PdfReader(report["pdf"]).pages)
+    assert "pca_projection::system" in pdf_text and status.value in pdf_text
+    assert "diagnostic_only" in pdf_text and "investigation only" in pdf_text
     assert snapshot.to_dict() == before
 
 

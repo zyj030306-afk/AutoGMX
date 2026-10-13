@@ -224,27 +224,45 @@ def _frozen_summary_evidence(snapshot):
     """Return one association-checked, conflict-checked frozen projection."""
     reasons = []
     records = []
+    component_reasons = {name: [] for name in ("pca_diagnostics", "trajectory_capability", "frame_sources")}
+
+    def unavailable(component, result_key, reason):
+        reason = str(reason or f"{component}_unavailable")
+        component_reasons[component].append({"result_key": result_key, "reason": reason})
+        reasons.append(f"{result_key}:{component}:{reason}")
+
     for result in snapshot.results:
         try:
             details = resolve_metadata_references(thaw_json(result.details))
         except MetadataReferenceError:
             reasons.append(f"{result.key}:metadata_reference_invalid")
+            for component in component_reasons:
+                unavailable(component, result.key, "metadata_reference_invalid")
             continue
         value = details.get("report_evidence") if isinstance(details, Mapping) else None
         if not isinstance(value, Mapping):
             reasons.append(f"{result.key}:report_evidence_missing")
+            for component in component_reasons:
+                unavailable(component, result.key, "report_evidence_missing")
             continue
         record = normalize_frozen_report_evidence(value)
         if record.get("available") is not True:
             reasons.append(f"{result.key}:{record.get('reason') or 'unavailable'}")
+            for component in component_reasons:
+                unavailable(component, result.key, record.get("reason"))
             continue
         if (record.get("result_key") != result.key
                 or record.get("run_id") != snapshot.run_id
                 or record.get("execution_id") != snapshot.execution_id
                 or record.get("result_status") != result.status.value):
             reasons.append(f"{result.key}:result_association_mismatch")
+            for component in component_reasons:
+                unavailable(component, result.key, "result_association_mismatch")
             continue
         records.append((result, record))
+        for component in ("pca_diagnostics", "trajectory_capability"):
+            if record.get(component) is None:
+                unavailable(component, result.key, record.get(f"{component}_reason"))
 
     pca_candidates = [
         (record["pca_diagnostics"], result.key, result.status.value)
@@ -262,6 +280,14 @@ def _frozen_summary_evidence(snapshot):
             pca_statuses = sorted({item[2] for item in pca_candidates})
         else:
             reasons.append("pca_diagnostics_conflict")
+            for _, result_key, _ in pca_candidates:
+                unavailable("pca_diagnostics", result_key, "pca_diagnostics_conflict")
+
+    pca_diagnostic_only = any(status not in {"SUCCESS", "WARNING"} for status in pca_statuses)
+    pca_usage = ("diagnostic_only: investigation only; no normal scientific conclusion"
+                 if pca_diagnostic_only else "frozen result-local diagnostics")
+    pca_associations = [{"result_key": key, "status": status, "usage": pca_usage}
+                        for _, key, status in pca_candidates if pca_diagnostics is not None]
 
     capability_candidates = [record["trajectory_capability"] for _, record in records
                              if isinstance(record.get("trajectory_capability"), Mapping)]
@@ -272,26 +298,36 @@ def _frozen_summary_evidence(snapshot):
             trajectory_capability = capability_candidates[0]
         else:
             reasons.append("trajectory_capability_conflict")
+            for result, record in records:
+                if record.get("trajectory_capability") is not None:
+                    unavailable("trajectory_capability", result.key, "trajectory_capability_conflict")
 
     sources = []
     by_source = {}
-    conflict = False
+    conflicts = set()
     for result, record in records:
         for row in record.get("frame_sources", []):
             if not isinstance(row, Mapping) or row.get("result_key") != result.key:
-                conflict = True
+                unavailable("frame_sources", result.key, "result_association_mismatch")
                 continue
-            key = (row.get("result_key"), row.get("trajectory_role"),
-                   row.get("trajectory_path"))
-            row_digest = digest_json(row)
+            # Several outcomes may read the same materialized trajectory. Its
+            # measurement must agree even when object/result associations differ.
+            key = (row.get("trajectory_role"),
+                   os.path.normcase(os.path.normpath(row["trajectory_path"])))
+            row_digest = digest_json({field: row.get(field) for field in (
+                "trajectory_sha256", "actual_frame_count", "actual_reader_status", "sampling_policy",
+            )})
             if key in by_source and by_source[key] != row_digest:
-                conflict = True
+                conflicts.add(key)
             else:
                 by_source[key] = row_digest
-                sources.append(dict(row))
-    if conflict:
-        sources = []
+            sources.append((key, dict(row)))
+    if conflicts:
         reasons.append("frame_source_conflict")
+        for key, row in sources:
+            if key in conflicts:
+                unavailable("frame_sources", row["result_key"], "frame_source_conflict")
+    sources = [row for key, row in sources if key not in conflicts]
     projection = {
         "schema_version": 1,
         "run_id": snapshot.run_id,
@@ -302,11 +338,19 @@ def _frozen_summary_evidence(snapshot):
         "pca_diagnostics": pca_diagnostics,
         "pca_result_keys": pca_result_keys,
         "pca_result_statuses": pca_statuses,
+        "pca_associations": pca_associations,
+        "pca_usage": pca_usage if pca_diagnostics is not None else "unknown/not recorded",
+        "component_reasons": component_reasons,
         "trajectory_capability": trajectory_capability,
         "frame_sources": sources,
         "result_keys": [result.key for result, _ in records],
     }
     return normalize_runtime_metadata(projection)
+
+
+def _summary_component_reason(projection, component):
+    entries = (projection.get("component_reasons") or {}).get(component) or ()
+    return "; ".join(f"{item['result_key']}:{item['reason']}" for item in entries)
 
 
 def _text_list(value: Any) -> list[str]:
@@ -2477,6 +2521,13 @@ def _write_pdf(
         ("Actual selected frames: " + str(
             frozen_capability.get('selected_frame_count', 'unknown/not recorded')
         )),
+        "Trajectory capability reason: " + (_summary_component_reason(
+            frozen_summary, "trajectory_capability") or "recorded"),
+        "PCA association/status: " + json.dumps(
+            frozen_summary.get("pca_associations") or [], ensure_ascii=False, sort_keys=True),
+        "PCA usage: " + str(frozen_summary.get("pca_usage") or "unknown/not recorded"),
+        "PCA reason: " + (_summary_component_reason(frozen_summary, "pca_diagnostics") or "recorded"),
+        "Frame source reason: " + (_summary_component_reason(frozen_summary, "frame_sources") or "recorded"),
         ("Frozen PCA diagnostics: " + (
             json.dumps(frozen_pca, ensure_ascii=False, sort_keys=True)
             if frozen_pca else 'unknown/not recorded'
@@ -2886,6 +2937,12 @@ def generate_scientific_report(
                 "- 冻结 PCA 失败/可疑诊断（仅供排查，不作正常科学结论）。",
                 *heuristic_lines,
             ]
+        heuristic_lines = [
+            "- 冻结 PCA 结果关联/状态：" + "; ".join(
+                f"{item['result_key']} / {item['status']}" for item in frozen_summary["pca_associations"]),
+            "- PCA 诊断用途：" + frozen_summary["pca_usage"],
+            *heuristic_lines,
+        ]
         section_index = next(
             (index for index, line in enumerate(lines) if str(line).startswith("## 2.")),
             len(lines),
@@ -2897,7 +2954,7 @@ def generate_scientific_report(
         section_index = next((index for index, line in enumerate(lines) if str(line).startswith("## 2.")), len(lines))
         lines[section_index:section_index] = [
             "## PCA convergence diagnostics", "",
-            f"- 冻结 PCA 诊断：未知/未记录；原因：{frozen_evidence_reason or '冻结证据不可用'}。", "",
+            f"- 冻结 PCA 诊断：未知/未记录；原因：{_summary_component_reason(frozen_summary, 'pca_diagnostics') or frozen_evidence_reason or '冻结证据不可用'}。", "",
         ]
     if sampling:
         stride = max(1, int(sampling.get("frame_stride", 1) or 1))
@@ -2975,7 +3032,7 @@ def generate_scientific_report(
                     )
     else:
         lines.extend(["", "### 轨迹能力", "",
-                      f"- 所选区间实际帧数：未知/未记录；原因：{frozen_evidence_reason or '冻结证据不可用'}。"])
+                      f"- 所选区间实际帧数：未知/未记录；原因：{_summary_component_reason(frozen_summary, 'trajectory_capability') or frozen_evidence_reason or '冻结证据不可用'}。"])
     if warnings:
         lines.extend(["", "### 运行警告", ""])
         lines.extend(f"- {warning}" for warning in warnings)
@@ -3002,7 +3059,9 @@ def generate_scientific_report(
         "run_id": result_snapshot.run_id,
         "execution_id": result_snapshot.execution_id,
         "result_set_digest": result_snapshot.result_set_digest,
-        "reason": "" if frame_sources else (frozen_evidence_reason or "冻结证据不可用"),
+        "reason": (_summary_component_reason(frozen_summary, "frame_sources")
+                   or ("" if frame_sources else (frozen_evidence_reason or "冻结证据不可用"))),
+        "component_reasons": frozen_summary["component_reasons"]["frame_sources"],
         "frame_sources": frame_sources,
     })
     summary_evidence_path = table_dir / "analysis_summary_evidence.csv"
@@ -3011,6 +3070,8 @@ def generate_scientific_report(
         summary_rows.append({
             "section": "pca_diagnostics",
             "result_keys": ";".join(frozen_summary.get("pca_result_keys") or ()),
+            "result_statuses": ";".join(frozen_summary.get("pca_result_statuses") or ()),
+            "usage": frozen_summary["pca_usage"],
             "value": json.dumps(frozen_pca_diagnostics, ensure_ascii=False, sort_keys=True),
             "reason": "",
         })
@@ -3025,6 +3086,11 @@ def generate_scientific_report(
         "section": "frame_source", "result_keys": str(row.get("result_key") or ""),
         "value": json.dumps(row, ensure_ascii=False, sort_keys=True), "reason": "",
     } for row in frame_sources)
+    for component, entries in frozen_summary["component_reasons"].items():
+        summary_rows.extend({
+            "section": component, "result_keys": entry["result_key"],
+            "value": "", "reason": entry["reason"], "usage": "unknown/not recorded",
+        } for entry in entries)
     if not summary_rows:
         summary_rows.append({
             "section": "unavailable", "result_keys": "", "value": "",
@@ -3034,7 +3100,7 @@ def generate_scientific_report(
     summary_writer = csv.DictWriter(
         summary_handle,
         fieldnames=("run_id", "execution_id", "result_set_digest", "section",
-                    "result_keys", "value", "reason"),
+                    "result_keys", "result_statuses", "usage", "value", "reason"),
     )
     summary_writer.writeheader()
     for row in summary_rows:
@@ -3066,6 +3132,11 @@ def generate_scientific_report(
                 )) + " |"
             )
         lines.append("")
+
+    source_reason = _summary_component_reason(frozen_summary, "frame_sources")
+    if source_reason:
+        lines.extend(["", "### 指标实际轨迹来源证据缺失", "",
+                      f"- 受影响的指标实际帧数：未知/未记录；原因：{source_reason}。", ""])
 
     lines.extend(["", "## 4. 图文结果", ""])
     for index, (record, analysis) in enumerate(zip(figure_records, analyses), start=1):
