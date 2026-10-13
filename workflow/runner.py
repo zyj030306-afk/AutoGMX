@@ -9,7 +9,6 @@ import hashlib
 import logging
 import os
 import shlex
-import shutil
 import signal
 import subprocess
 import threading
@@ -692,14 +691,42 @@ class CommandRunner:
             [Path(raw).expanduser().resolve() for raw in paths]
         )
 
-    def _executable_identity(self, argv0: str) -> dict[str, object]:
-        candidate = Path(argv0).expanduser()
-        if not candidate.is_file():
-            located = shutil.which(argv0)
-            candidate = Path(located) if located else candidate
-        records = (self._input_identity([candidate]) if current_exact_analysis_command_scope() is not None
-                   else self.bounded_fingerprint_registry.fingerprints([candidate]))
-        return records[0] if records else {"path": str(candidate), "missing": True}
+    def _executable_identity(
+        self, argv0: str, cwd: Path, environment: Mapping[str, str],
+    ) -> dict[str, object]:
+        """Fingerprint only a file selected by the actual shell=False launcher.
+
+        Windows CreateProcess search does not use the child's PATH/cwd. Bare,
+        relative, extension-completed and indirect batch launches are therefore
+        unproven here. POSIX exec uses the command cwd and effective PATH.
+        Neither platform expands '~' in argv, and execution is left unchanged.
+        """
+        unknown = {"path": argv0, "unresolved": True}
+        try:
+            candidate = Path(argv0)
+            if os.name == "nt":
+                if not candidate.is_absolute() or candidate.suffix.lower() != ".exe":
+                    return unknown
+            elif "/" in argv0:
+                candidate = candidate if candidate.is_absolute() else cwd / candidate
+            else:
+                candidate = next((
+                    cwd / directory / argv0
+                    for directory in os.get_exec_path(environment)
+                    if (cwd / directory / argv0).is_file()
+                    and os.access(cwd / directory / argv0, os.X_OK)
+                ), None)
+                if candidate is None:
+                    return unknown
+            if not candidate.is_file() or (os.name != "nt" and not os.access(candidate, os.X_OK)):
+                return unknown
+            records = (self._input_identity([candidate]) if current_exact_analysis_command_scope() is not None
+                       else self.bounded_fingerprint_registry.fingerprints([candidate]))
+            return records[0] if records else unknown
+        except (OSError, ValueError):
+            # An unreadable/ambiguous executable must not prevent execution or
+            # create reusable evidence based on a guessed backend.
+            return unknown
 
     def _output_identity(self, paths: Sequence[Path]) -> list[dict[str, object]]:
         if current_exact_analysis_command_scope() is not None:
@@ -757,7 +784,7 @@ class CommandRunner:
             "schema_version": 2,
             "autogmx_version": __version__,
             "command": list(argv),
-            "executable": self._executable_identity(str(argv[0])),
+            "executable": self._executable_identity(str(argv[0]), cwd, effective_environment),
             "cwd": str(cwd.resolve()),
             "stdin": stdin,
             "inputs": self._input_identity(required_inputs),
@@ -839,8 +866,36 @@ class CommandRunner:
         return value
 
     @staticmethod
+    def _has_execution_evidence(identity: object) -> bool:
+        """Require supported, digest-only environment and verified backend evidence."""
+        def valid_sha256(value):
+            return (isinstance(value, str) and len(value) == 64
+                    and all(character in "0123456789abcdef" for character in value))
+
+        def valid_environment(value):
+            return (isinstance(value, Mapping) and set(value) == {"schema_version", "sha256"}
+                    and type(value["schema_version"]) is int and value["schema_version"] == 1
+                    and valid_sha256(value["sha256"]))
+
+        if not isinstance(identity, Mapping) or not valid_environment(identity.get("environment_identity")):
+            return False
+        executable = identity.get("executable")
+        if (not isinstance(executable, Mapping) or executable.get("missing") or executable.get("unresolved")
+                or not valid_sha256(executable.get("sha256"))):
+            return False
+        if "scientific_identity" in identity:
+            scientific = identity["scientific_identity"]
+            return (isinstance(scientific, Mapping)
+                    and valid_environment(scientific.get("environment_identity"))
+                    and scientific["environment_identity"] == identity["environment_identity"]
+                    and scientific.get("backend") == {key: value for key, value in executable.items()
+                                                       if key not in {"path", "mtime_ns"}})
+        return True
+
+    @staticmethod
     def _command_identities_match(recorded, current) -> bool:
-        if not isinstance(recorded, Mapping):
+        if not (CommandRunner._has_execution_evidence(recorded)
+                and CommandRunner._has_execution_evidence(current)):
             return False
         if (isinstance(current, Mapping) and "scientific_identity" in current
                 and "scientific_identity" not in recorded):
@@ -879,6 +934,10 @@ class CommandRunner:
         expected_paths: Sequence[Path],
     ) -> tuple[CheckpointInspection, Mapping[str, object] | None]:
         """Validate exact or portable checkpoint evidence without publishing it."""
+        if not self._has_execution_evidence(checkpoint_identity):
+            return CheckpointInspection(
+                False, None, None, ("execution_identity_unverified",),
+            ), None
         if not expected_paths:
             return CheckpointInspection(
                 False, None, None, ("expected_outputs_required",),
@@ -1605,6 +1664,7 @@ class CommandRunner:
             self.resume
             and checkpoint_path is not None
             and checkpoint_identity is not None
+            and self._has_execution_evidence(checkpoint_identity)
             and expected_paths
             and not self.dry_run
             and result.returncode == 0
