@@ -354,6 +354,65 @@ def test_partially_available_summary_preserves_component_reasons_in_every_format
     assert all(reason in pdf_text for reason in expected.values())
 
 
+@pytest.mark.parametrize("missing_components", [
+    ("trajectory_capability",), ("pca_diagnostics",),
+    ("trajectory_capability", "pca_diagnostics"),
+])
+def test_cross_result_partial_components_keep_valid_values_and_associated_unknown_reasons(
+        tmp_path, missing_components):
+    diagnostics = {"PCAConfidenceAssessment": {"level": "LOW"}}
+    registry = AnalysisResultRegistry(RUN, EXECUTION)
+    for target in ("recorded", "partial"):
+        path, digest, role = materialized(tmp_path / target)
+        oid = f"pca:{target}"
+        record = build_bound_report_evidence(
+            standard={}, outcomes=[outcome(path, digest, oid=oid, target=target)],
+            trajectory_capability=(None if target == "partial"
+                                   and "trajectory_capability" in missing_components else capability()),
+            frame_sources=[source(path, digest, oid=oid, target=target)],
+            run_id=RUN, execution_id=EXECUTION, trajectory_roles={"aligned": role},
+        )[oid]
+        assert record["available"] is True
+        frozen = attach(record, result_key=f"pca_projection::{target}",
+                        diagnostics=(None if target == "partial"
+                                     and "pca_diagnostics" in missing_components else diagnostics))
+        registry.register(AnalysisResult("pca_projection", target, RUN, EXECUTION,
+                                         AnalysisStatus.SUCCESS, details={"report_evidence": frozen}))
+    snapshot = registry.freeze()
+    before = snapshot.to_dict()
+    projection = scientific_report._frozen_summary_evidence(snapshot)
+    assert projection["trajectory_capability"]["selected_frame_count"] == 42
+    assert projection["pca_diagnostics"] == diagnostics
+    assert len(projection["frame_sources"]) == 2
+    reasons = {"trajectory_capability": "capability_not_realized",
+               "pca_diagnostics": "result_local_diagnostics_unavailable"}
+    for component in missing_components:
+        assert projection["component_reasons"][component] == [
+            {"result_key": "pca_projection::partial", "reason": reasons[component]}]
+    report = scientific_report.generate_scientific_report(
+        tmp_path / "render", {}, ["pca"], {}, [], result_snapshot=snapshot)
+    for key in ("markdown", "html", "summary_evidence_csv", "trace", "manifest"):
+        text = Path(report[key]).read_text(encoding="utf-8-sig")
+        assert "LOW" in text and "42" in text
+        for component in missing_components:
+            assert reasons[component] in text and "pca_projection::partial" in text
+    rows = list(csv.DictReader(Path(report["summary_evidence_csv"]).open(encoding="utf-8-sig")))
+    for component in missing_components:
+        assert any(row["section"] == component and row["value"] for row in rows)
+        assert any(row["section"] == component and row["reason"] == reasons[component]
+                   and row["result_keys"] == "pca_projection::partial" and not row["value"]
+                   for row in rows)
+    frame_json = json.loads(Path(report["frame_sources"]).read_text(encoding="utf-8"))
+    assert [row["actual_frame_count"] for row in frame_json["frame_sources"]] == [42, 42]
+    assert frame_json["result_set_digest"] == snapshot.result_set_digest
+    pypdf = pytest.importorskip("pypdf")
+    pdf_text = "\n".join(page.extract_text() or "" for page in pypdf.PdfReader(report["pdf"]).pages)
+    assert "LOW" in pdf_text and "42" in pdf_text
+    for component in missing_components:
+        assert reasons[component] in pdf_text and "pca_projection::partial" in pdf_text
+    assert snapshot.to_dict() == before
+
+
 def test_source_conflict_only_suppresses_affected_rows_and_retains_reasons_across_formats(tmp_path):
     shared_path, shared_hash, shared_role = materialized(tmp_path / "shared")
     independent_path, independent_hash, independent_role = materialized(tmp_path / "independent")

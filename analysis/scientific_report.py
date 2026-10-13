@@ -2943,6 +2943,9 @@ def generate_scientific_report(
             "- PCA 诊断用途：" + frozen_summary["pca_usage"],
             *heuristic_lines,
         ]
+        pca_reason = _summary_component_reason(frozen_summary, "pca_diagnostics")
+        if pca_reason:
+            heuristic_lines.append(f"- 部分结果冻结 PCA 诊断：未知/未记录；原因：{pca_reason}。")
         section_index = next(
             (index for index, line in enumerate(lines) if str(line).startswith("## 2.")),
             len(lines),
@@ -3030,6 +3033,9 @@ def generate_scientific_report(
                         f"- {name}：{item.get('status')}；帧数 "
                         f"{item.get('frame_count', '未知')}；原因 {item.get('reason') or '无'}。"
                     )
+        capability_reason = _summary_component_reason(frozen_summary, "trajectory_capability")
+        if capability_reason:
+            lines.append(f"- 部分结果轨迹能力：未知/未记录；原因：{capability_reason}。")
     else:
         lines.extend(["", "### 轨迹能力", "",
                       f"- 所选区间实际帧数：未知/未记录；原因：{_summary_component_reason(frozen_summary, 'trajectory_capability') or frozen_evidence_reason or '冻结证据不可用'}。"])
