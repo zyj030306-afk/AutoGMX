@@ -846,14 +846,16 @@ def _write_obabel_descriptor_record(
         )
         canonical_smiles = (
             _canonical_smiles_from_output(smiles_result.stdout)
-            if smiles_result.returncode == 0 else None
+            if smiles_result.returncode == 0 and getattr(smiles_result, "output_complete", True)
+            else None
         )
         key_result = runner.run(
             key_command, cwd=output_dir, required_inputs=[mol2], allow_failure=True,
         )
         key_match = (
             _INCHIKEY_OUTPUT_RE.search(key_result.stdout.upper())
-            if key_result.returncode == 0 else None
+            if key_result.returncode == 0 and getattr(key_result, "output_complete", True)
+            else None
         )
         if not canonical_smiles:
             raise ValidationError("Open Babel did not produce canonical SMILES from the normalized MOL2")
@@ -959,7 +961,7 @@ def _obabel_candidate_smiles(
         command, cwd=output_dir, required_inputs=[structure_path],
         allow_failure=True,
     )
-    if result.returncode != 0:
+    if result.returncode != 0 or not getattr(result, "output_complete", True):
         return None
     return _canonical_smiles_from_output(result.stdout)
 

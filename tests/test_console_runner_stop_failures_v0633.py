@@ -70,12 +70,8 @@ def test_stop_publication_failure_matrix(
 
     monkeypatch.setattr(runner, "_publish_runtime", injected)
 
-    def communicate(input=None, timeout=None):
-        if process.poll() is None:
-            raise subprocess.TimeoutExpired("fake-child", timeout)
-        return "kept stdout", "kept stderr"
-
-    process.communicate = communicate
+    if not streaming:
+        process.set_output("kept stdout", "kept stderr")
     run = stream_run if streaming else lambda paths: runner._run_interruptible(
         ("fake-child", "mdrun"), cwd=tmp_path, stdin=None, env=dict(os.environ),
         timeout=None, process_options={}, checkpoint_paths=paths,
@@ -239,12 +235,8 @@ def test_actual_persistence_surfaces_keep_original_failure(
     else:
         monkeypatch.setattr(runner, "_append_command_record", refuse)
 
-    def communicate(input=None, timeout=None):
-        if process.poll() is None:
-            raise subprocess.TimeoutExpired("fake-child", timeout)
-        return "output preserved", "error preserved"
-
-    process.communicate = communicate
+    if not streaming:
+        process.set_output("output preserved", "error preserved")
     with pytest.raises(CommandExecutionError) as caught:
         runner.run(
             ("fake-child", "mdrun"), cwd=tmp_path,
@@ -348,9 +340,8 @@ def test_live_pre_dispatch_failure_completes_without_signalling(
         return publish(state, **kwargs)
 
     monkeypatch.setattr(runner, "_publish_runtime", injected)
-    process.communicate = Mock(side_effect=subprocess.TimeoutExpired(
-        "fake-child", .4, output=b"partial output", stderr=b"partial error",
-    ))
+    if not streaming:
+        process.set_output("partial output", "partial error")
     paths = (tmp_path / "not-yet-verified.cpt",) if configured else ()
     completed = threading.Event()
     errors = []

@@ -129,6 +129,8 @@ def inspect_environment(runner: CommandRunner, gmx_preferred: str | None = None,
     gromacs_capabilities = None
     if gmx:
         result = runner.run([gmx, "--version"], cwd=runner.log_dir)
+        if not getattr(result, "output_complete", True):
+            raise DependencyError("COMMAND_OUTPUT_INCOMPLETE: GROMACS version probe")
         text = result.stdout + result.stderr
         gmx_version = extract_gromacs_version(text) or (
             text.splitlines()[0] if text.splitlines() else "unknown"
@@ -147,6 +149,9 @@ def inspect_environment(runner: CommandRunner, gmx_preferred: str | None = None,
         mdrun_help_result = runner.run(
             [gmx, "mdrun", "-h"], cwd=runner.log_dir, allow_failure=True,
         )
+        if not all(getattr(probe, "output_complete", True) for probe in
+                   (commands_help_result, mdrun_help_result)):
+            raise DependencyError("COMMAND_OUTPUT_INCOMPLETE: GROMACS help probe")
         gromacs_capabilities = GromacsCapabilities.parse(
             text,
             executable=gmx,
@@ -184,7 +189,11 @@ def inspect_environment(runner: CommandRunner, gmx_preferred: str | None = None,
             [nvidia_smi, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
             cwd=runner.log_dir, allow_failure=True,
         )
-        data["gpu"] = gpu.stdout.strip() if gpu.returncode == 0 else "nvidia-smi query failed"
+        data["gpu"] = (
+            gpu.stdout.strip()
+            if gpu.returncode == 0 and getattr(gpu, "output_complete", True)
+            else "nvidia-smi query failed"
+        )
     else:
         data["gpu"] = None
     if config is not None:

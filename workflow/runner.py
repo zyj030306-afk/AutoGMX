@@ -67,6 +67,8 @@ class CommandResult:
     stderr: str
     cwd: Path
     diagnostics_available: bool = True
+    output_complete: bool = True
+    output_incomplete_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -114,8 +116,115 @@ class _CheckpointObservation:
     result: object | None = None
 
 
+class _CommandOutput:
+    """Pipe owners drain in daemon threads; only the caller retains text."""
+
+    def __init__(self, process, stdin, on_output, limit):
+        self.messages = queue.Queue(maxsize=128)
+        self.discard_event = threading.Event()
+        self.post_exit = threading.Event()
+        self.limit = max(0, int(limit))
+        self.closed = 0
+        self.incomplete_reason = None
+        self.collected = {"stdout": [], "stderr": []}
+        self.callback = on_output
+        self.callback_error = None
+        self.readers = []
+
+        def enqueue(name, text):
+            while not self.discard_event.is_set():
+                try:
+                    self.messages.put((name, text), timeout=.05)
+                    return
+                except queue.Full:
+                    pass
+
+        def reader(name, pipe):
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            retained = 0
+
+            def retain(text):
+                nonlocal retained
+                overflow = False
+                if self.post_exit.is_set():
+                    encoded = text.encode("utf-8")
+                    available = max(0, self.limit - retained)
+                    overflow = len(encoded) > available
+                    text = encoded[:available].decode("utf-8", errors="ignore")
+                    retained += len(text.encode("utf-8"))
+                if text:
+                    enqueue(name, text)
+                if overflow:
+                    self.incomplete_reason = "output_retention_limit"
+                    self.discard_event.set()
+
+            try:
+                while chunk := pipe.read1(8192):
+                    if self.discard_event.is_set():
+                        continue
+                    retain(decoder.decode(chunk))
+                final = decoder.decode(b"", final=True)
+                if final:
+                    retain(final)
+            finally:
+                # A reader owns its pipe lock. Never close this from the caller.
+                pipe.close()
+                enqueue(name, None)
+
+        for name in ("stdout", "stderr"):
+            pipe = getattr(process, name, None)
+            thread = threading.Thread(target=reader, args=(name, pipe), daemon=True)
+            self.readers.append(thread)
+            thread.start()
+        self.writer = None
+        if stdin is not None:
+            def write_input():
+                try:
+                    process.stdin.write(stdin.encode("utf-8"))
+                    process.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    process.stdin.close()
+            self.writer = threading.Thread(target=write_input, daemon=True)
+            self.writer.start()
+
+    def take(self, timeout):
+        try:
+            name, text = self.messages.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return
+        if text is None:
+            self.closed += 1
+        else:
+            self.collected[name].append(text)
+            if self.callback is not None and self.callback_error is None:
+                try:
+                    self.callback(name, text)
+                except Exception as exc:
+                    self.callback_error = exc
+
+    def discard(self):
+        self.discard_event.set()
+
+    def result(self):
+        result = (
+            "".join(self.collected["stdout"]).replace("\r\n", "\n").replace("\r", "\n"),
+            "".join(self.collected["stderr"]).replace("\r\n", "\n").replace("\r", "\n"),
+            self.incomplete_reason is None, self.incomplete_reason,
+        )
+        # Readers may outlive this return. Do not let their closures retain the
+        # entire normal-running output or the user's callback indefinitely.
+        self.collected = {"stdout": [], "stderr": []}
+        self.callback = None
+        return result
+
+
 class CommandRunner:
     """Run commands without a shell and preserve a complete audit trail."""
+
+    post_stop_drain_seconds = 0.5
+    post_stop_output_limit = 1_048_576
 
     def __init__(
         self,
@@ -373,6 +482,7 @@ class CommandRunner:
         record: ProcessRecord,
         request: Mapping[str, object] | None,
         cwd: Path,
+        completion_abandoned: threading.Event | None = None,
     ) -> ProcessStopOutcome:
         """Dispatch a safe signal through the backend and bound the wait."""
         self._publish_runtime(
@@ -404,6 +514,8 @@ class CommandRunner:
                 outcome = ProcessStopOutcome(
                     "SIGNAL_SENT", pid=getattr(process, "pid", None), alive=True,
                 )
+        if completion_abandoned is not None and completion_abandoned.is_set():
+            return replace_outcome_state(outcome, "FAILED")
         self._publish_runtime(
             outcome.state, request=request, record=record,
             outcome=outcome, cwd=cwd,
@@ -421,6 +533,8 @@ class CommandRunner:
         try:
             process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
+            if completion_abandoned is not None and completion_abandoned.is_set():
+                return replace_outcome_state(outcome, "FAILED")
             timed_out = ProcessStopOutcome(
                 "SAFE_STOP_TIMEOUT", pid=getattr(process, "pid", None),
                 signal_name=outcome.signal_name, alive=True,
@@ -432,6 +546,8 @@ class CommandRunner:
             )
             return timed_out
         except (OSError, ValueError) as exc:
+            if completion_abandoned is not None and completion_abandoned.is_set():
+                return replace_outcome_state(outcome, "FAILED")
             failed = ProcessStopOutcome(
                 "SIGNAL_FAILED", pid=getattr(process, "pid", None),
                 error_type=type(exc).__name__, error_message=str(exc),
@@ -441,6 +557,8 @@ class CommandRunner:
                 outcome=failed, cwd=cwd,
             )
             return failed
+        if completion_abandoned is not None and completion_abandoned.is_set():
+            return replace_outcome_state(outcome, "FAILED")
         exited = ProcessStopOutcome(
             "PROCESS_EXITED", pid=getattr(process, "pid", None),
             signal_name=outcome.signal_name,
@@ -493,6 +611,7 @@ class CommandRunner:
         outcome: ProcessStopOutcome | None = None,
         failure: Exception | None = None, callback_error: Exception | None = None,
         stdout: str = "", stderr: str = "",
+        output_complete: bool = True, output_incomplete_reason: str | None = None,
     ) -> ProcessStopOutcome:
         """Use observed exit/verifier facts for both execution paths.
 
@@ -563,6 +682,8 @@ class CommandRunner:
                 record, outcome, primary, request=request, cwd=cwd,
                 stdout=stdout, stderr=stderr, secondary_errors=secondary_errors,
                 observation=observation, message=message,
+                output_complete=output_complete,
+                output_incomplete_reason=output_incomplete_reason,
             )
         return outcome
 
@@ -573,6 +694,7 @@ class CommandRunner:
         secondary_errors: list[Exception] | None = None,
         observation: _CheckpointObservation | None = None,
         message: str | None = None,
+        output_complete: bool = True, output_incomplete_reason: str | None = None,
     ) -> None:
         failed = replace_outcome_state(outcome, "FAILED")
         secondary_errors = secondary_errors if secondary_errors is not None else []
@@ -588,6 +710,8 @@ class CommandRunner:
             "observations_persisted": False,
             "secondary_errors": secondary_errors,
             "stdout": stdout, "stderr": stderr,
+            "output_complete": output_complete,
+            "output_incomplete_reason": output_incomplete_reason,
         }
         record.state = "FAILED"
         try:
@@ -604,6 +728,9 @@ class CommandRunner:
                 "stop_state": "FAILED", "observations_persisted": False,
                 "alive": failed.alive, "checkpoint_state": failed.checkpoint_state,
                 "error_type": type(primary).__name__, "error_message": str(primary),
+                "output_complete": output_complete,
+                "output_incomplete_reason": output_incomplete_reason,
+                "diagnostics": [] if output_complete else ["COMMAND_OUTPUT_INCOMPLETE"],
             })
         except Exception as exc:
             secondary_errors.append(exc)
@@ -1112,126 +1239,30 @@ class CommandRunner:
         replica: int = 1,
         checkpoint_paths: Sequence[Path] = (),
     ) -> tuple[CommandResult, bool, bool, ProcessStopOutcome | None]:
-        """Return command data plus the observed stop terminal state."""
-        try:
-            process = subprocess.Popen(
-                argv,
-                cwd=str(cwd),
-                stdin=subprocess.PIPE if stdin is not None else None,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=dict(env),
-                **process_options,
-            )
-        except FileNotFoundError as exc:
-            raise CommandExecutionError(
-                f"Executable not found: {argv[0]}. Check installation and PATH."
-            ) from exc
-
-        record = self._register_process(
-            process, argv=argv, cwd=cwd,
-            checkpoint_paths=checkpoint_paths,
-            stage=stage, replica=replica,
+        """Use the same pipe owners and drain budget without an output callback."""
+        return self._run_streaming(
+            argv, cwd=cwd, stdin=stdin, env=env, timeout=timeout,
+            process_options=process_options, on_output=None, stage=stage,
+            replica=replica, checkpoint_paths=checkpoint_paths,
         )
-        before = checkpoint_verifier.snapshot(checkpoint_paths)
-        deadline = time.monotonic() + float(timeout) if timeout is not None else None
-        input_payload = stdin
-        stop_outcome: ProcessStopOutcome | None = None
-        while True:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            wait_slice = 0.4 if remaining is None else min(0.4, remaining)
-            if deadline is not None and remaining <= 0:
-                # Pure deadline expiry is not a user safe-stop: no ownership
-                # signal is owed and the project/run identity may be absent.
-                # Terminate and drain whatever the child already emitted, so a
-                # timeout log keeps its partial output instead of an empty
-                # stdout and a leaked process.
-                # Give a child that has just crossed the deadline a short
-                # bounded drain window before killing it.  This preserves
-                # already-flushed startup/progress lines on slower Windows
-                # process creation without turning timeout handling into an
-                # unbounded wait.
-                stdout = stderr = ""
-                try:
-                    # Windows process creation can take longer than the
-                    # command's deliberately tiny test timeout.  A bounded
-                    # 250 ms drain window is still fail-fast, while giving a
-                    # child enough time to flush a startup/progress line.
-                    stdout, stderr = process.communicate(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    try:
-                        process.kill()
-                    except (OSError, ProcessLookupError):
-                        pass
-                    stdout, stderr = process.communicate()
-                stop_outcome = self._finalize_exited(
-                    record, process, before=before, request=None, cwd=cwd,
-                    stdout=stdout or "", stderr=stderr or "",
-                )
-                return (
-                    CommandResult(argv, 124, stdout or "", stderr or "", cwd),
-                    True, False, stop_outcome,
-                )
-            try:
-                stdout, stderr = process.communicate(
-                    input=input_payload,
-                    timeout=wait_slice,
-                )
-                stop_outcome = self._finalize_exited(
-                    record, process, before=before, request=None, cwd=cwd,
-                    stdout=stdout or "", stderr=stderr or "",
-                )
-                return (
-                    CommandResult(
-                        argv, int(process.returncode or 0), stdout or "", stderr or "", cwd,
-                    ),
-                    False,
-                    False,
-                    stop_outcome,
-                )
-            except subprocess.TimeoutExpired as expired:
-                input_payload = None
-                stop_request = self._matching_stop_request(cwd)
-                if stop_request is not None:
-                    failure = None
-                    try:
-                        self._publish_runtime(
-                            "STOP_REQUESTED", request=stop_request,
-                            record=record, cwd=cwd,
-                        )
-                        update_stop_request_status(
-                            self.stop_file,
-                            "STOP_REQUESTED",
-                            details={"command": list(argv), "cwd": str(cwd)},
-                        )
-                        stop_outcome = self._stop_outcome(
-                            process, argv=argv, record=record,
-                            request=stop_request, cwd=cwd,
-                        )
-                    except Exception as exc:
-                        failure = exc
-                    # communicate retains already collected output on timeout;
-                    # do not discard it when a failed stop leaves a live child.
-                    stdout = expired.output or ""
-                    stderr = expired.stderr or ""
-                    if isinstance(stdout, bytes):
-                        stdout = stdout.decode("utf-8", errors="replace")
-                    if isinstance(stderr, bytes):
-                        stderr = stderr.decode("utf-8", errors="replace")
-                    if process.poll() is not None:
-                        stdout, stderr = process.communicate()
-                    stop_outcome = self._complete_stop(
-                        record, process, before=before, request=stop_request,
-                        cwd=cwd, outcome=stop_outcome, failure=failure,
-                        stdout=stdout or "", stderr=stderr or "",
-                    )
-                    return (
-                        CommandResult(argv, 130, stdout or "", stderr or "", cwd),
-                        False, True, stop_outcome,
-                    )
+
+    def _bounded_output_drain(self, output, workers, deadline):
+        """All output/worker cleanup spends one monotonic remaining budget."""
+        while output.closed < 2 and output.incomplete_reason is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                break
+            output.take(min(.05, remaining))
+        output.discard()
+        # The queue is bounded and readers stop enqueueing on discard. Keep
+        # already accepted text even if EOF or a capacity notice won the race.
+        while not output.messages.empty():
+            output.take(0)
+        for worker in workers:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if output.closed < 2 and output.incomplete_reason is None:
+            output.incomplete_reason = "pipe_eof_timeout"
+        return output.result()
 
     def _run_streaming(
         self, argv, *, cwd, stdin, env, timeout, process_options, on_output,
@@ -1250,93 +1281,39 @@ class CommandRunner:
             stage=stage, replica=replica,
         )
         before = checkpoint_verifier.snapshot(checkpoint_paths)
-        messages = queue.Queue(maxsize=128)
-        discard_output = threading.Event()
-
-        def enqueue(name, text):
-            # After a live return the caller is no longer a queue consumer.
-            # Existing readers keep draining the pipes, discarding later data
-            # with bounded memory. Timed puts also release a reader already
-            # waiting on a full queue when the caller switches modes.
-            while not discard_output.is_set():
-                try:
-                    messages.put((name, text), timeout=.05)
-                    return
-                except queue.Full:
-                    pass
-
-        def reader(name, pipe):
-            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-            try:
-                while chunk := pipe.read1(8192):
-                    text = decoder.decode(chunk)
-                    if text:
-                        enqueue(name, text)
-                final = decoder.decode(b'', final=True)
-                if final:
-                    enqueue(name, final)
-            finally:
-                pipe.close()
-                enqueue(name, None)
-        readers = [threading.Thread(target=reader, args=(name, pipe), daemon=True)
-                   for name, pipe in [('stdout', process.stdout), ('stderr', process.stderr)]]
-        for thread in readers:
-            thread.start()
-        writer = None
-        if stdin is not None:
-            def write_input():
-                try:
-                    process.stdin.write(stdin.encode('utf-8'))
-                    process.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    pass
-                finally:
-                    process.stdin.close()
-            writer = threading.Thread(target=write_input, daemon=True)
-            writer.start()
-        collected = {'stdout': [], 'stderr': []}
-        closed = 0
+        output = _CommandOutput(process, stdin, on_output, self.post_stop_output_limit)
         started = time.monotonic()
         timed_out = cancelled = False
         stop_thread = None
         stop_outcome = None
         stop_request = None
-        callback_error = None
         dispatch_error = None
         dispatch_complete = threading.Event()
+        completion_abandoned = threading.Event()
+        drain_deadline = None
         while True:
-            try:
-                name, text = messages.get(timeout=.05)
-                if text is None:
-                    closed += 1
-                else:
-                    collected[name].append(text)
-                    if callback_error is None:
-                        try:
-                            on_output(name, text)
-                        except Exception as exc:
-                            callback_error = exc
-            except queue.Empty:
-                pass
+            output.take(.05)
             if stop_thread is None and not dispatch_complete.is_set() and process.poll() is None:
                 request = self._matching_stop_request(cwd)
                 timed_out = timeout is not None and time.monotonic() - started >= timeout
                 cancelled = request is not None
-                if timed_out or cancelled or callback_error is not None:
+                if timed_out or cancelled or output.callback_error is not None:
                     stop_request = request
-                    if timed_out and request is None and callback_error is None:
+                    if timed_out and request is None and output.callback_error is None:
                         # A plain command timeout is not a safe-stop request.
                         # Kill directly, then let the reader threads drain so
                         # commands.log retains output emitted before expiry.
                         # Allow a short startup grace on Windows where process
                         # creation may outlive a sub-second command timeout.
-                        time.sleep(0.15)
+                        time.sleep(0.25)
                         try:
                             if process.poll() is None:
                                 process.kill()
                         except (OSError, ProcessLookupError):
                             pass
-                        continue
+                        drain_deadline = time.monotonic() + self.post_stop_drain_seconds
+                        output.post_exit.set()
+                        break
                     if request is not None:
                         try:
                             self._publish_runtime(
@@ -1357,6 +1334,7 @@ class CommandRunner:
                             stop_outcome = self._stop_outcome(
                                 process, argv=argv, record=record,
                                 request=stop_request, cwd=cwd,
+                                completion_abandoned=completion_abandoned,
                             )
                         except Exception as exc:
                             dispatch_error = exc
@@ -1366,46 +1344,35 @@ class CommandRunner:
                         stop_thread = threading.Thread(target=dispatch_stop, daemon=True)
                         stop_thread.start()
             process_exited = process.poll() is not None
-            if process_exited and closed >= 2:
+            if process_exited or dispatch_complete.is_set():
+                drain_deadline = time.monotonic() + self.post_stop_drain_seconds
+                output.post_exit.set()
                 break
-            if dispatch_complete.is_set() and dispatch_error is not None and not process_exited:
-                # A failed pre-signal dispatcher owes no future outcome. Keep
-                # the owned child alive and return failure to the caller.
-                discard_output.set()
-                break
-            if (
-                stop_outcome is not None
-                and stop_outcome.state in {"SAFE_STOP_TIMEOUT", "SIGNAL_FAILED"}
-                and not process_exited
-            ):
-                # The GUI/CLI regains control while an unresolved process stays
-                # alive. Reader threads keep draining later output without a
-                # queue consumer or unbounded retained output after return.
-                discard_output.set()
-                break
-        if process.poll() is not None:
-            # Pipe EOF can precede the stop dispatcher's outcome assignment.
-            # Observe its completed result before finalization/checkpoint
-            # classification; a later join could overwrite that decision.
-            # Do not join an unresolved live process's timeout/failure path.
-            if stop_thread is not None:
-                stop_thread.join()
-        elif stop_thread is not None and dispatch_complete.is_set():
-            stop_thread.join()
-        for thread in readers:
-            if process.poll() is not None:
-                thread.join(timeout=2)
-        if writer:
-            writer.join(timeout=2)
+        # Observe dispatcher completion before assigning checkpoint/stop state,
+        # even when EOF arrives first. Its join shares the output budget.
+        if stop_thread is not None:
+            stop_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
+            if stop_thread.is_alive() and dispatch_error is None:
+                completion_abandoned.set()
+                dispatch_error = TimeoutError("Stop dispatcher did not complete within drain budget")
+        if dispatch_error is not None and process.poll() is None and on_output is not None:
+            # Preserve the callback path's pre-dispatch failure contract: the
+            # unresolved owned process drains in discard mode after failure.
+            output.discard()
+            while not output.messages.empty():
+                output.messages.get_nowait()
+            output.incomplete_reason = "pipe_eof_timeout"
+        workers = [*output.readers, *([output.writer] if output.writer else [])]
+        stdout, stderr, complete, reason = self._bounded_output_drain(output, workers, drain_deadline)
         code = 130 if cancelled else 124 if timed_out else process.returncode
-        result = CommandResult(argv, code,
-            ''.join(collected['stdout']).replace('\r\n', '\n').replace('\r', '\n'),
-            ''.join(collected['stderr']).replace('\r\n', '\n').replace('\r', '\n'), cwd)
+        result = CommandResult(argv, code, stdout, stderr, cwd,
+            output_complete=complete, output_incomplete_reason=reason)
         stop_outcome = self._complete_stop(
             record, process, before=before,
             request=stop_request if not timed_out else None, cwd=cwd,
             outcome=stop_outcome, failure=dispatch_error,
-            callback_error=callback_error, stdout=result.stdout, stderr=result.stderr,
+            callback_error=output.callback_error, stdout=result.stdout, stderr=result.stderr,
+            output_complete=complete, output_incomplete_reason=reason,
         )
         return result, timed_out, cancelled, stop_outcome
 
@@ -1536,6 +1503,9 @@ class CommandRunner:
                         "stdout": result.stdout,
                         "stderr": result.stderr,
                         "checkpoint_diagnostics_available": diagnostics_available,
+                        "output_complete": result.output_complete,
+                        "output_incomplete_reason": result.output_incomplete_reason,
+                        "diagnostics": [],
                         "timed_out": False,
                         "cancelled": False,
                         "resumed": True,
@@ -1600,6 +1570,9 @@ class CommandRunner:
             "returncode": result.returncode,
             "stdout": result.stdout,
             "stderr": result.stderr,
+            "output_complete": result.output_complete,
+            "output_incomplete_reason": result.output_incomplete_reason,
+            "diagnostics": [] if result.output_complete else ["COMMAND_OUTPUT_INCOMPLETE"],
             "timed_out": timed_out,
             "cancelled": cancelled,
             "stop_state": stop_outcome.state if stop_outcome else None,
@@ -1615,6 +1588,8 @@ class CommandRunner:
                 self._raise_stop_failure(
                     process_record, stop_outcome, exc, request=None, cwd=cwd,
                     stdout=result.stdout, stderr=result.stderr,
+                    output_complete=result.output_complete,
+                    output_incomplete_reason=result.output_incomplete_reason,
                 )
             raise
 
@@ -1642,6 +1617,10 @@ class CommandRunner:
             )
         if timed_out:
             return result
+        if not result.output_complete and not allow_failure:
+            raise CommandExecutionError(
+                f"COMMAND_OUTPUT_INCOMPLETE ({result.output_incomplete_reason}): {display}"
+            )
         fatal_tokens = ("Fatal error", "Particle coordinate is nan")
         if (result.returncode != 0 or any(t in combined for t in fatal_tokens)) and not allow_failure:
             tail = combined[-4000:].strip()
@@ -1668,6 +1647,7 @@ class CommandRunner:
             and expected_paths
             and not self.dry_run
             and result.returncode == 0
+            and result.output_complete
         ):
             self._write_json_atomic(checkpoint_path, {
                 "schema_version": 2,

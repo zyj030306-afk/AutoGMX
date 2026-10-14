@@ -68,6 +68,8 @@ def _reject_unsupported_mmpbsa_gromacs(
     version_result = runner.run(
         [gmx, "--version"], cwd=output_dir, allow_failure=True, timeout=30,
     )
+    if not getattr(version_result, "output_complete", True):
+        raise DependencyError("COMMAND_OUTPUT_INCOMPLETE: GROMACS version probe")
     version_text = version_result.stdout + "\n" + version_result.stderr
     version = extract_gromacs_version(version_text)
     year = gromacs_release_year(version)

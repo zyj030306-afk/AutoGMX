@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from config.version_policy import extract_gromacs_version, gromacs_release_year
 from ..runner import CommandRunner
+from ..errors import DependencyError
 
 
 def _field(text: str, name: str) -> str | None:
@@ -134,12 +135,16 @@ def probe_gromacs_capabilities(
 ) -> GromacsCapabilities:
     """Probe version/help without assuming that every new command is present."""
     version = runner.run([executable, "--version"], cwd=runner.log_dir)
+    if not getattr(version, "output_complete", True):
+        raise DependencyError("COMMAND_OUTPUT_INCOMPLETE: GROMACS version probe")
     commands = runner.run(
         [executable, "help", "commands"], cwd=runner.log_dir, allow_failure=True,
     )
     mdrun = runner.run(
         [executable, "mdrun", "-h"], cwd=runner.log_dir, allow_failure=True,
     )
+    if not all(getattr(probe, "output_complete", True) for probe in (commands, mdrun)):
+        raise DependencyError("COMMAND_OUTPUT_INCOMPLETE: GROMACS help probe")
     return GromacsCapabilities.parse(
         version.stdout + version.stderr,
         executable=executable,

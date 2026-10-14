@@ -14,10 +14,14 @@ from workflow.errors import CommandExecutionError
 
 
 class _ExitPipe:
-    def __init__(self, exited):
+    def __init__(self, exited, prior=b""):
         self.exited = exited
+        self.prior = prior
 
     def read1(self, _size):
+        if self.prior:
+            prior, self.prior = self.prior, b""
+            return prior
         assert self.exited.wait(5), "fixture process was not released"
         return b""
 
@@ -38,6 +42,10 @@ class _Process:
 
     def poll(self):
         return self.returncode
+
+    def set_output(self, stdout, stderr):
+        self.stdout = _ExitPipe(self.exited, stdout.encode("utf-8"))
+        self.stderr = _ExitPipe(self.exited, stderr.encode("utf-8"))
 
     def finish(self):
         self.returncode = 0

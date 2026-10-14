@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -34,6 +35,8 @@ class _InterruptibleProcess:
         self.kill = Mock()
         self.send_signal = Mock()
         self.wait = Mock(side_effect=subprocess.TimeoutExpired("gmx", 0.01))
+        self.stdout = io.BufferedReader(io.BytesIO())
+        self.stderr = io.BufferedReader(io.BytesIO())
 
     def poll(self):
         return self.returncode
