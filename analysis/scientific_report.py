@@ -2841,7 +2841,8 @@ def generate_scientific_report(
             "kind": analysis["kind"],
             "statistical_basis": basis,
             "n_points": stats.get("n_points", stats.get("n_frames", "")),
-            "value": stats.get("value", ""),
+            "value": (stats.get("value", stats.get("mean", ""))
+                      if basis == "snapshot" else stats.get("value", "")),
             "temporal_semantics": stats.get("temporal_semantics", ""),
             "object_a": object_a.get("name", ""),
             "object_a_component_id": object_a.get("component_id", ""),
@@ -3204,7 +3205,7 @@ def generate_scientific_report(
                     lines.append(f"- {label}：{_format(stats[key])}")
         elif stats and basis == "snapshot":
             lines.extend([
-                f"- 单帧数值：{_format(stats.get('value'))}",
+                f"- 单帧数值：{_format(stats.get('value', stats.get('mean')))}",
                 "- n=1；模式=SNAPSHOT；时间统计、SD、趋势与稳定性判断不适用。",
             ])
         elif stats and basis == "residue_or_atom_positions":

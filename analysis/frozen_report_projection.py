@@ -73,8 +73,6 @@ def _number(value: Any) -> str:
 
 def _basis(stats: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
     semantics = str(stats.get('temporal_semantics') or '').upper()
-    if semantics == 'SNAPSHOT' or stats.get('n_points') == 1 or stats.get('n_frames') == 1:
-        return 'snapshot'
     if semantics == 'NON_TEMPORAL':
         hinted = metadata.get('statistical_basis')
         return str(hinted) if hinted in {
@@ -82,8 +80,17 @@ def _basis(stats: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
             'sampled_conformations', 'sampled_probability_surface', 'matrix_cells',
             'histogram_bins',
         } else 'non_temporal'
+    if semantics == 'SNAPSHOT':
+        return 'snapshot'
     if semantics == 'TIME_SERIES':
+        # A declared time series with exactly one observed point has no time
+        # variation to analyse; it stays under the snapshot guard and never
+        # reports SD/CI/ESS/ACF, drift, or convergence.
+        if stats.get('n_points') == 1 or stats.get('n_frames') == 1:
+            return 'snapshot'
         return 'time_series'
+    # Absent or unknown temporal semantics must not infer an MD frame from a
+    # single point; a conservative frozen_result keeps temporal statistics out.
     return 'frozen_result'
 
 
