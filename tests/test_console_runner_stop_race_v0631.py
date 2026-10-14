@@ -218,8 +218,8 @@ def test_dispatch_persistence_failure_retains_missing_checkpoint(
             # process event and dispatcher-entry handshake.
             process.finish()
             options["dispatch_entered"].set()
-            if delayed:
-                assert options["dispatch_release"].wait(5)
+            # SIGNAL_DISPATCHING now belongs to the caller, before worker
+            # startup. A failed durable dispatch must never start that worker.
             raise failure
         return publish(state, **kwargs)
 

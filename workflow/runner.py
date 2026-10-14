@@ -116,6 +116,42 @@ class _CheckpointObservation:
     result: object | None = None
 
 
+class _StopDispatch:
+    """One command's memory-only handoff; runtime writes belong to its caller."""
+
+    def __init__(self):
+        self.completed = threading.Event()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._events = []
+        self.outcome = None
+        self.error = None
+
+    def publish(self, outcome):
+        # The worker emits at most a signal result and a wait result. This
+        # lock never surrounds backend calls, process waits or publication I/O.
+        with self._lock:
+            if not self._closed:
+                self._events.append(outcome)
+
+    def finish(self, outcome=None, error=None):
+        with self._lock:
+            if not self._closed:
+                self.outcome, self.error = outcome, error
+                self.completed.set()
+
+    def take(self):
+        with self._lock:
+            events, self._events = self._events, []
+            return events
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            events, self._events = self._events, []
+            return events, self.outcome, self.error
+
+
 class _CommandOutput:
     """Pipe owners drain in daemon threads; only the caller retains text."""
 
@@ -482,12 +518,9 @@ class CommandRunner:
         record: ProcessRecord,
         request: Mapping[str, object] | None,
         cwd: Path,
-        completion_abandoned: threading.Event | None = None,
+        dispatch: _StopDispatch,
     ) -> ProcessStopOutcome:
-        """Dispatch a safe signal through the backend and bound the wait."""
-        self._publish_runtime(
-            "SIGNAL_DISPATCHING", request=request, record=record, cwd=cwd,
-        )
+        """Dispatch/wait on a detached record; hand observations to the caller."""
         if self.process_backend is not None:
             try:
                 result = self.process_backend.request_safe_stop(
@@ -514,17 +547,8 @@ class CommandRunner:
                 outcome = ProcessStopOutcome(
                     "SIGNAL_SENT", pid=getattr(process, "pid", None), alive=True,
                 )
-        if completion_abandoned is not None and completion_abandoned.is_set():
-            return replace_outcome_state(outcome, "FAILED")
-        self._publish_runtime(
-            outcome.state, request=request, record=record,
-            outcome=outcome, cwd=cwd,
-        )
+        dispatch.publish(outcome)
         if outcome.state in {"SIGNAL_FAILED", "PROCESS_EXITED"}:
-            if outcome.state == "PROCESS_EXITED":
-                self._update_process_terminal(
-                    record, process, state="PROCESS_EXITED", cwd=cwd,
-                )
             return outcome
         grace = (
             self.safe_stop_grace_mdrun
@@ -533,42 +557,25 @@ class CommandRunner:
         try:
             process.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            if completion_abandoned is not None and completion_abandoned.is_set():
-                return replace_outcome_state(outcome, "FAILED")
             timed_out = ProcessStopOutcome(
                 "SAFE_STOP_TIMEOUT", pid=getattr(process, "pid", None),
                 signal_name=outcome.signal_name, alive=True,
             )
-            record.alive = True
-            self._publish_runtime(
-                "SAFE_STOP_TIMEOUT", request=request, record=record,
-                outcome=timed_out, cwd=cwd,
-            )
+            dispatch.publish(timed_out)
             return timed_out
         except (OSError, ValueError) as exc:
-            if completion_abandoned is not None and completion_abandoned.is_set():
-                return replace_outcome_state(outcome, "FAILED")
             failed = ProcessStopOutcome(
                 "SIGNAL_FAILED", pid=getattr(process, "pid", None),
                 error_type=type(exc).__name__, error_message=str(exc),
             )
-            self._publish_runtime(
-                "SIGNAL_FAILED", request=request, record=record,
-                outcome=failed, cwd=cwd,
-            )
+            dispatch.publish(failed)
             return failed
-        if completion_abandoned is not None and completion_abandoned.is_set():
-            return replace_outcome_state(outcome, "FAILED")
         exited = ProcessStopOutcome(
             "PROCESS_EXITED", pid=getattr(process, "pid", None),
             signal_name=outcome.signal_name,
             exit_code=getattr(process, "returncode", None), alive=False,
         )
-        self._update_process_terminal(record, process, state="PROCESS_EXITED", cwd=cwd)
-        self._publish_runtime(
-            "PROCESS_EXITED", request=request, record=record,
-            outcome=exited, cwd=cwd,
-        )
+        dispatch.publish(exited)
         return exited
 
     def _verify_checkpoint(
@@ -1288,12 +1295,31 @@ class CommandRunner:
         stop_outcome = None
         stop_request = None
         dispatch_error = None
-        dispatch_complete = threading.Event()
-        completion_abandoned = threading.Event()
+        dispatch = _StopDispatch()
+        dispatch_failed = False
         drain_deadline = None
+
+        def publish_observations(events):
+            nonlocal dispatch_error
+            for observed in events:
+                if dispatch_error is not None:
+                    break
+                try:
+                    if observed.state == "PROCESS_EXITED":
+                        self._update_process_terminal(
+                            record, process, state="PROCESS_EXITED", cwd=cwd,
+                        )
+                    self._publish_runtime(
+                        observed.state, request=stop_request, record=record,
+                        outcome=observed, cwd=cwd,
+                    )
+                except Exception as exc:
+                    dispatch_error = exc
+
         while True:
             output.take(.05)
-            if stop_thread is None and not dispatch_complete.is_set() and process.poll() is None:
+            publish_observations(dispatch.take())
+            if stop_thread is None and not dispatch_failed and process.poll() is None:
                 request = self._matching_stop_request(cwd)
                 timed_out = timeout is not None and time.monotonic() - started >= timeout
                 cancelled = request is not None
@@ -1314,8 +1340,8 @@ class CommandRunner:
                         drain_deadline = time.monotonic() + self.post_stop_drain_seconds
                         output.post_exit.set()
                         break
-                    if request is not None:
-                        try:
+                    try:
+                        if request is not None:
                             self._publish_runtime(
                                 "STOP_REQUESTED", request=request,
                                 record=record, cwd=cwd,
@@ -1324,27 +1350,31 @@ class CommandRunner:
                                 self.stop_file, "STOP_REQUESTED",
                                 details={"command": list(argv), "cwd": str(cwd)},
                             )
-                        except Exception as exc:
-                            dispatch_error = exc
-                            dispatch_complete.set()
+                        self._publish_runtime(
+                            "SIGNAL_DISPATCHING", request=request,
+                            record=record, cwd=cwd,
+                        )
+                    except Exception as exc:
+                        dispatch_error = exc
+                        dispatch_failed = True
 
                     def dispatch_stop() -> None:
-                        nonlocal stop_outcome, dispatch_error
                         try:
-                            stop_outcome = self._stop_outcome(
-                                process, argv=argv, record=record,
+                            observed = self._stop_outcome(
+                                process, argv=argv, record=dispatch_record,
                                 request=stop_request, cwd=cwd,
-                                completion_abandoned=completion_abandoned,
+                                dispatch=dispatch,
                             )
                         except Exception as exc:
-                            dispatch_error = exc
-                        finally:
-                            dispatch_complete.set()
-                    if not dispatch_complete.is_set():
+                            dispatch.finish(error=exc)
+                        else:
+                            dispatch.finish(outcome=observed)
+                    if not dispatch_failed:
+                        dispatch_record = replace(record)
                         stop_thread = threading.Thread(target=dispatch_stop, daemon=True)
                         stop_thread.start()
             process_exited = process.poll() is not None
-            if process_exited or dispatch_complete.is_set():
+            if process_exited or dispatch.completed.is_set() or dispatch_error is not None:
                 drain_deadline = time.monotonic() + self.post_stop_drain_seconds
                 output.post_exit.set()
                 break
@@ -1353,8 +1383,13 @@ class CommandRunner:
         if stop_thread is not None:
             stop_thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
             if stop_thread.is_alive() and dispatch_error is None:
-                completion_abandoned.set()
                 dispatch_error = TimeoutError("Stop dispatcher did not complete within drain budget")
+        # Closing this command's mailbox is atomic with worker submission.
+        # No worker can mutate records/logs, including one paused mid-submit.
+        events, stop_outcome, worker_error = dispatch.close()
+        if dispatch_error is None:
+            dispatch_error = worker_error
+        publish_observations(events)
         if dispatch_error is not None and process.poll() is None and on_output is not None:
             # Preserve the callback path's pre-dispatch failure contract: the
             # unresolved owned process drains in discard mode after failure.

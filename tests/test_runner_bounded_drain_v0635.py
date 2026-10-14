@@ -13,6 +13,9 @@ import pytest
 
 from workflow.runner import CommandResult, CommandRunner, _CommandOutput
 from workflow.errors import CommandExecutionError, DependencyError
+from workflow.process_control import SignalResult
+from workflow.runtime_state import RuntimeStateStore
+from workflow.runner import _StopDispatch
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -275,6 +278,185 @@ def test_unfinished_dispatcher_cannot_publish_safe_checkpoint(tmp_path, monkeypa
             thread.join(timeout=3)
             assert not thread.is_alive()
         assert runner._runtime_records[process.pid].state == "FAILED"
+
+
+@pytest.mark.parametrize("submitted", [False, True], ids=["late-submit", "queued-before-cutoff"])
+def test_inflight_dispatch_publication_cannot_overwrite_failed(tmp_path, monkeypatch, submitted):
+    release = threading.Event()
+    entered = threading.Event()
+    threads = []
+    process = SimpleNamespace(pid=63592, returncode=None,
+        stdout=io.BufferedReader(io.BytesIO()), stderr=io.BufferedReader(io.BytesIO()))
+    process.poll = lambda: process.returncode
+    process.wait = lambda **kwargs: process.returncode
+    original_thread = threading.Thread
+
+    class RecordedThread(original_thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            threads.append(self)
+
+    monkeypatch.setattr("workflow.runner.threading.Thread", RecordedThread)
+    monkeypatch.setattr("workflow.runner.subprocess.Popen", lambda *a, **kw: process)
+
+    def stop(record, **kwargs):
+        process.returncode = 0
+        return SignalResult("PROCESS_EXITED", process.pid)
+
+    runner = CommandRunner(tmp_path / "logs", run_id="race-run", project_id="race-project",
+        runtime_store=RuntimeStateStore(tmp_path, "race-run", "race-project"),
+        process_backend=SimpleNamespace(request_safe_stop=stop))
+    monkeypatch.setattr(runner, "_matching_stop_request", lambda _: {"reason": "review"})
+    publish = _StopDispatch.publish
+
+    def delayed_publish(dispatch, outcome):
+        if outcome.state == "PROCESS_EXITED" and not entered.is_set():
+            if submitted:
+                publish(dispatch, outcome)
+            entered.set()
+            assert release.wait(5), "review fixture release was not issued"
+            if submitted:
+                return
+        return publish(dispatch, outcome)
+
+    monkeypatch.setattr(_StopDispatch, "publish", delayed_publish)
+    started = time.monotonic()
+    try:
+        with pytest.raises(CommandExecutionError) as caught:
+            runner._run_streaming(("fake",), cwd=tmp_path, stdin=None,
+                env=dict(os.environ), timeout=None, process_options={},
+                on_output=lambda *_: None)
+        assert entered.is_set() and isinstance(caught.value.__cause__, TimeoutError)
+        assert time.monotonic() - started < 1.5
+        assert runner._runtime_records[process.pid].state == "FAILED"
+        log_on_return = (tmp_path / "logs" / "safe_stop.jsonl").read_text(encoding="utf-8")
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    assert runner._runtime_records[process.pid].state == "FAILED"
+    log_after_release = (tmp_path / "logs" / "safe_stop.jsonl").read_text(encoding="utf-8")
+    assert log_after_release == log_on_return
+    events = log_after_release.splitlines()
+    assert json.loads(events[-1])["state"] == "FAILED"
+    runtime = json.loads((tmp_path / ".autogmx-control" / "runtime.json").read_text(encoding="utf-8"))
+    assert runtime["state"] == runtime["processes"][-1]["state"] == "FAILED"
+    commands = (tmp_path / "logs" / "commands.log").read_text(encoding="utf-8").splitlines()
+    assert json.loads(commands[-1])["stop_state"] == "FAILED"
+
+
+def test_abandoned_dispatch_does_not_block_reused_pid_generation(tmp_path, monkeypatch):
+    release = threading.Event()
+    entered = threading.Event()
+    threads = []
+    original_thread = threading.Thread
+
+    class RecordedThread(original_thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            threads.append(self)
+
+    def process():
+        child = SimpleNamespace(pid=63593, returncode=None,
+            stdout=io.BufferedReader(io.BytesIO()), stderr=io.BufferedReader(io.BytesIO()))
+        child.poll = lambda: child.returncode
+        child.wait = lambda **kwargs: child.returncode
+        return child
+
+    old, new = process(), process()
+    children = iter([old, new])
+    monkeypatch.setattr("workflow.runner.threading.Thread", RecordedThread)
+    monkeypatch.setattr("workflow.runner.subprocess.Popen", lambda *a, **kw: next(children))
+    old_records = []
+
+    def stop(record, *, process):
+        process.returncode = 0
+        if process is old:
+            old_records.append(record)
+            entered.set()
+            assert release.wait(5)
+        else:
+            # Release the abandoned generation while the new command owns
+            # this PID. Its submission cannot touch the new record or logs.
+            release.set()
+            for thread in threads:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=2)
+        return SignalResult("PROCESS_EXITED", process.pid)
+
+    runner = CommandRunner(tmp_path / "logs", process_backend=SimpleNamespace(request_safe_stop=stop))
+    monkeypatch.setattr(runner, "_matching_stop_request", lambda _: {"reason": "test"})
+    args = dict(cwd=tmp_path, stdin=None, env=dict(os.environ), timeout=None,
+        process_options={}, on_output=lambda *_: None)
+    try:
+        with pytest.raises(CommandExecutionError) as caught:
+            runner._run_streaming(("old",), **args)
+        assert entered.is_set() and isinstance(caught.value.__cause__, TimeoutError)
+        failed_record = runner._runtime_records[old.pid]
+        assert failed_record.state == "FAILED"
+        result, _, cancelled, outcome = runner._run_streaming(("new",), **args)
+        new_record = runner._runtime_records[new.pid]
+        assert result.returncode == 130 and cancelled and outcome.state == "STOPPED_SAFE"
+        assert new_record is not failed_record and new_record.state == "STOPPED_SAFE"
+        assert old_records[0] is not failed_record
+        assert failed_record.state == "FAILED"
+        events = (tmp_path / "logs" / "safe_stop.jsonl").read_text(encoding="utf-8").splitlines()
+        assert json.loads(events[-1])["state"] == "STOPPED_SAFE"
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+
+
+def test_failed_live_dispatch_retains_record_for_stop_retry(tmp_path, monkeypatch):
+    process = SimpleNamespace(pid=63594, returncode=None,
+        stdout=io.BufferedReader(io.BytesIO()), stderr=io.BufferedReader(io.BytesIO()))
+    process.poll = lambda: process.returncode
+    process.wait = lambda **kwargs: process.returncode
+    monkeypatch.setattr("workflow.runner.subprocess.Popen", lambda *a, **kw: process)
+    records = []
+
+    def stop(record, **kwargs):
+        records.append(record)
+        process.returncode = 0
+        return SignalResult("PROCESS_EXITED", process.pid)
+
+    runner = CommandRunner(tmp_path / "logs", run_id="retry-run", project_id="retry-project",
+        process_backend=SimpleNamespace(request_safe_stop=stop))
+    monkeypatch.setattr(runner, "_matching_stop_request", lambda _: {"reason": "test"})
+    publish = runner._publish_runtime
+    failure = PermissionError("dispatch publication unavailable")
+
+    def fail_dispatch(state, **kwargs):
+        if state == "SIGNAL_DISPATCHING":
+            raise failure
+        return publish(state, **kwargs)
+
+    monkeypatch.setattr(runner, "_publish_runtime", fail_dispatch)
+    with pytest.raises(CommandExecutionError) as caught:
+        runner._run_streaming(("fake",), cwd=tmp_path, stdin=None, env=dict(os.environ),
+            timeout=None, process_options={}, on_output=lambda *_: None)
+    assert caught.value.__cause__ is failure
+    record = runner._runtime_records[process.pid]
+    assert record.state == "FAILED" and record.alive and process.poll() is None
+    assert record.run_id == "retry-run" and record.project_id == "retry-project"
+    assert not records
+    monkeypatch.setattr(runner, "_publish_runtime", publish)
+    # Retry uses the retained owned record, rather than removing FAILED PIDs
+    # from ownership or permanently fencing further safe-stop publications.
+    publish("SIGNAL_DISPATCHING", record=record, cwd=tmp_path)
+    dispatch = _StopDispatch()
+    outcome = runner._stop_outcome(process, argv=("fake",), record=record,
+        request={"reason": "retry"}, cwd=tmp_path, dispatch=dispatch)
+    dispatch.close()
+    final = runner._complete_stop(record, process, before=(), request={"reason": "retry"},
+        cwd=tmp_path, outcome=outcome)
+    assert records == [record] and final.state == record.state == "STOPPED_SAFE"
+    assert record.alive is False
+    events = (tmp_path / "logs" / "safe_stop.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(events[-1])["state"] == "STOPPED_SAFE"
 
 
 @pytest.mark.parametrize("probe", ["environment-version", "environment-help", "capabilities-version", "capabilities-help", "free-energy"])
