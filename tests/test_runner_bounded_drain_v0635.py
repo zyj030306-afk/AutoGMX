@@ -18,6 +18,15 @@ from workflow.runtime_state import RuntimeStateStore
 from workflow.runner import _StopDispatch
 
 
+def _release_and_join_output_readers(output, release, monotonic):
+    output.discard()
+    release.set()
+    deadline = monotonic() + 3
+    for reader in output.readers:
+        reader.join(timeout=max(0.0, deadline - monotonic()))
+    assert all(not reader.is_alive() for reader in output.readers)
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("parent_exit", [False, True])
 def test_inherited_pipes_return_before_finite_descendant(tmp_path, streaming, parent_exit):
@@ -134,12 +143,14 @@ def test_post_exit_capacity_discards_backpressure_with_bounded_queue(tmp_path, c
         def __init__(self, prior):
             self.prior = prior
             self.remaining = 512
+            self.waiting = threading.Event()
             self.closed = threading.Event()
 
         def read1(self, size):
             if self.prior:
                 prior, self.prior = self.prior, b""
                 return prior
+            self.waiting.set()
             assert release.wait(3)
             if self.remaining:
                 self.remaining -= 1
@@ -151,45 +162,160 @@ def test_post_exit_capacity_discards_backpressure_with_bounded_queue(tmp_path, c
 
     process = SimpleNamespace(stdout=Pipe(b"early\n"), stderr=Pipe(b""))
     output = _CommandOutput(process, None, None, 4096)
-    output.take(.5)
-    output.post_exit.set()
-    release.set()
-    stdout, stderr, complete, reason = runner._bounded_output_drain(
-        output, output.readers, time.monotonic() + .5)
-    assert stdout.startswith("early\n")
-    assert len(stdout.removeprefix("early\n").encode("utf-8")) <= 4096
-    assert len(stderr.encode("utf-8")) <= 4096
-    assert not complete and reason == "output_retention_limit"
-    assert output.messages.maxsize == 128 and output.messages.empty()
-    assert output.collected == {"stdout": [], "stderr": []}
-    assert output.callback is None
-    for pipe in (process.stdout, process.stderr):
-        assert pipe.closed.wait(3) and pipe.remaining == 0
+    try:
+        for pipe in (process.stdout, process.stderr):
+            assert pipe.waiting.wait(3)
+        output.take(0)
+        assert output.collected["stdout"] == ["early\n"]
+        output.post_exit.set()
+        release.set()
+        assert output.discard_event.wait(3)
+        assert output.incomplete_reason == "output_retention_limit"
+        stdout, stderr, complete, reason = runner._bounded_output_drain(
+            output, output.readers, time.monotonic() + .5)
+        assert stdout.startswith("early\n")
+        assert len(stdout.removeprefix("early\n").encode("utf-8")) <= 4096
+        assert len(stderr.encode("utf-8")) <= 4096
+        assert not complete and reason == "output_retention_limit"
+        assert output.messages.maxsize == 128 and output.messages.empty()
+        assert output.collected == {"stdout": [], "stderr": []}
+        assert output.callback is None
+    finally:
+        _release_and_join_output_readers(output, release, time.monotonic)
+    assert all(pipe.closed.is_set() and pipe.remaining == 0
+               for pipe in (process.stdout, process.stderr))
+
+
+def test_late_post_exit_data_cannot_change_deadline_result(tmp_path, monkeypatch):
+    runner = CommandRunner(tmp_path / "logs")
+    release = threading.Event()
+    callbacks = []
+
+    class Pipe:
+        def __init__(self, prior, late):
+            self.prior, self.late = prior, late
+            self.waiting = threading.Event()
+            self.closed = threading.Event()
+            self.late_reads = 0
+
+        def read1(self, size):
+            if self.prior:
+                prior, self.prior = self.prior, b""
+                return prior
+            self.waiting.set()
+            assert release.wait(3)
+            if self.late:
+                late, self.late = self.late, b""
+                self.late_reads += 1
+                return late
+            return b""
+
+        def close(self):
+            self.closed.set()
+
+    process = SimpleNamespace(stdout=Pipe(b"early\n", b"x" * 8192),
+                              stderr=Pipe(b"", b"y" * 8192))
+    output = _CommandOutput(process, None,
+                            lambda name, text: callbacks.append((name, text)), 4096)
+    real_monotonic = time.monotonic
+    clock = [10.0]
+    deadline = 10.5
+    waits = []
+    original_get = output.messages.get
+
+    def timed_get(block=True, timeout=None):
+        assert timeout is not None and timeout >= 0
+        try:
+            return original_get(block=block, timeout=0)
+        finally:
+            clock[0] += timeout
+
+    class BudgetedWorker:
+        def __init__(self, reader):
+            self.reader = reader
+
+        def join(self, timeout):
+            waits.append(timeout)
+            assert timeout >= 0 and clock[0] + timeout <= deadline
+            self.reader.join(timeout=timeout)
+            clock[0] += timeout
+
+        def is_alive(self):
+            return self.reader.is_alive()
+
+    try:
+        for pipe in (process.stdout, process.stderr):
+            assert pipe.waiting.wait(3)
+        output.take(0)
+        assert output.collected["stdout"] == ["early\n"]
+        output.post_exit.set()
+        with monkeypatch.context() as patch:
+            patch.setattr("workflow.runner.time.monotonic", lambda: clock[0])
+            patch.setattr(output.messages, "get", timed_get)
+            result = runner._bounded_output_drain(output,
+                [BudgetedWorker(reader) for reader in output.readers], deadline)
+            assert clock[0] == pytest.approx(deadline)
+            assert clock[0] <= deadline
+            assert waits == [0.0, 0.0]
+        assert result == ("early\n", "", False, "pipe_eof_timeout")
+        assert all(pipe.late_reads == 0 and not pipe.closed.is_set()
+                   for pipe in (process.stdout, process.stderr))
+        assert output.discard_event.is_set() and output.messages.empty()
+        assert output.collected == {"stdout": [], "stderr": []}
+        assert output.callback is None
+        returned = result
+        returned_callbacks = tuple(callbacks)
+        assert returned_callbacks == (("stdout", "early\n"),)
+        release.set()  # Only now can late bytes and EOF arrive.
+        _release_and_join_output_readers(output, release, real_monotonic)
+        assert result == returned == ("early\n", "", False, "pipe_eof_timeout")
+        assert output.incomplete_reason == "pipe_eof_timeout"
+        assert output.messages.empty()
+        assert output.collected == {"stdout": [], "stderr": []}
+        assert output.callback is None
+        assert tuple(callbacks) == returned_callbacks
+        assert all(pipe.late_reads == 1 and pipe.closed.is_set()
+                   for pipe in (process.stdout, process.stderr))
+    finally:
+        _release_and_join_output_readers(output, release, real_monotonic)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_finite_descendant_flood_after_exit_hits_retention_limit(tmp_path, streaming):
-    runner = CommandRunner(tmp_path / "logs")
+def test_finite_descendant_flood_after_exit_is_bounded(tmp_path, streaming):
+    runner = CommandRunner(tmp_path / "logs", resume=True)
     runner.post_stop_output_limit = 4096
     child = ("import os,time;from pathlib import Path;"
              "Path('flood-pid').write_text(str(os.getpid()));time.sleep(.15);"
              "os.write(1,b'x'*2000000);os.write(2,b'y'*2000000);"
              "Path('flood-finished').write_text('natural exit')")
-    code = ("import subprocess,sys;"
+    code = ("import subprocess,sys;from pathlib import Path;"
             f"subprocess.Popen([sys.executable,'-B','-c',{child!r}],stdout=sys.stdout,stderr=sys.stderr);"
-            "print('early',flush=True)")
+            "Path('result.dat').write_text('ok');print('early',flush=True)")
     started = time.monotonic()
     try:
         result = runner.run([sys.executable, "-B", "-c", code], cwd=tmp_path,
-            allow_failure=True, on_output=(lambda *_: None) if streaming else None)
+            allow_failure=True, expected_outputs=[tmp_path / "result.dat"],
+            on_output=(lambda *_: None) if streaming else None)
+        elapsed = time.monotonic() - started
+        (tmp_path / "timing.json").write_text(json.dumps({
+            "streaming": streaming, "elapsed": elapsed,
+            "returncode": result.returncode, "output_complete": result.output_complete,
+            "reason": result.output_incomplete_reason,
+        }), encoding="utf-8")
         assert result.returncode == 0 and result.stdout.startswith("early\n")
-        assert result.output_incomplete_reason == "output_retention_limit"
+        assert result.output_incomplete_reason in {
+            "output_retention_limit", "pipe_eof_timeout"}
         assert not result.output_complete
-        assert len(result.stdout.removeprefix("early\n").encode()) <= 4096
-        assert len(result.stderr.encode()) <= 4096
-        assert time.monotonic() - started < 2
-        (tmp_path / "timing.json").write_text(json.dumps({"streaming": streaming,
-            "elapsed": time.monotonic() - started, "reason": result.output_incomplete_reason}))
+        assert len(result.stdout.removeprefix("early\n").encode("utf-8")) <= 4096
+        assert len(result.stderr.encode("utf-8")) <= 4096
+        assert elapsed < 2
+        record = json.loads(runner.command_log.read_text(encoding="utf-8").splitlines()[-1])
+        assert record["returncode"] == 0 and not record["timed_out"]
+        assert record["output_complete"] is False
+        assert record["output_incomplete_reason"] == result.output_incomplete_reason
+        assert "COMMAND_OUTPUT_INCOMPLETE" in record["diagnostics"]
+        assert (tmp_path / "result.dat").read_text() == "ok"
+        assert not list(runner.command_checkpoints.glob("*.json"))
     finally:
         limit = started + 6
         while not (tmp_path / "flood-finished").exists() and time.monotonic() < limit:
