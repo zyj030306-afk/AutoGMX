@@ -51,11 +51,11 @@ Baseline source SHA256: `workflow/runner.py` = `593285C94CFB3B36BFA6469C3504D4AF
 - Consumes: `_CommandOutput(process, stdin, on_output, limit)`；`.post_exit` / `.discard_event` / `.readers` / `.messages` / `.collected` / `.callback`；`CommandRunner._bounded_output_drain(output, workers, deadline)` 返回 `(stdout, stderr, complete, reason)`。
 - Produces: 新真实节点 `test_finite_descendant_flood_after_exit_is_bounded[False/True]`；保留容量节点 `test_post_exit_capacity_discards_backpressure_with_bounded_queue[ascii/invalid-utf8]`；新增 `test_late_post_exit_data_cannot_change_deadline_result`；原时钟、安全停止、正常输出和 checkpoint 用例不变。
 
-- [ ] **Step 1: Record the saved RED and inspect the exact baseline**
+- [x] **Step 1: Record the saved RED and inspect the exact baseline**
 
 读取上述独立诊断和原 `D:/autogmx/tests/repair-boundary-procmon-targeted-20261015-01/{results.xml,console.log,run.json}`，报告原失败为容量唯一预期不成立，不归因为生产回归或文件锁。记录旧 `test_finite_descendant_flood_after_exit_hits_retention_limit[False/True]` 到新节点的映射。确认 Git base 和生产 hash。不要重跑原 RED。
 
-- [ ] **Step 2: Add bounded cleanup and synchronize strict capacity**
+- [x] **Step 2: Add bounded cleanup and synchronize strict capacity**
 
 以下结构使用真实读线程、真实队列、既有 reason/event；不得手动设置 reason 或 closed。基础 helper 供两个受控测试共用：
 
@@ -101,7 +101,7 @@ assert all(pipe.closed.is_set() and pipe.remaining == 0
 
 保留 ASCII/invalid-UTF8 参数。设施等待独立于 runner 的 0.5 秒 deadline。finally 不能在第一个 thread 的断言失败后跳过其余 join。
 
-- [ ] **Step 3: Add controlled late-data/deadline coverage**
+- [x] **Step 3: Add controlled late-data/deadline coverage**
 
 一个函数局部 Pipe 有 `prior`、`late`、`waiting`、`closed` 和 `late_reads`。`read1` 返回 prior 后，先设置 waiting 并等待 release（最多 3 秒）；release 后返回一次 8192 字节 late 并累计 `late_reads`，之后返回 EOF；close 设置 closed。两条 Pipe 为 stdout prior `b"early\n"` / late `b"x" * 8192`、stderr prior 空 / late `b"y" * 8192`。在 monkeypatch 时钟前确认两个 waiting event，再用真实 `output.take(0)` 消费早期输出。
 
@@ -206,7 +206,7 @@ finally:
 
 用非空 callback 并记录调用内容，证明只有早期 stdout 触发、返回后无新 callback 调用；在释放前保存不可变调用快照，清理后比较。Fake clock 不影响 finally 的真实设施 deadline。现有 shared-join 用例负责非零预算被第一 join 消耗后的剩余为零；本用例证明 output wait 耗尽该预算。
 
-- [ ] **Step 4: Rename and strengthen the real finite flood lifecycle test**
+- [x] **Step 4: Rename and strengthen the real finite flood lifecycle test**
 
 保留两个 streaming 参数和有限自然完成/PID 清理 finally；不要更换真实进程为 Mock。改名后设 `CommandRunner(..., resume=True)`，父进程在打印早期输出前写有效 `result.dat`，run 传 `expected_outputs=[tmp_path / "result.dat"]`，让 checkpoint 不产生的断言有实际候选输出。真实 child 的两个 `os.write` 是请求量，不宣称已发出/读入总字节。
 
@@ -233,7 +233,7 @@ assert (tmp_path / "result.dat").read_text() == "ok"
 assert not list(runner.command_checkpoints.glob("*.json"))
 ```
 
-- [ ] **Step 5: Run the modified module once and self-review**
+- [x] **Step 5: Run the modified module once and self-review**
 
 ```powershell
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' `
@@ -243,7 +243,7 @@ assert not list(runner.command_checkpoints.glob("*.json"))
 
 Expected: module cases pass, existing platform skips disclosed if any, no new warning suppression. Verify JUnit/console/run.json rather than assuming completion. If failure is code/test logic, fix minimally and run only affected nodes in a new unique batch; retain every failed batch. A recurrence of the unchanged timeout/access failure is recorded and classified, not waived/retried blindly. Hash runner, check `git diff --check`, inspect all finally cleanup and unrelated preserved untracked items.
 
-- [ ] **Step 6: Commit and report for independent task review**
+- [x] **Step 6: Commit and report for independent task review**
 
 ```powershell
 git add -- tests/test_runner_bounded_drain_v0635.py
@@ -264,7 +264,7 @@ Report `D:/autogmx/tmp/sdd/2026-10-15-bounded-drain-test-hardening/task-1-report
 - Consumes: Task 1 accepted exact head, node mapping and module JUnit evidence; same stock wrapper.
 - Produces: one adjacent run, scoped source preservation checks, dated non-global-closure documentation, Task 2 report and documentation commit for independent review.
 
-- [ ] **Step 1: Verify accepted inputs and run six modules once**
+- [x] **Step 1: Verify accepted inputs and run six modules once**
 
 ```powershell
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' `
@@ -279,15 +279,15 @@ Report `D:/autogmx/tmp/sdd/2026-10-15-bounded-drain-test-hardening/task-1-report
 
 Do not run the whole repository or the parent plan's 25-module gate. Do not rerun a failed adjacent batch unchanged. If a failure occurs, save exact output/classification and produce interim documentation instead of claiming validated closure; source fixes need disposition within the authorized module or a separately approved scope.
 
-- [ ] **Step 2: Verify raw evidence, source preservation and cleanup**
+- [x] **Step 2: Verify raw evidence, source preservation and cleanup**
 
 Parse JUnit tests/failures/errors/skipped/time; compare console and run.json ExitCode/Arguments and current test hash. Read test-owned PID markers from this batch only, check those exact PIDs normally without killing/reconfiguring applications; keep conditional psutil/platform limitations explicit. Verify from the original design base that changed maintained files are only this test module and authorized docs; runner SHA256 remains baseline. No deletion, privileged tool, security action or new capture.
 
-- [ ] **Step 3: Write generated report and append maintained update**
+- [x] **Step 3: Write generated report and append maintained update**
 
 Report sections: identity (version/base/head/test hash), original RED/new node mapping, module and adjacent batches separately, all failures/errors/skips/warnings/log noise, controlled capacity/deadline coverage, cleanup/source hash/diff scope, independent Task 1 verdict, and residual gates. Maintained dated subsection links the design/plan and reports actual counts. State historical PermissionErrors unexplained, separate inherited-parent timeout limitation unchanged, parent Task 5 combined gate and final whole-branch acceptance pending, and real scientific/remote runs NOT RUN. Never rewrite old failed records or call scope-only green “全部修复”。
 
-- [ ] **Step 4: Commit docs and submit independent evidence review**
+- [x] **Step 4: Commit docs and submit independent evidence review**
 
 ```powershell
 git add -- docs/updates/v0.6.34.md docs/updates/2026-10-15-bounded-drain-test-hardening-plan.md
