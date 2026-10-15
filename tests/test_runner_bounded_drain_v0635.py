@@ -3,6 +3,7 @@
 import json
 import io
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -137,14 +138,18 @@ def test_normal_parent_exit_returns_before_released_descendant(tmp_path, monkeyp
             cleanup_errors.append(exc)
         timing["released_at"] = real_monotonic()
         caller.join(timeout=5)
-        if caller.is_alive() and process_refs and primary is not None:
-            process = process_refs[0].process
-            try:
-                if process.poll() is None:
-                    process.kill()
-            except OSError as exc:
-                cleanup_errors.append(exc)
         deadline = real_monotonic() + 3
+        if primary is not None:
+            for observed in process_refs:
+                process = observed.process
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=max(0.0, deadline - real_monotonic()))
+                    if process.poll() is None:
+                        cleanup_errors.append(AssertionError("owned parent remained alive"))
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    cleanup_errors.append(exc)
         if caller.is_alive():
             caller.join(timeout=max(0.0, deadline - real_monotonic()))
         if caller.is_alive():
@@ -161,12 +166,18 @@ def test_normal_parent_exit_returns_before_released_descendant(tmp_path, monkeyp
             except OSError as exc:
                 cleanup_errors.append(exc)
         from workflow.process_control import psutil
-        if psutil is not None and pid_path.exists():
-            pid = int(pid_path.read_text())
-            while psutil.pid_exists(pid) and real_monotonic() < deadline:
-                time.sleep(.01)
-            if psutil.pid_exists(pid):
-                cleanup_errors.append(AssertionError("descendant PID remained alive"))
+        if psutil is not None:
+            try:
+                if not pid_path.is_file():
+                    cleanup_errors.append(AssertionError("descendant PID marker missing"))
+                else:
+                    pid = int(pid_path.read_text())
+                    while psutil.pid_exists(pid) and real_monotonic() < deadline:
+                        time.sleep(.01)
+                    if psutil.pid_exists(pid):
+                        cleanup_errors.append(AssertionError("descendant PID remained alive"))
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append(exc)
         for output in outputs:
             for reader in output.readers:
                 reader.join(timeout=max(0.0, deadline - real_monotonic()))
@@ -191,11 +202,11 @@ def test_normal_parent_exit_returns_before_released_descendant(tmp_path, monkeyp
         except OSError as exc:
             cleanup_errors.append(exc)
     if primary is not None and cleanup_errors:
-        raise ExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
+        raise BaseExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
     if primary is not None:
         raise primary
     if cleanup_errors:
-        raise ExceptionGroup("cleanup failures", cleanup_errors)
+        raise BaseExceptionGroup("cleanup failures", cleanup_errors)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -314,14 +325,25 @@ def test_controlled_parent_deadline_preserves_timeout_classification(
         return output
 
     runner = CommandRunner(tmp_path / "logs", resume=True)
-    (tmp_path / "result.dat").write_text("ok", encoding="utf-8")
+    expected_output = tmp_path / "result.dat"
+    expected_output.write_text("ok", encoding="utf-8")
+    command = (sys.executable,)
+    effective_env = runner._effective_environment(None)
+    checkpoint_path, checkpoint_identity = runner._command_checkpoint(
+        command, tmp_path, None, [], [expected_output], effective_env,
+        runner._environment_identity(effective_env))
+    assert Path(command[0]).is_absolute()
+    assert expected_output.is_file() and expected_output.stat().st_size > 0
+    assert runner._has_execution_evidence(checkpoint_identity)
+    assert checkpoint_identity["executable"]["sha256"]
     monkeypatch.setattr(runner_module, "time", clock)
     monkeypatch.setattr(runner_module.subprocess, "Popen", lambda *_args, **_kwargs: process)
     monkeypatch.setattr(runner_module, "_CommandOutput", capture_output)
-    evidence = {"scenario": scenario, "streaming": streaming}
+    evidence = {"scenario": scenario, "streaming": streaming,
+                "checkpoint_eligible": True}
     try:
-        result = runner.run(["controlled-parent"], cwd=tmp_path, timeout=.7,
-            allow_failure=True, expected_outputs=[tmp_path / "result.dat"],
+        result = runner.run(command, cwd=tmp_path, timeout=.7,
+            allow_failure=True, expected_outputs=[expected_output],
             on_output=(lambda name, text: callbacks.append((name, text))) if streaming else None)
         record_text = runner.command_log.read_text(encoding="utf-8")
         record = json.loads(record_text.splitlines()[-1])
@@ -359,6 +381,7 @@ def test_controlled_parent_deadline_preserves_timeout_classification(
         assert record["output_complete"] is False
         assert record["output_incomplete_reason"] == "pipe_eof_timeout"
         assert "COMMAND_OUTPUT_INCOMPLETE" in record["diagnostics"]
+        assert not checkpoint_path.exists()
         assert not list(runner.command_checkpoints.glob("*.json"))
         assert all(not pipe.closed.is_set() and pipe.late_reads == 0
                    for pipe in (process.stdout, process.stderr))
@@ -398,13 +421,16 @@ def test_controlled_parent_deadline_preserves_timeout_classification(
             if reader.is_alive():
                 cleanup_errors.append(AssertionError("controlled output reader remained alive"))
         evidence["cleanup_errors"] = [str(exc) for exc in cleanup_errors]
-        (tmp_path / "clock.json").write_text(json.dumps(evidence), encoding="utf-8")
+        try:
+            (tmp_path / "clock.json").write_text(json.dumps(evidence), encoding="utf-8")
+        except OSError as exc:
+            cleanup_errors.append(exc)
     if primary is not None and cleanup_errors:
-        raise ExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
+        raise BaseExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
     if primary is not None:
         raise primary
     if cleanup_errors:
-        raise ExceptionGroup("cleanup failures", cleanup_errors)
+        raise BaseExceptionGroup("cleanup failures", cleanup_errors)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
