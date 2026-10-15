@@ -48,11 +48,11 @@ Maintained checkout: `C:/Users/name is zyj/Desktop/school/postgraduate/Royal Jel
 
 **Task constraints:** 全部 Global Constraints 及书面设计第 2–4 节绑定本任务。只修改上述测试源；生成物放 D:；不改生产、不运行旧整合 gate、不改其他应用、不删除证据。
 
-- [ ] **Step 1: Confirm baseline and saved RED without executing it**
+- [x] **Step 1: Confirm baseline and saved RED without executing it**
 
 记录 base/head、runner 与测试 hash，读取旧诊断与旧 `[True-True]` 的 JUnit、commands.log、timing.json。旧结果是已保存 RED，不宣称新运行。将四个旧参数的 normal-exit/timeout 责任映射到两个真实及六个受控用例；保留所有旧证据路径。
 
-- [ ] **Step 2: Replace real lifecycle case with bounded readiness/release**
+- [x] **Step 2: Replace real lifecycle case with bounded readiness/release**
 
 父进程等待后代 ready 上限 5 秒；后代等待 release 上限 15 秒，区别 `released` 与 `safety-expired` 结果。父进程写有效 result.dat 和 `descendant launched\n` 后退出。测试将 runner 调用放入拥有的线程，看门限 10 秒；公共 run 使用 `timeout=None`、resume=True、有有效 expected_outputs。用原 Popen 的透明包装记录首次观察退出，保存返回快照后再断言：
 
@@ -77,7 +77,7 @@ assert not list(runner.command_checkpoints.glob("*.json"))
 
 保存 traceback/主要异常，finally 无条件 release；给调用线程 5 秒完成；仅失败路径可通过原句柄终止仍活着的父进程，再共享 3 秒预算回收。后代必须自然 released，保险到期不是成功；有界核验 PID 消失和捕获的 reader 回收。聚合主要/清理错误，不能在第一条 join/assert 后遗漏其余清理。不得用杀后代或提前 release 帮助成功断言。timing.json 在主要断言前记录观察/返回，finally 追加 release/自然完成及清理错误；所有内容非敏感。
 
-- [ ] **Step 3: Add controlled clock/process cases using real output logic**
+- [x] **Step 3: Add controlled clock/process cases using real output logic**
 
 私有 clock proxy 提供 monotonic、sleep，其余属性委托真实 time；只 patch `workflow.runner.time` 引用，不 patch 共享 time 模块。进程替身 `poll` 根据 clock 返回 None/0，killed 场景 kill 一次后真实替身码为 -9。`before-deadline` 在 0.2 秒退出；`grace-exit` 在 0.8 秒退出；`killed` 在 kill 前一直存活。设置命令 timeout=0.7。
 
@@ -110,7 +110,7 @@ assert not list(runner.command_checkpoints.glob("*.json"))
 
 读取真实 safe_stop/runtime 证据，断言 grace-exit 的实际 exit_code=0 而命令仍 timed_out/code124；killed 实际 exit_code=-9；normal 为0。不 stub `_complete_stop` 或最终命令结果。每场景保存非敏感 clock/预算/实际码/分类证据以支持审查。
 
-- [ ] **Step 4: Run modified module once and inspect raw results**
+- [x] **Step 4: Run modified module once and inspect raw results**
 
 ```powershell
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' `
@@ -120,7 +120,7 @@ assert not list(runner.command_checkpoints.glob("*.json"))
 
 Expected: 全模块 35 cases（原31减4加8），无新增 skip，明确保留日志噪声。若实际收集不同先核对节点，不改数字掩盖漏测。任何失败保存并诊断，不自动重试；真实实现缺陷可修复后仅以新唯一 `inherited-timeout-task1-fix<N>-20261015-01` 批次执行覆盖修改的具体节点。若未知文件访问失败再次出现，原批保持失败，报告证据，不加 retry 或静默跳过。
 
-- [ ] **Step 5: Self-review, commit, report**
+- [x] **Step 5: Self-review, commit, report**
 
 核对 diff 仅测试、runner hash不变、旧其他测试逻辑不变、父/后代/reader/caller全部清理、日志与结果一致。`fix` 技能 Yarn命令不适用本Python仓库，执行 scoped `git diff --check` 和上述测试，不格式化无关文件。
 
@@ -138,7 +138,7 @@ git commit -m 'test: separate inherited-pipe lifecycle from timeout classificati
 
 **Interfaces:** Consumes Task 1 accepted exact commit、node mapping、module raw evidence；Produces one adjacent batch and truthful documentation commit。全部 Global Constraints 绑定本任务；不重新做旧补充、不改外部应用或未知文件访问行为。
 
-- [ ] **Step 1: Check accepted source identity and run exactly six modules once**
+- [x] **Step 1: Check accepted source identity and run exactly six modules once**
 
 ```powershell
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' `
@@ -153,15 +153,15 @@ git commit -m 'test: separate inherited-pipe lifecycle from timeout classificati
 
 Expected: 306 cases（旧相邻302加4），既有12 skips须按实际类别核验，不能由预期替代原证据。失败先保存和分类，不重跑相同批、不扩大为25模块或全仓库；未绿色时写 interim 而非 closure。
 
-- [ ] **Step 2: Verify raw counts, unchanged production and cleanup**
+- [x] **Step 2: Verify raw counts, unchanged production and cleanup**
 
 用 PowerShell `[xml](Get-Content results.xml -Raw)` 核对 tests/failures/errors/skipped/time；比较console、run.json的Arguments和ExitCode；记录pytest.log字节数/实际内容，不把logger级别当pytest失败数。检查本次精确PID及清理证据，不影响其他进程。`git diff 1eddddb..HEAD --name-only`和hash确认仅授权测试/文档、runner不变，无额外源码文件。
 
-- [ ] **Step 3: Write report and append maintained update**
+- [x] **Step 3: Write report and append maintained update**
 
 报告包含版本/base/accepted head/test hash、原RED及四→八节点映射、单模块与相邻批次分列、完整pass/fail/error/skip/time/exit与噪声、真实返回前持管道/受控三个场景证据、清理/hash/diff、Task1独立审查路径、全部残余限制。说明本次不改生产，未知文件访问失败未修复，父Task5整合与whole-branch接受仍pending；真实UU/GROMACS/MD/Linux/HPC/广泛科学与安全验证NOT RUN。`v0.6.34.md`追加同样分类事实，不改写旧失败或旧补充结论。
 
-- [ ] **Step 4: Commit scoped docs and report for independent review**
+- [x] **Step 4: Commit scoped docs and report for independent review**
 
 ```powershell
 git add -- docs/updates/v0.6.34.md docs/updates/2026-10-15-inherited-pipe-timeout-test-plan.md
