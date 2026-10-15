@@ -3,9 +3,11 @@
 import json
 import io
 import os
+import subprocess
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,48 +30,381 @@ def _release_and_join_output_readers(output, release, monotonic):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("parent_exit", [False, True])
-def test_inherited_pipes_return_before_finite_descendant(tmp_path, streaming, parent_exit):
+def test_normal_parent_exit_returns_before_released_descendant(tmp_path, monkeypatch, streaming):
     runner = CommandRunner(tmp_path / "logs", resume=True)
-    child = ("import time,os;from pathlib import Path;Path('descendant-pid').write_text(str(os.getpid()));time.sleep(3);"
-             "Path('descendant-finished').write_text('natural exit')")
+    real_monotonic = time.monotonic
+    real_popen = subprocess.Popen
+    real_output = _CommandOutput
+    release = tmp_path / "descendant-release"
+    finished = tmp_path / "descendant-finished"
+    pid_path = tmp_path / "descendant-pid"
+    child = ("import os,time;from pathlib import Path;"
+             "Path('descendant-pid').write_text(str(os.getpid()));"
+             "Path('descendant-ready').write_text('ready');"
+             "deadline=time.monotonic()+15;"
+             "\nwhile not Path('descendant-release').exists() and time.monotonic()<deadline: time.sleep(.01)"
+             "\nPath('descendant-finished').write_text('released' if Path('descendant-release').exists() else 'safety-expired')")
     code = ("import subprocess,sys,time;from pathlib import Path;"
             f"subprocess.Popen([sys.executable,'-B','-c',{child!r}],stdout=sys.stdout,stderr=sys.stderr);"
-            "Path('result.dat').write_text('ok');print('descendant launched',flush=True);"
-            + ("" if parent_exit else "time.sleep(10)"))
-    started = time.monotonic()
+            "deadline=time.monotonic()+5;"
+            "\nwhile not Path('descendant-ready').exists() and time.monotonic()<deadline: time.sleep(.01)"
+            "\nif not Path('descendant-ready').exists(): raise RuntimeError('descendant not ready')"
+            "\nPath('result.dat').write_text('ok');print('descendant launched',flush=True)")
+    process_refs = []
+    outputs = []
+    holder = {}
+    timing = {"streaming": streaming}
+    cleanup_errors = []
+    primary = None
+
+    class ObservedProcess:
+        def __init__(self, process):
+            self.process = process
+            self.first_exit_observed = None
+
+        def poll(self):
+            result = self.process.poll()
+            if result is not None and self.first_exit_observed is None:
+                self.first_exit_observed = real_monotonic()
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self.process, name)
+
+    def observed_popen(*args, **kwargs):
+        process = ObservedProcess(real_popen(*args, **kwargs))
+        process_refs.append(process)
+        return process
+
+    def capture_output(*args, **kwargs):
+        output = real_output(*args, **kwargs)
+        outputs.append(output)
+        return output
+
+    monkeypatch.setattr("workflow.runner.subprocess.Popen", observed_popen)
+    monkeypatch.setattr("workflow.runner._CommandOutput", capture_output)
+
+    def call_runner():
+        try:
+            result = runner.run([sys.executable, "-B", "-c", code], cwd=tmp_path,
+                timeout=None, allow_failure=True, expected_outputs=[tmp_path / "result.dat"],
+                on_output=(lambda *_: None) if streaming else None)
+            holder["result"] = result
+            holder["returned_at"] = real_monotonic()
+            holder["return_snapshot"] = {
+                "release_exists": release.exists(), "descendant_finished": finished.exists()}
+        except BaseException as exc:
+            holder["error"] = exc
+            holder["traceback"] = traceback.format_exc()
+
+    caller = threading.Thread(target=call_runner, name="inherited-pipe-runner")
+    caller.start()
     try:
-        result = runner.run([sys.executable, "-B", "-c", code], cwd=tmp_path,
-            timeout=.7, allow_failure=True, expected_outputs=[tmp_path / "result.dat"],
-            on_output=(lambda *_: None) if streaming else None)
-        elapsed = time.monotonic() - started
-        (tmp_path / "timing.json").write_text(json.dumps({"streaming": streaming,
-            "parent_exit": parent_exit, "elapsed": elapsed, "returncode": result.returncode}))
-        assert result.returncode == (0 if parent_exit else 124)
-        assert elapsed < 2.0, f"inherited pipe drain waited {elapsed:.3f}s"
-        assert "descendant launched" in result.stdout
-        assert result.output_complete is False
+        caller.join(timeout=10)
+        timing.update({"first_exit_observed": process_refs[0].first_exit_observed if process_refs else None,
+            "returned_at": holder.get("returned_at"),
+            "return_snapshot": holder.get("return_snapshot"),
+            "caller_error": holder.get("traceback")})
+        (tmp_path / "timing.json").write_text(json.dumps(timing), encoding="utf-8")
+        assert not caller.is_alive(), "runner exceeded 10-second watchdog"
+        assert "error" not in holder, holder.get("traceback")
+        assert process_refs and process_refs[0].first_exit_observed is not None
+        result = holder["result"]
+        observed_at = process_refs[0].first_exit_observed
+        returned_at = holder["returned_at"]
+        return_snapshot = holder["return_snapshot"]
+        assert returned_at - observed_at < 2.0
+        assert result.returncode == 0
+        assert result.stdout == "descendant launched\n"
+        assert not return_snapshot["release_exists"]
+        assert not return_snapshot["descendant_finished"]
+        assert not result.output_complete
         assert result.output_incomplete_reason == "pipe_eof_timeout"
+        assert (tmp_path / "result.dat").read_text() == "ok"
         record = json.loads(runner.command_log.read_text().splitlines()[-1])
+        assert record["returncode"] == 0 and record["timed_out"] is False
+        assert record["stdout"] == result.stdout
         assert record["output_complete"] is False
         assert record["output_incomplete_reason"] == "pipe_eof_timeout"
         assert "COMMAND_OUTPUT_INCOMPLETE" in record["diagnostics"]
         assert not list(runner.command_checkpoints.glob("*.json"))
+    except BaseException as exc:
+        primary = exc
     finally:
-        # Natural completion is proof that no descendant was killed for EOF.
-        limit = started + 6
-        while not (tmp_path / "descendant-finished").exists() and time.monotonic() < limit:
-            time.sleep(.05)
-        assert (tmp_path / "descendant-finished").read_text() == "natural exit"
+        try:
+            release.write_text("release", encoding="utf-8")
+        except OSError as exc:
+            cleanup_errors.append(exc)
+        timing["released_at"] = real_monotonic()
+        caller.join(timeout=5)
+        if caller.is_alive() and process_refs and primary is not None:
+            process = process_refs[0].process
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError as exc:
+                cleanup_errors.append(exc)
+        deadline = real_monotonic() + 3
+        if caller.is_alive():
+            caller.join(timeout=max(0.0, deadline - real_monotonic()))
+        if caller.is_alive():
+            cleanup_errors.append(AssertionError("runner caller remained alive"))
+        while not finished.exists() and real_monotonic() < deadline:
+            time.sleep(.01)
+        observed_finished_at = real_monotonic() if finished.exists() else None
+        if not finished.exists():
+            cleanup_errors.append(AssertionError("descendant did not report completion"))
+        else:
+            try:
+                if finished.read_text() != "released":
+                    cleanup_errors.append(AssertionError("descendant reached safety deadline"))
+            except OSError as exc:
+                cleanup_errors.append(exc)
         from workflow.process_control import psutil
-        if psutil is not None:
-            pid = int((tmp_path / "descendant-pid").read_text())
-            limit = time.monotonic() + 2
-            while psutil.pid_exists(pid) and time.monotonic() < limit:
-                time.sleep(.02)
-            assert not psutil.pid_exists(pid), "finite descendant remained alive"
-        (tmp_path / "cleanup.json").write_text(json.dumps({"natural_completion": True,
-            "elapsed": time.monotonic() - started}))
+        if psutil is not None and pid_path.exists():
+            pid = int(pid_path.read_text())
+            while psutil.pid_exists(pid) and real_monotonic() < deadline:
+                time.sleep(.01)
+            if psutil.pid_exists(pid):
+                cleanup_errors.append(AssertionError("descendant PID remained alive"))
+        for output in outputs:
+            for reader in output.readers:
+                reader.join(timeout=max(0.0, deadline - real_monotonic()))
+                if reader.is_alive():
+                    cleanup_errors.append(AssertionError("output reader remained alive"))
+        try:
+            finished_state = finished.read_text() if finished.exists() else None
+        except OSError as exc:
+            cleanup_errors.append(exc)
+            finished_state = None
+        timing.update({"finished_at": observed_finished_at,
+            "release_after_return_seconds": (
+                timing["released_at"] - timing["returned_at"]
+                if timing.get("returned_at") is not None else None),
+            "natural_finish_after_release_seconds": (
+                observed_finished_at - timing["released_at"]
+                if observed_finished_at is not None else None),
+            "finished_state": finished_state,
+            "cleanup_errors": [str(exc) for exc in cleanup_errors]})
+        try:
+            (tmp_path / "timing.json").write_text(json.dumps(timing), encoding="utf-8")
+        except OSError as exc:
+            cleanup_errors.append(exc)
+    if primary is not None and cleanup_errors:
+        raise ExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
+    if primary is not None:
+        raise primary
+    if cleanup_errors:
+        raise ExceptionGroup("cleanup failures", cleanup_errors)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("scenario", ["before-deadline", "grace-exit", "killed"])
+def test_controlled_parent_deadline_preserves_timeout_classification(
+        tmp_path, monkeypatch, streaming, scenario):
+    import workflow.runner as runner_module
+
+    real_monotonic = time.monotonic
+    real_output = _CommandOutput
+    release = threading.Event()
+    callbacks = []
+    outputs = []
+    actual_readers = []
+    waits = []
+    joins = []
+    cleanup_errors = []
+    primary = None
+
+    class Clock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, duration):
+            self.sleeps.append(duration)
+            self.now += duration
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    clock = Clock()
+
+    class Pipe:
+        def __init__(self, early, late):
+            self.early, self.late = early, late
+            self.waiting = threading.Event()
+            self.closed = threading.Event()
+            self.late_reads = 0
+
+        def read1(self, size):
+            if self.early:
+                early, self.early = self.early, b""
+                return early
+            self.waiting.set()
+            assert release.wait(3)
+            if self.late:
+                late, self.late = self.late, b""
+                self.late_reads += 1
+                return late
+            return b""
+
+        def close(self):
+            self.closed.set()
+
+    class Process:
+        def __init__(self):
+            self.pid = 63540
+            self.returncode = None
+            self.first_exit_observed = None
+            self.killed_at = None
+            self.stdout = Pipe(b"early\n", b"late stdout\n")
+            self.stderr = Pipe(b"", b"late stderr\n")
+            self.kill = Mock(side_effect=self._kill)
+
+        def poll(self):
+            exit_at = .2 if scenario == "before-deadline" else .8 if scenario == "grace-exit" else None
+            if self.returncode is None and exit_at is not None and clock.now >= exit_at:
+                self.returncode = 0
+            if self.returncode is not None and self.first_exit_observed is None:
+                self.first_exit_observed = clock.now
+            return self.returncode
+
+        def _kill(self):
+            self.killed_at = clock.now
+            self.returncode = -9
+
+    process = Process()
+
+    class BudgetedReader:
+        def __init__(self, reader):
+            self.reader = reader
+
+        def join(self, timeout):
+            start = clock.monotonic()
+            joins.append((start, timeout))
+            clock.now += timeout
+
+        def is_alive(self):
+            return self.reader.is_alive()
+
+    def capture_output(*args, **kwargs):
+        output = real_output(*args, **kwargs)
+        outputs.append(output)
+        actual_readers.extend(output.readers)
+        for pipe in (process.stdout, process.stderr):
+            assert pipe.waiting.wait(3)
+        output.take(0)
+        assert output.collected["stdout"] == ["early\n"]
+        original_get = output.messages.get
+
+        def budgeted_get(block=True, timeout=None):
+            start = clock.monotonic()
+            try:
+                return original_get(block=False)
+            finally:
+                duration = 0.0 if timeout is None else timeout
+                waits.append((start, duration))
+                clock.now += duration
+
+        monkeypatch.setattr(output.messages, "get", budgeted_get)
+        output.readers = [BudgetedReader(reader) for reader in actual_readers]
+        return output
+
+    runner = CommandRunner(tmp_path / "logs", resume=True)
+    (tmp_path / "result.dat").write_text("ok", encoding="utf-8")
+    monkeypatch.setattr(runner_module, "time", clock)
+    monkeypatch.setattr(runner_module.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(runner_module, "_CommandOutput", capture_output)
+    evidence = {"scenario": scenario, "streaming": streaming}
+    try:
+        result = runner.run(["controlled-parent"], cwd=tmp_path, timeout=.7,
+            allow_failure=True, expected_outputs=[tmp_path / "result.dat"],
+            on_output=(lambda name, text: callbacks.append((name, text))) if streaming else None)
+        record_text = runner.command_log.read_text(encoding="utf-8")
+        record = json.loads(record_text.splitlines()[-1])
+        runtime = runner._runtime_records[process.pid]
+        events = [json.loads(line) for line in
+                  (tmp_path / "logs" / "safe_stop.jsonl").read_text(encoding="utf-8").splitlines()]
+        terminal_events = [event for event in events if event["state"] == "PROCESS_EXITED"]
+        evidence.update({"clock_at_return": clock.now, "sleeps": clock.sleeps,
+            "waits": waits, "joins": joins, "actual_exit_code": runtime.exit_code,
+            "first_exit_observed_clock": process.first_exit_observed,
+            "killed_at_clock": process.killed_at,
+            "persisted_exit_codes": [event["process"]["exit_code"] for event in terminal_events],
+            "command_returncode": result.returncode, "timed_out": record["timed_out"]})
+        (tmp_path / "clock.json").write_text(json.dumps(evidence), encoding="utf-8")
+        expected_code = 0 if scenario == "before-deadline" else 124
+        assert result.returncode == expected_code
+        assert record["timed_out"] is (scenario != "before-deadline")
+        assert process.kill.call_count == int(scenario == "killed")
+        assert clock.sleeps == ([] if scenario == "before-deadline" else [.25])
+        assert record["returncode"] == expected_code
+        assert runtime.exit_code == (-9 if scenario == "killed" else 0)
+        if scenario == "killed":
+            assert process.killed_at == pytest.approx(.95)
+            assert process.first_exit_observed == pytest.approx(1.45)
+        else:
+            assert process.killed_at is None
+            assert process.first_exit_observed == pytest.approx(
+                .2 if scenario == "before-deadline" else .95)
+        assert terminal_events and all(event["process"]["exit_code"] == runtime.exit_code
+                                       for event in terminal_events)
+        assert not result.output_complete
+        assert result.output_incomplete_reason == "pipe_eof_timeout"
+        assert result.stdout == record["stdout"] == "early\n"
+        assert result.stderr == record["stderr"] == ""
+        assert record["output_complete"] is False
+        assert record["output_incomplete_reason"] == "pipe_eof_timeout"
+        assert "COMMAND_OUTPUT_INCOMPLETE" in record["diagnostics"]
+        assert not list(runner.command_checkpoints.glob("*.json"))
+        assert all(not pipe.closed.is_set() and pipe.late_reads == 0
+                   for pipe in (process.stdout, process.stderr))
+        assert outputs[0].discard_event.is_set() and outputs[0].messages.empty()
+        assert outputs[0].collected == {"stdout": [], "stderr": []}
+        assert outputs[0].callback is None
+        drain_start = .2 if scenario == "before-deadline" else .95
+        assert clock.now == pytest.approx(drain_start + .5)
+        drain_operations = [(start, duration) for start, duration in [*waits, *joins]
+                            if start >= drain_start]
+        assert drain_operations and sum(duration for _, duration in drain_operations) == pytest.approx(.5)
+        assert all(start + duration <= drain_start + .5 + 1e-9
+                   for start, duration in drain_operations)
+        returned = (result.returncode, result.stdout, result.stderr,
+                    result.output_complete, result.output_incomplete_reason)
+        returned_callbacks = tuple(callbacks)
+        release.set()
+        deadline = real_monotonic() + 3
+        for reader in actual_readers:
+            reader.join(timeout=max(0.0, deadline - real_monotonic()))
+        assert all(not reader.is_alive() for reader in actual_readers)
+        assert all(pipe.closed.is_set() and pipe.late_reads == 1
+                   for pipe in (process.stdout, process.stderr))
+        assert (result.returncode, result.stdout, result.stderr,
+                result.output_complete, result.output_incomplete_reason) == returned
+        assert runner.command_log.read_text(encoding="utf-8") == record_text
+        assert tuple(callbacks) == returned_callbacks
+        assert outputs[0].messages.empty() and outputs[0].callback is None
+        assert outputs[0].collected == {"stdout": [], "stderr": []}
+    except BaseException as exc:
+        primary = exc
+    finally:
+        release.set()
+        deadline = real_monotonic() + 3
+        for reader in actual_readers:
+            reader.join(timeout=max(0.0, deadline - real_monotonic()))
+            if reader.is_alive():
+                cleanup_errors.append(AssertionError("controlled output reader remained alive"))
+        evidence["cleanup_errors"] = [str(exc) for exc in cleanup_errors]
+        (tmp_path / "clock.json").write_text(json.dumps(evidence), encoding="utf-8")
+    if primary is not None and cleanup_errors:
+        raise ExceptionGroup("result and cleanup failures", [primary, *cleanup_errors])
+    if primary is not None:
+        raise primary
+    if cleanup_errors:
+        raise ExceptionGroup("cleanup failures", cleanup_errors)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
