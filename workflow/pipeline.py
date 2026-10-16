@@ -2055,6 +2055,9 @@ def analyze(
 
 def _read_report_trace(path: Path) -> ReportRenderTrace:
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if "summary_evidence" in payload:
+        if not isinstance(payload.pop("summary_evidence"), Mapping):
+            raise TypeError("summary_evidence must be a mapping")
     rows = []
     for item in payload.pop("rendered_results"):
         item["warnings"] = tuple(AnalysisWarning.from_dict(w) for w in item.get("warnings", ()))
