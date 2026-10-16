@@ -299,6 +299,8 @@ assert load_snapshot_or_legacy(root).snapshot == snapshot
 
 ### Task 3: 可选阶段预检与 worker 单一提交边界
 
+Task 2 实施补充（2026-10-16，用户授权后继续）：Task 2 的原验收被共享追踪读取器不兼容 `summary_evidence` 阻断。仅允许修正 `workflow/pipeline.py::_read_report_trace` 并增加 `tests/test_report_trace_reader_v0634.py`。缺省字段保持兼容，已知字段须为 Mapping，原始 JSON 不改写；任意其他未知字段继续拒绝，现有冻结身份/状态/数值一致性检查不变。以新增读取器正向节点作 RED；修改后一次运行新读取器文件、`tests/test_final_report_trust_v0614.py` 及 `tests/test_analysis_combined_publication_v0634.py::test_report_rebuild_retains_final_report_controls_and_scientific_states`。保留原 72/27/9，记录新 counts 和异常，不通过修改夹具或安装依赖补绿。此修复列为 Task 2 fix round 1，独立 scoped re-review 通过后才进入 Task 3。
+
 **Files:** Modify `analysis/combined_publication.py`、`app/gui/main_window.py`；Create `tests/test_analysis_combined_publication_gui_v0634.py`；Modify 上述两个旧编排测试文件。
 
 **Interfaces:** 消费 Task 2 最终发布接口；实现接口地图中的 `preflight_optional_publication`。工作线程沿用现有 started/progress/timing/finished/failed/cancelled 信号和构造参数。
