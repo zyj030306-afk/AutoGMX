@@ -1,4 +1,4 @@
-"""Publish combined-analysis summaries against one frozen numerical baseline."""
+"""Publish combined-analysis summaries and reports against one frozen baseline."""
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -10,7 +10,7 @@ from version import __version__
 from workflow.errors import WorkflowCancelled
 
 from .artifact_manifest import (
-    ArtifactManifest, ArtifactManifestWriter, _root, _safe_path,
+    ArtifactManifest, ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS, _root, _safe_path,
     atomic_write_json, publish_manifest_revision,
 )
 from .legacy_result_adapter import _json, _verified_publication_content
@@ -23,6 +23,7 @@ from .publication_transaction import (
 from .result_model import AnalysisStatus
 from .result_registry import FrozenAnalysisResultRegistry
 from .runtime_metadata import normalize_runtime_metadata
+from .scientific_report import generate_scientific_report
 
 
 @dataclass(frozen=True)
@@ -61,11 +62,66 @@ def _check_cancelled(cancelled):
         raise WorkflowCancelled("Combined analysis publication cancelled")
 
 
+def _summary_items(summary, key):
+    """Read one list-like field without accidentally iterating strings."""
+    value = summary.get(key, [])
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"分析摘要字段 {key} 必须是列表或 null，实际为 {type(value).__name__}。"
+        )
+    return list(value)
+
+
+def rebuild_combined_report(
+    root, summary: Mapping[str, Any], language: str, *,
+    result_snapshot: FrozenAnalysisResultRegistry | None = None,
+) -> dict[str, Any]:
+    """Rebuild report metadata while preserving the existing summary contract."""
+    if not isinstance(summary, Mapping):
+        raise ValueError("最终分析摘要必须是对象。")
+    safe = deepcopy(dict(summary))
+    inputs = safe.get("inputs", {})
+    if not isinstance(inputs, Mapping):
+        raise ValueError("最终分析摘要的 inputs 必须是对象。")
+    selected = _summary_items(safe, "selected_analyses")
+    raw_records = _summary_items(safe, "figure_records")
+    records: list[dict[str, Any]] = []
+    for record in raw_records:
+        if not isinstance(record, Mapping):
+            raise ValueError("最终分析摘要的图表记录必须是对象。")
+        records.append(dict(record))
+    basins = safe.get("free_energy_basins")
+    if basins is not None and not isinstance(basins, Mapping):
+        raise ValueError("最终分析摘要的自由能盆地必须是对象或 null。")
+    nested_big = safe.get("big_thesis_plots")
+    if nested_big is not None and not isinstance(nested_big, Mapping):
+        raise ValueError("大论文图摘要必须是对象或 null。")
+    report = generate_scientific_report(
+        root, dict(inputs), tuple(str(value) for value in selected), safe, records,
+        basins=dict(basins) if isinstance(basins, Mapping) else None,
+        language=str(language),
+        big_thesis=dict(nested_big) if isinstance(nested_big, Mapping) else None,
+        result_snapshot=result_snapshot,
+    )
+    safe["figure_records"] = records
+    safe["report"] = normalize_runtime_metadata(report)
+    report_big = report.get("big_thesis_plots") if isinstance(report, Mapping) else None
+    if isinstance(report_big, Mapping):
+        try:
+            safe["big_thesis_report_plot_count"] = max(0, int(report_big.get("plot_count") or 0))
+        except (TypeError, ValueError, OverflowError):
+            safe["big_thesis_report_plot_count"] = 0
+    return safe
+
+
 def publish_combined_analysis(
     root, summary: Mapping[str, Any], *, baseline: CombinedPublicationBaseline,
+    language: str = "zh", rebuild_report: bool = False,
     cancelled: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
-    """Revise only the summary control while retaining every numerical result."""
+    """Revise requested publication controls while retaining numerical results."""
     _check_cancelled(cancelled)
     root = _root(root)
     if root != baseline.root:
@@ -79,7 +135,7 @@ def publish_combined_analysis(
     safe["summary_json"] = str(root / "analysis_summary.json")
     safe["trust_manifest"] = str(root / "manifest/artifact_manifest.json")
     safe["trust_snapshot_path"] = str(root / "results/analysis_results.json")
-    safe = compact_repeated_metadata(normalize_runtime_metadata(safe, copy=False))
+    safe = normalize_runtime_metadata(safe, copy=False)
 
     with PublicationTransaction(root, baseline.provenance) as transaction:
         _assert_active(root, transaction)
@@ -89,19 +145,26 @@ def publish_combined_analysis(
         if (current != baseline.manifest or frozen != snapshot
                 or generation != baseline.generation):
             raise ValueError("Combined publication baseline is stale")
+        if rebuild_report:
+            safe = rebuild_combined_report(root, safe, language, result_snapshot=snapshot)
+        safe = compact_repeated_metadata(normalize_runtime_metadata(safe, copy=False))
         atomic_write_json(root / "analysis_summary.json", safe)
         writer = ArtifactManifestWriter(root, baseline.provenance)
-        replacement = writer.register_file(
-            root / "analysis_summary.json",
-            analysis_id="publication_control", object_id="summary:analysis_summary.json",
-            status=AnalysisStatus.NOT_APPLICABLE, method="combined analysis publication",
-            method_version=__version__,
-            analysis_definition_digest=digest_json({"publication_control": "combined-summary-v1"}),
-            source_hashes={"result_set_digest": snapshot.result_set_digest},
-        )
-        records = tuple(replacement if record.object_id == "summary:analysis_summary.json"
-                        and record.analysis_id == "publication_control" else record
-                        for record in baseline.manifest.artifacts)
+        changed_ids = {"summary:analysis_summary.json"}
+        if rebuild_report:
+            changed_ids.update(oid for oid in PUBLICATION_CONTROL_PATHS if oid.startswith("report:"))
+        records = [record for record in baseline.manifest.artifacts
+                   if not (record.analysis_id == "publication_control" and record.object_id in changed_ids)]
+        for oid in sorted(changed_ids):
+            writer.register_file(
+                root / PUBLICATION_CONTROL_PATHS[oid],
+                analysis_id="publication_control", object_id=oid,
+                status=AnalysisStatus.NOT_APPLICABLE, method="combined analysis publication",
+                method_version=__version__,
+                analysis_definition_digest=digest_json({"publication_control": "combined-summary-v1"}),
+                source_hashes={"result_set_digest": snapshot.result_set_digest},
+            )
+        records.extend(writer._records.values())
         publish_manifest_revision(
             root, baseline.provenance, records, results=snapshot.results,
             publication_state=baseline.manifest.publication_state, transaction=transaction,

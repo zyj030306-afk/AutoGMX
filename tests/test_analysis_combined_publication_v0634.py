@@ -10,10 +10,90 @@ from analysis.metadata_references import resolve_metadata_references
 from combined_publication_helpers import numerical_records, publication_case, read_manifest
 
 
+def test_report_rebuild_gets_frozen_snapshot_under_pending(tmp_path, monkeypatch):
+    from analysis import combined_publication as cp, scientific_report
+
+    root, summary = publication_case(tmp_path, monkeypatch)
+    baseline = cp.capture_combined_publication(root)
+    real = scientific_report.generate_scientific_report
+    observed = []
+
+    def render(*args, result_snapshot=None, **kwargs):
+        assert load_snapshot_or_legacy(root).status.value == "INVALID"
+        assert result_snapshot == baseline.snapshot
+        observed.append(result_snapshot)
+        return real(*args, result_snapshot=result_snapshot, **kwargs)
+
+    monkeypatch.setattr(cp, "generate_scientific_report", render)
+    summary["big_thesis_plots"] = {
+        "status": "complete", "plot_paths": [],
+        "point_records": [{"mean": 987654321}],
+    }
+    result = cp.publish_combined_analysis(
+        root, summary, baseline=baseline, language="zh", rebuild_report=True,
+    )
+    assert observed == [baseline.snapshot]
+    assert result["report"]["big_thesis_plots"]["status"] == "blocked"
+    assert load_snapshot_or_legacy(root).snapshot == baseline.snapshot
+    for name in ("MD_analysis_report.md", "MD_analysis_report.html", "MD_analysis_report_trace.json"):
+        assert "987654321" not in (root / "report" / name).read_text(encoding="utf-8")
+    assert result["big_thesis_report_plot_count"] == 0
+    assert numerical_records(read_manifest(root)) == numerical_records(baseline.manifest)
+    stored = json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    assert stored == result
+
+
+def test_report_rebuild_retains_final_report_controls_and_scientific_states(tmp_path, monkeypatch):
+    from analysis import combined_publication as cp
+    from test_final_report_trust_v0614 import trusted_project
+    from workflow import pipeline as wp
+
+    root, snapshot, config = trusted_project(tmp_path, monkeypatch)
+    wp.report(config)
+    before = read_manifest(root)
+    assert before.publication_state == "reports_complete"
+    final_before = tuple(record for record in before.artifacts
+                         if record.object_id.startswith("final_report:"))
+    assert final_before
+    final_bytes = {record.relative_path: (root / record.relative_path).read_bytes()
+                   for record in final_before}
+    summary = json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    baseline = cp.capture_combined_publication(root)
+    cp.publish_combined_analysis(root, summary, baseline=baseline, rebuild_report=True)
+
+    after = read_manifest(root)
+    assert after.publication_state == "reports_complete"
+    assert tuple(record for record in after.artifacts
+                 if record.object_id.startswith("final_report:")) == final_before
+    assert all((root / relative).read_bytes() == content for relative, content in final_bytes.items())
+    loaded = load_snapshot_or_legacy(root)
+    assert loaded.status.value == "SUCCESS"
+    assert loaded.snapshot == snapshot
+    assert numerical_records(after) == numerical_records(before)
+    trace = json.loads((root / "report/MD_analysis_report_trace.json").read_text(encoding="utf-8"))
+    statuses = {row["result_key"]: row["status"] for row in trace["rendered_results"]}
+    assert statuses == {result.key: result.status.value for result in snapshot.results}
+    assert "SUSPECT" in statuses.values()
+    assert "NOT_APPLICABLE" in statuses.values()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("inputs", []), ("selected_analyses", "rmsd"), ("figure_records", "figure"),
+    ("figure_records", ["figure"]), ("free_energy_basins", []), ("big_thesis_plots", []),
+])
+def test_rebuild_rejects_invalid_summary_field_before_rendering(tmp_path, monkeypatch, field, value):
+    from analysis import combined_publication as cp
+
+    monkeypatch.setattr(cp, "generate_scientific_report", lambda *a, **k: pytest.fail("renderer called"))
+    with pytest.raises(ValueError):
+        cp.rebuild_combined_report(tmp_path, {field: value}, "zh")
+
+
 def test_combined_summary_keeps_publication_and_numbers(tmp_path, monkeypatch):
     from analysis import combined_publication as cp
 
     root, summary = publication_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(cp, "generate_scientific_report", lambda *a, **k: pytest.fail("unexpected rebuild"))
     before = load_snapshot_or_legacy(root)
     first = read_manifest(root)
     baseline = cp.capture_combined_publication(root)
