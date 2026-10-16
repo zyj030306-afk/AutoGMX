@@ -39,11 +39,11 @@
 
 **Interfaces:** Consumes批准设计、当前源码哈希、两个既有pytest节点及签名Procmon64.exe；Produces一次运行的原始PML/CSV/JUnit/run.json/console/logger、setup时间记录、完整报告和仅执行状态文档提交。无TDD/新测试源码：这是一项诊断，不构造新的RED/GREEN。UI/权限/计时条件缺失时返回NEEDS_CONTEXT，保存已完成准备，不重复创建或运行已完成步骤。
 
-- [ ] **Step 1: Verify baseline, unique destinations and tool**
+- [x] **Step 1: Verify baseline, unique destinations and tool**
 
 Read `workflow/runtime_state.py:287`、`workflow/runner.py:340` 的直接写入/错误合同及两节点定义，不广泛审计旧仓库。用 `git rev-parse HEAD`、`git status --short`、`Get-FileHash`记录runner/test哈希，`Get-AuthenticodeSignature`重新核验 `D:/autogmx/tools/procmon-20261015-01/bin/Procmon64.exe` 为Microsoft有效签名。对所有拟创建目录逐祖先检查ReparsePoint，实际run根必须不存在；只创建证据、Process Monitor tmp和本计划dossier，不能重用旧raw目录。只读观察现有ProcMon进程；不启动第二个未知会话、不终止别人的进程。
 
-- [ ] **Step 2: Configure while stopped and establish independent stop**
+- [x] **Step 2: Configure while stopped and establish independent stop**
 
 先完整读取computer-use SKILL.md、guidance.md、confirmations.md及需用的API文档。通过node_repl初始化`@oai/sky`并选择实际返回的唯一窗口。无现有窗口时，启动已验证EXE，使用`/NoConnect`确保无采集；Process局部TEMP/TMP指向上述D:tmp，恢复调用者环境。若需要交互窗口可正常显示；安全提示用户手动处理。启动参数不当作配置已生效证据。
 
@@ -52,6 +52,8 @@ Read `workflow/runtime_state.py:287`、`workflow/runner.py:340` 的直接写入/
 setup.md记录每个门禁观察、精确路径、工具身份、时间、输入失败和手动接管步骤。此步骤未完成则返回NEEDS_CONTEXT，明确不运行测试。
 
 - [ ] **Step 3: Start verified capture, run exactly once, stop bounded**
+
+执行偏差（2026-10-16）：已核验精确范围、命名 D: backing/PML 后仅运行指定两节点一次，结果2 passed；但保留事件首末14:20:49.6514870–14:23:56.9409002跨度187.2894132秒，证明超过120秒至少67.2894132秒。用户确认独立计时准备/启动，自动正常停止输入无效后交用户手动停止；实际启停时刻未精确记录。本项限时要求未满足，保持未勾选；不补抓、不重跑、不声称合规。
 
 实际观察到精确范围采集已开始且D:PML存在之后，立即一次执行：
 
@@ -66,7 +68,7 @@ setup.md记录每个门禁观察、精确路径、工具身份、时间、输入
 
 用短时返回/会话继续读取输出，不能阻塞超过60秒影响停止协调。正常在wrapper完成后立即正常停止；120秒到则停止抓取并记录测试是否仍进行。记录独立计时机制、实际采集开始/停止、wrapper起止、观察时间的不确定性；不把最后一条文件事件或PML写入时刻当成采集停止。一次运行后即使未复现也不得再次运行。两项不是都完成、出现不同异常或捕获条件失效，均如实分列，不推断通过。
 
-- [ ] **Step 4: Preserve exports and verify evidence**
+- [x] **Step 4: Preserve exports and verify evidence**
 
 停止后导出All events/CSV到本次指定路径，保留PML。正常关闭本任务的ProcMon后普通读取/计算SHA256；拒绝访问就记录并停止，不改权限或替代读取。核对CSV列与行数、首末事件、所有Path在精确前缀、工具事件计数；缺失、范围异常或采集不完整都作为实际限制，不声称完整因果证据。不要输出无关敏感内容。
 
@@ -83,7 +85,9 @@ Get-FileHash -LiteralPath 'D:\autogmx\evidence\procmon-file-access-20261016-01\f
 
 实际tests应为2但不把期望代替证据；有skip逐项分类。console/logger噪声保留，logger级别不是pytest失败数。检查本次测试自己记录的清理事实和精确PID，不影响其他进程；没有独立PID证据则披露。保存运行后源码hash及git状态，确认生产/test未改。
 
-- [ ] **Step 5: Classify, report and commit only execution status**
+- [x] **Step 5: Classify, report and commit only execution status**
+
+取证保存/分类报告完成，独立审查待进行。完整报告 `D:/autogmx/reports/AutoGMX-v0.6.34-file-access-two-node-20261016-01.md`；操作与哈希记录在本次 evidence/setup.md 和专属 task-1-report.md。CSV8075行与工具计数一致，范围外0；历史 Python safe_stop 追加失败未复现，20条 SHARING VIOLATION 均为 SnapGene 的其他路径读请求，不能归因历史失败。无源码修复，历史与父 whole-branch 门禁不转绿；Step3时限偏差保留。
 
 写完整D:报告：baseline/实际运行source身份限制、所有原始路径/hash、命令/单次运行、门禁/覆盖时间、两用例结果与计数/耗时/退出/skip/noise、失败操作及同路径访问时间序列。缺乏句柄标识不能假定同句柄；只有潜在机制不能归因。未复现明确写未复现；无源码修复，历史失败和平台/科学限制保留。TDD不适用，不伪造RED/GREEN。
 
