@@ -39,6 +39,25 @@ from selected_residue_v0601_helpers import (
 SELECTED_FLAGS = tuple(SELECTED_RESIDUE_ANALYSIS_FLAGS)
 
 
+def _patch_orchestration_publication(monkeypatch):
+    """Synthetic summaries cover merge order; real trust is tested separately."""
+    from analysis import combined_publication as cp
+    from app.gui.main_window import _write_analysis_summary_atomic
+
+    monkeypatch.setattr(cp, "capture_combined_publication", lambda root: SimpleNamespace(
+        manifest=SimpleNamespace(artifacts=(), run_manifest_relative_path="manifest/run_manifest.json",
+                                 results_relative_path="results/analysis_results.json"),
+        provenance=SimpleNamespace(**dict.fromkeys(("input_structure", "tpr", "source_trajectory",
+                                                   "analysis_trajectory", "energy", "user_index"))),
+    ))
+
+    def publish(root, summary, **kwargs):
+        _write_analysis_summary_atomic(root, summary)
+        return summary
+
+    monkeypatch.setattr(cp, "publish_combined_analysis", publish)
+
+
 def _analysis_dataset(
     root: Path,
     dataset_id: str,
@@ -1439,7 +1458,7 @@ def test_selected_residue_workflow_forwards_metrics_and_window(
 def test_main_worker_skips_standard_pipeline_for_residue_only(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    workflow_request = make_workflow_request(tmp_path, multimer_mode=True)
+    workflow_request = make_workflow_request(tmp_path, output_dir=tmp_path, multimer_mode=True)
     stale_manifest = tmp_path / ".analysis_cache" / "analysis_manifest.json"
     stale_manifest.parent.mkdir(parents=True)
     stale_manifest.write_text('{"stale": true}', encoding="utf-8")
@@ -1556,7 +1575,8 @@ def test_main_worker_rejects_mismatched_frozen_multimer_mode_before_all_stages(
 def test_main_worker_runs_standard_then_residue_and_merges_warnings(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    workflow_request = make_workflow_request(tmp_path, multimer_mode=True)
+    _patch_orchestration_publication(monkeypatch)
+    workflow_request = make_workflow_request(tmp_path, output_dir=tmp_path, multimer_mode=True)
     calls = []
     standard_kwargs = {}
 
@@ -1738,7 +1758,7 @@ def test_main_worker_rejects_missing_standard_and_residue_request(
 def test_main_worker_rejects_non_list_merge_fields(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    workflow_request = make_workflow_request(tmp_path)
+    workflow_request = make_workflow_request(tmp_path, output_dir=tmp_path)
     monkeypatch.setattr(
         "analysis.residue_workflow.run_selected_residue_workflow",
         lambda *_args, **_kwargs: {
@@ -1775,7 +1795,8 @@ def test_main_worker_rejects_non_list_merge_fields(
 def test_cached_combined_summary_does_not_duplicate_residue_suffix(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    workflow_request = make_workflow_request(tmp_path)
+    _patch_orchestration_publication(monkeypatch)
+    workflow_request = make_workflow_request(tmp_path, output_dir=tmp_path)
     cached = {
         "plots": ["standard.png"],
         "csv_files": ["standard.csv"],

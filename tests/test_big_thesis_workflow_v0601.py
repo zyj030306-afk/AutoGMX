@@ -422,6 +422,24 @@ def test_partial_and_all_failed_statuses(
 
 
 def _patch_worker_dependencies(monkeypatch, standard_summary, big_summary):
+    # These synthetic summaries test orchestration, not publication trust.
+    from analysis import combined_publication as cp
+    from app.gui.main_window import _finalize_combined_analysis_report, _write_analysis_summary_atomic
+
+    monkeypatch.setattr(cp, "capture_combined_publication", lambda root: SimpleNamespace(
+        manifest=SimpleNamespace(artifacts=(), run_manifest_relative_path="manifest/run_manifest.json",
+                                 results_relative_path="results/analysis_results.json"),
+        provenance=SimpleNamespace(**dict.fromkeys(("input_structure", "tpr", "source_trajectory",
+                                                   "analysis_trajectory", "energy", "user_index"))),
+    ))
+
+    def publish(root, summary, *, rebuild_report, language, **kwargs):
+        if rebuild_report:
+            summary = _finalize_combined_analysis_report(root, summary, language)
+        _write_analysis_summary_atomic(root, summary)
+        return summary
+
+    monkeypatch.setattr(cp, "publish_combined_analysis", publish)
     calls: list[str] = []
     captured: dict[str, object] = {}
     monkeypatch.setattr(
@@ -489,7 +507,7 @@ def test_final_report_rebuild_is_after_big_thesis_and_keeps_plot_context(
         return {"html": str(Path(output) / "report" / "final.html")}
 
     monkeypatch.setattr(
-        "analysis.scientific_report.generate_scientific_report",
+        "analysis.combined_publication.generate_scientific_report",
         fake_report,
     )
     summary = {
@@ -560,7 +578,7 @@ def test_worker_sequence_current_produced_boundary_merge_and_atomic_summary(
         5000,
         1,
         False,
-        residue_request=SimpleNamespace(multimer_mode=False),
+        residue_request=SimpleNamespace(output_dir=tmp_path, multimer_mode=False),
         big_thesis_request=_request(tmp_path),
     )
     finished: list[dict[str, object]] = []

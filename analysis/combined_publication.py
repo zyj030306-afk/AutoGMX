@@ -10,13 +10,15 @@ from version import __version__
 from workflow.errors import WorkflowCancelled
 
 from .artifact_manifest import (
-    ArtifactManifest, ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS, _root, _safe_path,
+    ArtifactManifest, ArtifactManifestWriter, PUBLICATION_CONTROL_PATHS,
+    FINAL_REPORT_CONTROL_PATHS, _root, _safe_path,
     atomic_write_json, publish_manifest_revision,
 )
-from .legacy_result_adapter import _json, _verified_publication_content
+from .legacy_result_adapter import _has_trust_files, _json, _verified_publication_content
 from .metadata_references import compact_repeated_metadata
 from .provenance import RunProvenance, digest_json
 from .publication_transaction import (
+    DEFAULT_CONTROL_PATHS, MARKER_PATH, OWNER_PATH,
     PublicationTransaction, _assert_active, publication_gate_after,
     publication_gate_before, verify_publication_candidate,
 )
@@ -50,6 +52,40 @@ def capture_combined_publication(root) -> CombinedPublicationBaseline:
         root, manifest, snapshot, provenance,
         None if gate is None else gate["generation"],
     )
+
+
+def preflight_optional_publication(root, *, has_standard, optional_output_roots):
+    """Reject optional writers that could overwrite a trusted publication."""
+    root = _root(root)
+    if has_standard:
+        baseline = capture_combined_publication(root)
+    else:
+        gate = publication_gate_before(root)
+        if _has_trust_files(root) or gate is not None:
+            raise ValueError("可选阶段不能覆盖可信或残缺的分析目录；请使用独立输出目录或运行标准分析。")
+        publication_gate_after(root, gate)
+        baseline = None
+
+    protected = set(DEFAULT_CONTROL_PATHS)
+    protected.update(PUBLICATION_CONTROL_PATHS.values())
+    protected.update(FINAL_REPORT_CONTROL_PATHS.values())
+    protected.update((MARKER_PATH, OWNER_PATH))
+    if baseline is not None:
+        protected.update(record.relative_path for record in baseline.manifest.artifacts)
+        protected.update((baseline.manifest.run_manifest_relative_path,
+                          baseline.manifest.results_relative_path))
+        for name in ("input_structure", "tpr", "source_trajectory",
+                     "analysis_trajectory", "energy", "user_index"):
+            source = getattr(baseline.provenance, name)
+            if source is not None and source.path_scope == "root" and source.relative_path:
+                protected.add(source.relative_path)
+    paths = tuple(_safe_path(root, raw) for raw in protected)
+    for raw in optional_output_roots:
+        target = _safe_path(root, raw)
+        for recorded in paths:
+            if recorded == target or target in recorded.parents or recorded in target.parents:
+                raise ValueError("可选阶段输出与已登记产物重叠，已停止覆盖。")
+    return baseline
 
 
 def _numerical_records_of(manifest):

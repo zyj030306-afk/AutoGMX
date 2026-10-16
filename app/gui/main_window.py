@@ -6830,12 +6830,9 @@ def _write_analysis_summary_atomic(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_path = output_dir / "analysis_summary.json"
-    temporary = output_dir / "analysis_summary.json.tmp"
-    temporary.write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    os.replace(temporary, summary_path)
+    from analysis.artifact_manifest import atomic_write_json
+
+    atomic_write_json(summary_path, summary)
     return summary_path
 
 
@@ -6846,51 +6843,12 @@ def _finalize_combined_analysis_report(
 ) -> dict[str, object]:
     """Regenerate the combination report after optional plot stages finish."""
 
-    from collections.abc import Mapping
-    from analysis.scientific_report import generate_scientific_report
+    from analysis.combined_publication import rebuild_combined_report
 
     safe = _json_safe_analysis_value(summary)
     if not isinstance(safe, dict):
         raise ValueError("最终分析摘要必须是对象。")
-    inputs = safe.get("inputs", {})
-    if not isinstance(inputs, Mapping):
-        raise ValueError("最终分析摘要的 inputs 必须是对象。")
-    selected = _analysis_summary_items(safe, "selected_analyses")
-    raw_records = _analysis_summary_items(safe, "figure_records")
-    records: list[dict[str, object]] = []
-    for record in raw_records:
-        if not isinstance(record, Mapping):
-            raise ValueError("最终分析摘要的图表记录必须是对象。")
-        records.append(dict(record))
-    basins = safe.get("free_energy_basins")
-    if basins is not None and not isinstance(basins, Mapping):
-        raise ValueError("最终分析摘要的自由能盆地必须是对象或 null。")
-    nested_big = safe.get("big_thesis_plots")
-    if nested_big is not None and not isinstance(nested_big, Mapping):
-        raise ValueError("大论文图摘要必须是对象或 null。")
-    report = generate_scientific_report(
-        Path(output_dir),
-        dict(inputs),
-        tuple(str(value) for value in selected),
-        safe,
-        records,
-        basins=dict(basins) if isinstance(basins, Mapping) else None,
-        language=str(language),
-        big_thesis=(
-            dict(nested_big) if isinstance(nested_big, Mapping) else None
-        ),
-    )
-    safe["figure_records"] = records
-    safe["report"] = _json_safe_analysis_value(report)
-    report_big = report.get("big_thesis_plots") if isinstance(report, Mapping) else None
-    if isinstance(report_big, Mapping):
-        try:
-            safe["big_thesis_report_plot_count"] = max(
-                0, int(report_big.get("plot_count") or 0)
-            )
-        except (TypeError, ValueError, OverflowError):
-            safe["big_thesis_report_plot_count"] = 0
-    return safe
+    return rebuild_combined_report(Path(output_dir), safe, language)
 
 
 def _analysis_summary_items(
@@ -7022,6 +6980,7 @@ class StandaloneAnalysisWorker(QObject):
             self._run_with_identity()
 
     def _run_with_identity(self) -> None:
+        optional_preflight_rejected = False
         try:
             records = getattr(self, "frozen_input_records", ())
             if records:
@@ -7041,6 +7000,11 @@ class StandaloneAnalysisWorker(QObject):
             from analysis.residue_workflow import run_selected_residue_workflow
             from analysis.trajectory import MULTIMER_PBC_PIPELINE
             from workflow.runner import CommandRunner
+            from analysis.artifact_manifest import _no_links
+            from analysis.combined_publication import (
+                preflight_optional_publication, publish_combined_analysis,
+            )
+            from analysis.vmd_integration import VMD_SESSION_DIRNAME
 
             has_standard = bool(self.selection)
             has_residue = self.residue_request is not None
@@ -7058,6 +7022,22 @@ class StandaloneAnalysisWorker(QObject):
                 # Preserve the established validation text for callers that
                 # do not use the new optional stage.
                 raise ValueError("至少选择一个普通分析或所选氨基酸分析项目。")
+            optional_output_roots = []
+            for request in (self.residue_request, self.big_thesis_request):
+                if request is None:
+                    continue
+                request_root = Path(request.output_dir).absolute()
+                _no_links(request_root)
+                if ".." in request_root.parts or request_root.resolve() != self.output_dir.resolve():
+                    raise ValueError("可选阶段必须使用与标准分析相同的输出目录。")
+            if has_residue:
+                optional_output_roots.extend((
+                    "selected_residues", VMD_SESSION_DIRNAME,
+                    ".analysis_cache/vmd_commands", "logs",
+                    ".autogmx-control/runtime.lock",
+                ))
+            if has_big_thesis:
+                optional_output_roots.append("big_thesis_plots")
             weights = {
                 "standard": 70.0 if has_standard else 0.0,
                 "residue": 20.0 if has_residue else 0.0,
@@ -7208,6 +7188,24 @@ class StandaloneAnalysisWorker(QObject):
                 removed_previous_residue = False
                 removed_previous_big_thesis = False
 
+            changed_optional_summary = (
+                has_residue or has_big_thesis
+                or removed_previous_residue or removed_previous_big_thesis
+            )
+            baseline = None
+            if changed_optional_summary:
+                if stop_requested(stop_request_path(self.output_dir, "analysis")):
+                    raise WorkflowCancelled("Combined analysis publication cancelled")
+                try:
+                    baseline = preflight_optional_publication(
+                        self.output_dir, has_standard=has_standard,
+                        optional_output_roots=optional_output_roots,
+                    )
+                except Exception:
+                    # Rejection may protect this same root's diagnostic log.
+                    optional_preflight_rejected = True
+                    raise
+
             if has_residue:
                 analysis_stop_file = stop_request_path(
                     self.output_dir, "analysis"
@@ -7340,43 +7338,32 @@ class StandaloneAnalysisWorker(QObject):
                     ],
                 ]
 
-            if has_big_thesis or removed_previous_big_thesis:
-                # Big-thesis rendering happens after the standard report in
-                # ``run_standalone_analysis``.  Rebuild the final report now
-                # so its HTML/Markdown/PDF inventory includes only the plots
-                # produced by this combination.
-                summary = _finalize_combined_analysis_report(
-                    self.output_dir,
-                    summary,
-                    self.language,
-                )
-
-            if (
-                has_residue
-                or has_big_thesis
-                or removed_previous_residue
-                or removed_previous_big_thesis
-            ):
+            if changed_optional_summary:
                 summary_path = self.output_dir / "analysis_summary.json"
                 summary["summary_json"] = str(summary_path.resolve())
                 summary = dict(_json_safe_analysis_value(summary))
-                # A combined residue/big-thesis summary is not the immutable
-                # standard-analysis summary fingerprinted by this manifest.
-                # Remove only AutoGMX's run-owned manifest before replacing the
-                # shared summary so a later run can never reuse stale identity.
-                (
-                    self.output_dir
-                    / ".analysis_cache"
-                    / "analysis_manifest.json"
-                ).unlink(missing_ok=True)
-                _write_analysis_summary_atomic(self.output_dir, summary)
+                if baseline is not None:
+                    summary = publish_combined_analysis(
+                        self.output_dir, summary, baseline=baseline,
+                        language=self.language,
+                        rebuild_report=has_big_thesis or removed_previous_big_thesis,
+                        cancelled=lambda: stop_requested(stop_request_path(self.output_dir, "analysis")),
+                    )
+                else:
+                    if has_big_thesis or removed_previous_big_thesis:
+                        summary = _finalize_combined_analysis_report(
+                            self.output_dir, summary, self.language,
+                        )
+                    (self.output_dir / ".analysis_cache/analysis_manifest.json").unlink(missing_ok=True)
+                    _write_analysis_summary_atomic(self.output_dir, summary)
         except WorkflowCancelled as exc:
             self.cancelled.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user with diagnosis
             from analysis.failure_diagnostics import write_analysis_traceback
 
-            write_analysis_traceback(self.output_dir, exc)
+            if not optional_preflight_rejected:
+                write_analysis_traceback(self.output_dir, exc)
             self.failed.emit(str(exc))
             return
         self.finished.emit(summary)
