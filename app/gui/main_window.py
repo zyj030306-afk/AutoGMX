@@ -7023,13 +7023,18 @@ class StandaloneAnalysisWorker(QObject):
                 # do not use the new optional stage.
                 raise ValueError("至少选择一个普通分析或所选氨基酸分析项目。")
             optional_output_roots = []
-            for request in (self.residue_request, self.big_thesis_request):
-                if request is None:
-                    continue
-                request_root = Path(request.output_dir).absolute()
-                _no_links(request_root)
-                if ".." in request_root.parts or request_root.resolve() != self.output_dir.resolve():
-                    raise ValueError("可选阶段必须使用与标准分析相同的输出目录。")
+            try:
+                for request in (self.residue_request, self.big_thesis_request):
+                    if request is None:
+                        continue
+                    request_root = Path(request.output_dir).absolute()
+                    _no_links(request_root)
+                    if ".." in request_root.parts or request_root.resolve() != self.output_dir.resolve():
+                        raise ValueError("可选阶段必须使用与标准分析相同的输出目录。")
+            except Exception:
+                # Root safety rejection also forbids writes to protected logs.
+                optional_preflight_rejected = True
+                raise
             if has_residue:
                 optional_output_roots.extend((
                     "selected_residues", VMD_SESSION_DIRNAME,

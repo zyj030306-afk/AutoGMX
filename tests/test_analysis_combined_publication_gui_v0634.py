@@ -246,7 +246,8 @@ def test_existing_cancel_is_accepted_before_optional_runner(tmp_path, monkeypatc
     runner.assert_not_called()
 
 
-def test_preflight_rejection_preserves_existing_traceback_log(tmp_path, monkeypatch):
+@pytest.mark.parametrize("request_path", ["matching", "mismatch", "traversal", "reparse"])
+def test_preflight_rejection_preserves_existing_traceback_log(tmp_path, monkeypatch, request_path):
     from combined_publication_helpers import publication_case
 
     root, _ = publication_case(tmp_path, monkeypatch)
@@ -260,9 +261,29 @@ def test_preflight_rejection_preserves_existing_traceback_log(tmp_path, monkeypa
     monkeypatch.setattr("analysis.failure_diagnostics.write_analysis_traceback", writer)
     monkeypatch.setattr("analysis.residue_workflow.run_selected_residue_workflow", runner)
     monkeypatch.setattr("analysis.big_thesis_plotting.run_big_thesis_plots", runner)
-    done, failed, cancelled = run_worker(root, monkeypatch, residue=True, big=True, standard=False)
+    request_root = root
+    expected_error = "独立输出目录或运行标准分析"
+    if request_path == "mismatch":
+        request_root = root / "other"
+        expected_error = "相同的输出目录"
+    elif request_path == "traversal":
+        request_root = root / ".." / root.name
+        expected_error = "相同的输出目录"
+    elif request_path == "reparse":
+        request_root = root / "reparse"
+        expected_error = "reparse point"
+        real_lstat = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == request_root:
+                return SimpleNamespace(st_mode=0, st_file_attributes=0x400)
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+    done, failed, cancelled = run_worker(root, monkeypatch, residue=True, big=True,
+                                          standard=False, request_root=request_root)
     assert failed and not done and not cancelled
-    assert "独立输出目录或运行标准分析" in failed[0]
+    assert expected_error in failed[0]
     writer.assert_not_called()
     runner.assert_not_called()
     assert traceback_path.read_bytes() == b"preserved diagnostic evidence"
