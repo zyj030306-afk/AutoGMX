@@ -36,7 +36,9 @@ def test_summary_restores_identity_and_normalizes_without_mutation(tmp_path, mon
     from analysis import combined_publication as cp
 
     root, summary = publication_case(tmp_path, monkeypatch)
+    before = load_snapshot_or_legacy(root)
     baseline = cp.capture_combined_publication(root)
+    assert (root / ".analysis_cache/analysis_manifest.json").is_file()
     summary["trust_snapshot"] = {"run_id": "fake", "execution_id": "fake",
                                  "result_set_digest": "fake"}
     for field in ("output_root", "summary_json", "trust_manifest", "trust_snapshot_path",
@@ -45,6 +47,7 @@ def test_summary_restores_identity_and_normalizes_without_mutation(tmp_path, mon
     summary["metric_definitions"] = {"definition": "x" * 9000}
     summary["nested"] = {"metric_definitions": deepcopy(summary["metric_definitions"])}
     summary["runtime_path"] = root / "analysis"
+    summary["selected_residues"] = {"status": "complete", "plot_paths": [], "warnings": []}
     original = deepcopy(summary)
     expanded = resolve_metadata_references(original)
     result = cp.publish_combined_analysis(root, summary, baseline=baseline)
@@ -63,11 +66,19 @@ def test_summary_restores_identity_and_normalizes_without_mutation(tmp_path, mon
     assert resolved["metric_definitions"] == expanded["metric_definitions"]
     assert resolved["nested"] == expanded["nested"]
     loaded = load_snapshot_or_legacy(root)
-    assert loaded.status.value == "SUCCESS"
+    assert before.status.value == loaded.status.value == "SUCCESS"
+    assert before.snapshot == loaded.snapshot
     assert [item.to_dict() for item in loaded.snapshot.results] == [
         item.to_dict() for item in baseline.snapshot.results]
     first = baseline.manifest
     second = read_manifest(root)
+    assert second.revision == first.revision + 1
+    assert second.result_set_digest == first.result_set_digest
+    assert numerical_records(first) == numerical_records(second)
+    stored = json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    assert stored == result
+    assert resolve_metadata_references(stored)["selected_residues"] == original["selected_residues"]
+    assert not (root / ".analysis_cache/analysis_manifest.json").exists()
     assert [item for item in second.artifacts if item.relative_path != "analysis_summary.json"] == [
         item for item in first.artifacts if item.relative_path != "analysis_summary.json"]
     record = next(item for item in second.artifacts if item.relative_path == "analysis_summary.json")
