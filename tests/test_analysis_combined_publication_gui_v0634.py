@@ -7,6 +7,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from copy import deepcopy
+from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 from pathlib import Path
@@ -587,19 +588,28 @@ def test_existing_cancel_is_accepted_before_optional_runner(tmp_path, monkeypatc
     runner.assert_not_called()
 
 
-@pytest.mark.parametrize("request_path", ["matching", "mismatch", "traversal", "reparse"])
+@pytest.mark.parametrize("request_path", [
+    "matching", "mismatch", "traversal", "reparse",
+    "mode_missing", "mode_nonbool", "mode_mismatch", "input_missing", "input_changed",
+])
 def test_preflight_rejection_preserves_existing_traceback_log(tmp_path, monkeypatch, request_path):
+    from analysis.failure_diagnostics import write_analysis_traceback
+    from analysis.resume import hash_input
     from combined_publication_helpers import publication_case
 
     root, _ = publication_case(tmp_path, monkeypatch)
     traceback_path = root / "logs/analysis_traceback.log"
     traceback_path.parent.mkdir(exist_ok=True)
     traceback_path.write_bytes(b"preserved diagnostic evidence")
-    manifest_before = (root / "manifest/artifact_manifest.json").read_bytes()
-    assert load_snapshot_or_legacy(root).status.value == "SUCCESS"
-    writer = Mock(side_effect=AssertionError("must not write protected diagnostic"))
+    before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    loaded = load_snapshot_or_legacy(root)
+    assert loaded.status.value == "SUCCESS"
+    frozen = loaded.snapshot
+    writer = Mock(wraps=write_analysis_traceback)
     runner = Mock(side_effect=AssertionError("must not run"))
+    standard = Mock(side_effect=AssertionError("standard must not run"))
     monkeypatch.setattr("analysis.failure_diagnostics.write_analysis_traceback", writer)
+    monkeypatch.setattr("analysis.standalone.run_standalone_analysis", standard)
     monkeypatch.setattr("analysis.residue_workflow.run_selected_residue_workflow", runner)
     monkeypatch.setattr("analysis.big_thesis_plotting.run_big_thesis_plots", runner)
     request_root = root
@@ -621,15 +631,82 @@ def test_preflight_rejection_preserves_existing_traceback_log(tmp_path, monkeypa
             return real_lstat(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "lstat", lstat)
-    done, failed, cancelled = run_worker(root, monkeypatch, residue=True, big=True,
-                                          standard=False, request_root=request_root)
-    assert failed and not done and not cancelled
+    worker = make_worker(
+        root, monkeypatch, residue=True, big=True,
+        standard=request_path.startswith(("mode_", "input_")), request_root=request_root,
+    )
+    if request_path.startswith("mode_"):
+        expected_error = (
+            "普通分析与所选氨基酸分析的多聚体设置不一致；"
+            "已停止所有分析阶段，大论文图不会继续。"
+        )
+        if request_path == "mode_missing":
+            del worker.residue_request.multimer_mode
+        else:
+            worker.residue_request.multimer_mode = 0 if request_path == "mode_nonbool" else True
+    elif request_path.startswith("input_"):
+        # A separate frozen probe exercises real inspection without changing
+        # the valid publication's own provenance inputs or registered bytes.
+        probe = tmp_path / "frozen_probe.tpr"
+        probe.write_bytes(b"frozen input")
+        worker.frozen_input_records = [asdict(hash_input("tpr", probe))]
+        if request_path == "input_missing":
+            probe.unlink()
+            expected_error = "SELECTED_SOURCE_INPUT_MISSING: frozen tpr"
+        else:
+            probe.write_bytes(b"changed input")
+            expected_error = "INPUT_CHANGED_DURING_RUN: frozen tpr"
+    done, failed, cancelled = [], [], []
+    worker.finished.connect(done.append)
+    worker.failed.connect(failed.append)
+    worker.cancelled.connect(cancelled.append)
+    worker.run()
+    assert len(failed) == 1 and not done and not cancelled
     assert expected_error in failed[0]
+    if request_path.startswith(("mode_", "input_")):
+        assert failed[0] == expected_error
     writer.assert_not_called()
+    standard.assert_not_called()
     runner.assert_not_called()
     assert traceback_path.read_bytes() == b"preserved diagnostic evidence"
-    assert (root / "manifest/artifact_manifest.json").read_bytes() == manifest_before
-    assert load_snapshot_or_legacy(root).status.value == "SUCCESS"
+    assert {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    loaded = load_snapshot_or_legacy(root)
+    assert loaded.status.value == "SUCCESS" and loaded.snapshot == frozen
+
+
+@pytest.mark.parametrize("stage", ["standard", "residue"])
+def test_admitted_execution_failure_retains_real_diagnostic(tmp_path, monkeypatch, stage):
+    from analysis.failure_diagnostics import write_analysis_traceback
+    from combined_publication_helpers import publication_case
+
+    root, summary = publication_case(tmp_path, monkeypatch)
+    frozen = load_snapshot_or_legacy(root).snapshot
+    traceback_path = root / "logs/analysis_traceback.log"
+    traceback_path.parent.mkdir(exist_ok=True)
+    traceback_path.write_bytes(b"previous diagnostic")
+    error = OSError(f"admitted {stage} failure")
+    standard = Mock(side_effect=error) if stage == "standard" else Mock(return_value=deepcopy(summary))
+    residue = Mock(side_effect=error)
+    big = Mock(side_effect=AssertionError("big must not run"))
+    writer = Mock(wraps=write_analysis_traceback)
+    monkeypatch.setattr("analysis.standalone.run_standalone_analysis", standard)
+    monkeypatch.setattr("analysis.residue_workflow.run_selected_residue_workflow", residue)
+    monkeypatch.setattr("analysis.big_thesis_plotting.run_big_thesis_plots", big)
+    monkeypatch.setattr("analysis.failure_diagnostics.write_analysis_traceback", writer)
+    done, failed, cancelled = run_worker(root, monkeypatch, residue=True, big=True)
+    assert not done and not cancelled and failed == [str(error)]
+    standard.assert_called_once()
+    if stage == "standard":
+        residue.assert_not_called()
+    else:
+        residue.assert_called_once()
+    big.assert_not_called()
+    writer.assert_called_once_with(root, error)
+    diagnostic = traceback_path.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" in diagnostic
+    assert f"OSError: admitted {stage} failure" in diagnostic
+    loaded = load_snapshot_or_legacy(root)
+    assert loaded.status.value == "SUCCESS" and loaded.snapshot == frozen
 
 
 @pytest.mark.parametrize("cancel", [False, True])

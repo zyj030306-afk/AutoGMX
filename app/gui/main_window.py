@@ -6980,7 +6980,11 @@ class StandaloneAnalysisWorker(QObject):
             self._run_with_identity()
 
     def _run_with_identity(self) -> None:
-        optional_preflight_rejected = False
+        # Optional request validation must finish before diagnostics can write
+        # into a root that may already contain protected publication evidence.
+        optional_diagnostics_blocked = (
+            self.residue_request is not None or self.big_thesis_request is not None
+        )
         try:
             records = getattr(self, "frozen_input_records", ())
             if records:
@@ -7033,8 +7037,9 @@ class StandaloneAnalysisWorker(QObject):
                         raise ValueError("可选阶段必须使用与标准分析相同的输出目录。")
             except Exception:
                 # Root safety rejection also forbids writes to protected logs.
-                optional_preflight_rejected = True
+                optional_diagnostics_blocked = True
                 raise
+            optional_diagnostics_blocked = False
             if has_residue:
                 optional_output_roots.extend((
                     "selected_residues", VMD_SESSION_DIRNAME,
@@ -7208,7 +7213,7 @@ class StandaloneAnalysisWorker(QObject):
                     )
                 except Exception:
                     # Rejection may protect this same root's diagnostic log.
-                    optional_preflight_rejected = True
+                    optional_diagnostics_blocked = True
                     raise
 
             if has_residue:
@@ -7367,7 +7372,7 @@ class StandaloneAnalysisWorker(QObject):
         except Exception as exc:  # noqa: BLE001 - surfaced to the user with diagnosis
             from analysis.failure_diagnostics import write_analysis_traceback
 
-            if not optional_preflight_rejected:
+            if not optional_diagnostics_blocked:
                 write_analysis_traceback(self.output_dir, exc)
             self.failed.emit(str(exc))
             return
