@@ -11,25 +11,146 @@ import pytest
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
 
 
-def run_worker(root, monkeypatch, *, residue=False, big=False, standard=True, request_root=None):
+def make_worker(root, monkeypatch, *, residue=False, big=False, standard=True, request_root=None):
     from app.gui.main_window import StandaloneAnalysisWorker
     from analysis import standalone as sa
 
     monkeypatch.setattr(sa, "estimate_analysis_command_count", lambda *a, **k: 1)
     monkeypatch.setattr(sa, "estimate_analysis_operation_plan", lambda *a, **k: [])
-    worker = StandaloneAnalysisWorker(
+    return StandaloneAnalysisWorker(
         SimpleNamespace(), root, ["rmsf"] if standard else [], 0.0, None,
         "gmx", "zh", 180, 20, 0, 1, False,
         residue_request=SimpleNamespace(output_dir=request_root or root, multimer_mode=False) if residue else None,
         big_thesis_request=SimpleNamespace(output_dir=request_root or root) if big else None,
         big_thesis_only=bool(big and not standard and not residue),
     )
+
+
+def run_worker(root, monkeypatch, **kwargs):
+    worker = make_worker(root, monkeypatch, **kwargs)
     done, failed, cancelled = [], [], []
     worker.finished.connect(done.append)
     worker.failed.connect(failed.append)
     worker.cancelled.connect(cancelled.append)
     worker.run()
     return done, failed, cancelled
+
+
+def test_committed_worker_result_passes_real_single_completion_gate(
+    tmp_path, monkeypatch, keep_qapplication_alive,
+):
+    from app.gui import main_window
+    from analysis.publication_transaction import read_publication_marker
+    from combined_publication_helpers import publication_case
+
+    root, summary = publication_case(tmp_path, monkeypatch)
+    frozen = load_snapshot_or_legacy(root).snapshot
+    monkeypatch.setattr("analysis.standalone.run_standalone_analysis", lambda *a, **k: deepcopy(summary))
+    monkeypatch.setattr("analysis.residue_workflow.run_selected_residue_workflow",
+                        lambda *a, **k: {"status": "complete", "plot_paths": [], "warnings": []})
+    done, failed, cancelled = run_worker(root, monkeypatch, residue=True)
+    assert len(done) == 1 and not failed and not cancelled
+    assert read_publication_marker(root)["phase"] == "committed"
+    assert load_snapshot_or_legacy(root).snapshot == frozen
+
+    monkeypatch.setattr(main_window.QTimer, "singleShot", lambda *_args: None)
+    page = main_window.AnalysisPage()
+    terminal, errors = [], []
+    page._frozen_single_request = {"output_dir": str(root), "request": {"selection": ["rmsf"]}}
+    monkeypatch.setattr(page, "_single_state_terminal", terminal.append)
+    monkeypatch.setattr(page, "_on_failed", errors.append)
+    try:
+        page._on_done(done[0])
+        assert terminal == ["completed"]
+        assert not errors
+    finally:
+        page.deleteLater()
+        keep_qapplication_alive.processEvents()
+
+
+@pytest.mark.parametrize("publish_fails", [False, True])
+def test_real_worker_batch_relay_observes_committed_publication_and_frozen_identity(
+    tmp_path, monkeypatch, keep_qapplication_alive, publish_fails,
+):
+    from PySide6.QtCore import QEventLoop, QThread, QTimer
+    from app.gui import main_window
+    from analysis import combined_publication as cp
+    from analysis.publication_transaction import read_publication_marker
+    from combined_publication_helpers import publication_case
+
+    # Prepare reports before starting the bounded Qt delivery/cleanup loop.
+    # The worker performs a real residue-summary publication without rendering.
+    root, summary = publication_case(tmp_path, monkeypatch)
+    frozen = load_snapshot_or_legacy(root).snapshot
+    monkeypatch.setattr("analysis.standalone.run_standalone_analysis", lambda *a, **k: deepcopy(summary))
+    monkeypatch.setattr("analysis.residue_workflow.run_selected_residue_workflow",
+                        lambda *a, **k: {"status": "complete", "plot_paths": [], "warnings": []})
+    if publish_fails:
+        monkeypatch.setattr(cp, "publish_combined_analysis", Mock(side_effect=OSError("batch publish failure")))
+    monkeypatch.setattr(main_window.QTimer, "singleShot", lambda *_args: None)
+    page = main_window.AnalysisPage()
+    generation, dataset_id = 23, "combined-publication"
+    page._batch_active = True
+    page._batch_generation = generation
+    page._active_batch_terminal = False
+    page._active_batch_job = SimpleNamespace(dataset=SimpleNamespace(dataset_id=dataset_id))
+    assert not page._accept_batch_terminal(generation - 1, dataset_id)
+    assert not page._accept_batch_terminal(generation, "other-dataset")
+    assert page._accept_batch_terminal(generation, dataset_id)
+
+    event_loop = QEventLoop()
+    observed, terminals = {}, []
+
+    def receive(payload, received_generation, received_dataset, signal):
+        loaded = load_snapshot_or_legacy(root)
+        observed.update(thread=QThread.currentThread(), generation=received_generation,
+                        dataset_id=received_dataset, publication_status=loaded.status.value,
+                        marker_phase=read_publication_marker(root)["phase"], snapshot=loaded.snapshot)
+        terminals.append((signal, payload))
+        event_loop.quit()
+
+    monkeypatch.setattr(page, "_on_batch_item_done",
+                        lambda summary, generation, dataset_id: receive(summary, generation, dataset_id, "done"))
+    monkeypatch.setattr(page, "_on_batch_item_failed",
+                        lambda message, generation, dataset_id: receive(message, generation, dataset_id, "failed"))
+    monkeypatch.setattr(page, "_on_batch_item_cancelled",
+                        lambda message, generation, dataset_id: receive(message, generation, dataset_id, "cancelled"))
+    relay = main_window.BatchTerminalRelay(page, generation, dataset_id)
+    worker = make_worker(root, monkeypatch, residue=True)
+    worker_thread = QThread()
+    worker.moveToThread(worker_thread)
+    worker_thread.started.connect(worker.run)
+    worker_thread.finished.connect(worker.deleteLater)
+    for signal, slot in ((worker.finished, relay.on_finished), (worker.failed, relay.on_failed),
+                         (worker.cancelled, relay.on_cancelled)):
+        signal.connect(slot)
+        signal.connect(worker_thread.quit)
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(event_loop.quit)
+    try:
+        timeout.start(3000)
+        worker_thread.start()
+        event_loop.exec()
+    finally:
+        timeout.stop()
+        worker_thread.quit()
+        stopped = worker_thread.wait(3000)
+        page.deleteLater()
+        keep_qapplication_alive.processEvents()
+    assert stopped, "worker QThread did not stop within the cleanup bound"
+    assert len(terminals) == 1, "expected exactly one relayed terminal signal"
+    assert terminals[0][0] == ("failed" if publish_fails else "done")
+    if publish_fails:
+        assert "batch publish failure" in terminals[0][1]
+    else:
+        assert terminals[0][1] == json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    assert observed["thread"] == keep_qapplication_alive.thread()
+    assert observed["thread"] != worker_thread
+    assert observed["generation"] == generation and observed["dataset_id"] == dataset_id
+    assert observed["publication_status"] == "SUCCESS"
+    assert observed["marker_phase"] == "committed"
+    assert observed["snapshot"] == frozen
 
 
 @pytest.mark.parametrize("residue,big", [(True, False), (False, True), (True, True)])
@@ -305,7 +426,7 @@ def test_worker_publish_failure_or_accepted_cancel_never_finishes(tmp_path, monk
     exc = WorkflowCancelled("accepted cancel") if cancel else OSError("publish failure")
     monkeypatch.setattr(cp, "publish_combined_analysis", Mock(side_effect=exc))
     done, failed, cancelled = run_worker(root, monkeypatch, residue=True)
-    assert not done and bool(cancelled) is cancel and bool(failed) is not cancel
+    assert not done and len(cancelled) == int(cancel) and len(failed) == int(not cancel)
     assert (root / "manifest/artifact_manifest.json").read_bytes() == before
     assert load_snapshot_or_legacy(root).status.value == "SUCCESS"
 
