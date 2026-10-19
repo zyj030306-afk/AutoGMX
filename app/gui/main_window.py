@@ -19,7 +19,7 @@ from types import MappingProxyType, SimpleNamespace
 from collections.abc import Mapping
 
 from PySide6.QtCore import QByteArray, QObject, QProcess, QSettings, QThread, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox,
@@ -43,6 +43,7 @@ from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
 from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
+from .analysis_command_log import CommandLogTail, LogFragment
 from .analysis_resume_dialog import AnalysisResumeDialog
 from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
 from .residue_focus import (
@@ -7861,6 +7862,39 @@ class AnalysisBatchJob:
     aggregate_fingerprint: str | None = None
 
 
+@dataclass
+class AnalysisLogRun:
+    token: int
+    root: Path
+    tail: CommandLogTail | None = None
+    live_path: Path | None = None
+    finish_requested: bool = False
+    cleanup_started: bool = False
+    owned_lease: object | None = None
+    worker_finished: bool = False
+    message_id: int | None = None
+    message_cursor: QTextCursor | None = None
+    message_position: int = 0
+    deferred_file_messages: list[str] = field(default_factory=list)
+    deferred_file_chars: int = 0
+    destroyed_callback: object | None = None
+
+
+def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
+    """Release only a finished worker's lease without touching destroyed widgets."""
+    if run is None:
+        return
+    if run.tail is not None:
+        run.tail.close()
+        run.tail = None
+    run.message_cursor = None
+    run.deferred_file_messages.clear()
+    run.deferred_file_chars = 0
+    if run.worker_finished and run.owned_lease is not None:
+        run.owned_lease.close()
+        run.owned_lease = None
+
+
 class AnalysisPage(QWidget):
     """Standalone analysis: import external TPR/XTC/TRR/EDR and analyze without simulating."""
 
@@ -7941,8 +7975,8 @@ class AnalysisPage(QWidget):
         self._analysis_progress_samples: list[tuple[float, float]] = []
         self._analysis_eta_snapshot: dict | None = None
         self._analysis_session_log: Path | None = None
-        self._analysis_command_log_offset = 0
-        self._analysis_command_log_buffer = ""
+        self._analysis_log_run: AnalysisLogRun | None = None
+        self._analysis_log_token = 0
         self._analysis_cancel_requested = False
         self._vmd_installation = None
         self._vmd_probe_thread: QThread | None = None
@@ -7992,7 +8026,8 @@ class AnalysisPage(QWidget):
         self._analysis_eta_timer.setInterval(1000)
         self._analysis_eta_timer.timeout.connect(self._update_analysis_timing)
         self._analysis_log_timer = QTimer(self)
-        self._analysis_log_timer.setInterval(1000)
+        self._analysis_log_timer.setSingleShot(True)
+        self._analysis_log_timer.setProperty("autogmxAnalysisLogToken", -1)
         self._analysis_log_timer.timeout.connect(self._refresh_analysis_command_log)
         self._vmd_eta_timer = QTimer(self)
         self._vmd_eta_timer.setInterval(1000)
@@ -11083,21 +11118,56 @@ class AnalysisPage(QWidget):
         if resume_requested and self._frozen_single_request is not None:
             self._on_single_freeze_failed("分析环境准备失败：" + detail)
 
+    def _begin_analysis_log_run(self, output_dir: Path) -> int:
+        old = self._analysis_log_run
+        if old is not None:
+            if old.owned_lease is not None or (not old.cleanup_started and (old.finish_requested or self._thread is not None)):
+                raise RuntimeError("previous analysis log run still owns work")
+            if old.destroyed_callback is not None:
+                self.destroyed.disconnect(old.destroyed_callback)
+                old.destroyed_callback = None
+            _release_destroyed_analysis_log_run(old)
+        previous = self._analysis_log_timer
+        previous.stop()
+        try:
+            previous.timeout.disconnect(self._refresh_analysis_command_log)
+        except (RuntimeError, TypeError):
+            pass
+        previous.deleteLater()
+        self._analysis_log_token += 1
+        token = self._analysis_log_token
+        run = AnalysisLogRun(token, Path(output_dir))
+        self._analysis_log_run = run
+        run.destroyed_callback = lambda _object=None, owned_run=run: _release_destroyed_analysis_log_run(owned_run)
+        self.destroyed.connect(run.destroyed_callback)
+        self._analysis_session_log = None
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setProperty("autogmxAnalysisLogToken", token)
+        timer.timeout.connect(self._refresh_analysis_command_log)
+        self._analysis_log_timer = timer
+        return token
+
     def _prepare_analysis_session_log(
         self,
         output_dir: Path,
         selection: list[str],
+        *,
+        append: bool = False,
     ) -> None:
-        log_dir = Path(output_dir) / "logs"
+        run = self._analysis_log_run
+        if run is None or run.root != Path(output_dir):
+            self._begin_analysis_log_run(output_dir)
+            run = self._analysis_log_run
+        log_dir = run.root / "logs"
         session_log = log_dir / "analysis_live.log"
         command_log = log_dir / "commands.log"
-        self._analysis_command_log_buffer = ""
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             existing_command_size = (
                 command_log.stat().st_size if command_log.is_file() else 0
             )
-            self._analysis_command_log_offset = existing_command_size
+            run.tail = CommandLogTail(command_log, start_offset=existing_command_size)
             header = [
                 "AutoGMX 独立分析实时日志",
                 "=" * 72,
@@ -11106,11 +11176,19 @@ class AnalysisPage(QWidget):
                 "所选分析：" + ", ".join(selection),
                 "",
             ]
-            session_log.write_text("\n".join(header), encoding="utf-8")
+            if append:
+                with session_log.open("a", encoding="utf-8") as handle:
+                    if session_log.stat().st_size:
+                        handle.write("\n")
+                    handle.write("\n".join(header))
+            else:
+                session_log.write_text("\n".join(header), encoding="utf-8")
         except OSError as exc:
+            run.live_path = None
             self._analysis_session_log = None
             self.log.appendPlainText(f"无法创建实时日志：{exc}")
             return
+        run.live_path = session_log
         self._analysis_session_log = session_log
         self.analysis_log_path_label.setText(f"实时日志：{session_log}")
         self.analysis_log_path_label.setVisible(True)
@@ -11120,6 +11198,27 @@ class AnalysisPage(QWidget):
     def _append_analysis_log(self, message: str) -> None:
         stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         rendered = f"{stamp}  {message}"
+        run = self._analysis_log_run
+        if run is not None and run.message_id is not None:
+            self.log.appendPlainText(rendered)
+            path = run.live_path
+            if path is not None:
+                pending = rendered + "\n"
+                if run.deferred_file_chars + len(pending) > 64 * 1024:
+                    run.live_path = None
+                    self._analysis_session_log = None
+                    run.deferred_file_messages.clear()
+                    run.deferred_file_chars = 0
+                    notice = f"实时日志展示缓冲区已满，派生日志写入已停止：{path}"
+                    self.analysis_log_path_label.setText(notice)
+                    self.log.appendPlainText(notice)
+                else:
+                    run.deferred_file_messages.append(pending)
+                    run.deferred_file_chars += len(pending)
+            return
+        self._write_rendered_analysis_log(rendered)
+
+    def _write_rendered_analysis_log(self, rendered: str) -> None:
         self.log.appendPlainText(rendered)
         path = self._analysis_session_log
         if path is None:
@@ -11131,56 +11230,87 @@ class AnalysisPage(QWidget):
             # Keep the visible GUI log alive even if the selected output disk
             # becomes read-only or temporarily unavailable.
             self._analysis_session_log = None
+            if self._analysis_log_run is not None and self._analysis_log_run.live_path == path:
+                self._analysis_log_run.live_path = None
             self.analysis_log_path_label.setText(
                 f"实时日志写入失败：{path}"
             )
 
-    def _refresh_analysis_command_log(self) -> None:
-        output_dir = getattr(self, "_output_dir", None)
-        if output_dir is None:
+    def _arm_analysis_log_timer(self, token: int, delay_ms: int) -> None:
+        run = self._analysis_log_run
+        if run is None or run.token != token or run.cleanup_started or self._closing:
             return
-        self._analysis_env_continuation_generation += 1
-        path = Path(output_dir) / "logs" / "commands.log"
-        if not path.is_file():
+        self._analysis_log_timer.start(delay_ms)
+
+    @Slot()
+    def _refresh_analysis_command_log(self, token: int | None = None) -> None:
+        sender = self.sender()
+        if sender is not None and hasattr(sender, "property"):
+            token = sender.property("autogmxAnalysisLogToken")
+        run = self._analysis_log_run
+        if run is None or run.cleanup_started or self._closing:
             return
-        try:
-            size = path.stat().st_size
-            if size < self._analysis_command_log_offset:
-                self._analysis_command_log_offset = 0
-                self._analysis_command_log_buffer = ""
-            if size == self._analysis_command_log_offset:
-                return
-            with path.open("rb") as handle:
-                handle.seek(self._analysis_command_log_offset)
-                chunk = handle.read()
-                self._analysis_command_log_offset = handle.tell()
-        except OSError:
+        if token is not None and token != run.token:
             return
-        self._analysis_command_log_buffer += chunk.decode("utf-8", "replace")
-        lines = self._analysis_command_log_buffer.split("\n")
-        self._analysis_command_log_buffer = lines.pop()
-        for line in lines:
-            if not line.strip():
-                continue
+        if run.tail is None:
+            if run.finish_requested:
+                self._finalize_analysis_log_run(run.token)
+            return
+        turn = run.tail.read_turn(
+            stamp=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            now=time.monotonic(),
+        )
+        self._append_analysis_log_batch(turn.fragments, token=run.token)
+        if turn.finished:
+            self._finalize_analysis_log_run(run.token)
+        else:
+            delay = turn.retry_after_ms if turn.retry_after_ms is not None else (25 if turn.backlog or run.finish_requested else 1000)
+            self._arm_analysis_log_timer(run.token, delay)
+
+    def _append_analysis_log_batch(
+        self, fragments: tuple[LogFragment, ...], *, token: int,
+    ) -> None:
+        run = self._analysis_log_run
+        if run is None or run.token != token or not fragments:
+            return
+        text = "".join(fragment.text for fragment in fragments)
+        assert len(text) <= 64 * 1024 - 1
+        file_parts = []
+        for fragment in fragments:
+            file_parts.append(fragment.text)
+            if fragment.ends_message and fragment.message_id == run.message_id and run.deferred_file_messages:
+                file_parts.extend(run.deferred_file_messages)
+                run.deferred_file_messages.clear()
+                run.deferred_file_chars = 0
+        path = run.live_path
+        if path is not None:
             try:
-                record = json.loads(line)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-            command = [str(item) for item in record.get("command", [])]
-            display = " ".join(command[:5])
-            if len(command) > 5:
-                display += " …"
-            code = int(record.get("returncode", 0) or 0)
-            timed_out = bool(record.get("timed_out"))
-            status = "超时" if timed_out else f"退出码 {code}"
-            self._append_analysis_log(f"命令完成（{status}）：{display}")
-            if code != 0 or timed_out:
-                diagnostic = str(
-                    record.get("stderr") or record.get("stdout") or ""
-                ).strip()
-                if diagnostic:
-                    tail = "\n".join(diagnostic.splitlines()[-12:])
-                    self._append_analysis_log("命令诊断：\n" + tail)
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write("".join(file_parts))
+            except OSError:
+                run.live_path = None
+                self._analysis_session_log = None
+                self.analysis_log_path_label.setText(f"实时日志写入失败：{path}")
+        for fragment in fragments:
+            if fragment.begins_message or run.message_cursor is None or run.message_id != fragment.message_id:
+                cursor = self.log.textCursor()
+                cursor.movePosition(QTextCursor.End)
+                if cursor.position() and not cursor.atBlockStart():
+                    cursor.insertText("\n")
+            else:
+                cursor = run.message_cursor
+                cursor.setPosition(run.message_position)
+            cursor.insertText(fragment.text)
+            if fragment.ends_message:
+                run.message_id = None
+                run.message_cursor = None
+                run.message_position = 0
+            else:
+                run.message_id = fragment.message_id
+                run.message_cursor = cursor
+                run.message_position = cursor.position()
+            self.log.setTextCursor(cursor)
+            self.log.ensureCursorVisible()
 
     def _open_analysis_runtime_log(self) -> None:
         path = self._analysis_session_log
@@ -11603,6 +11733,9 @@ class AnalysisPage(QWidget):
         state = self._batch_state
         if state is None or self._thread is not None:
             return
+        run = self._analysis_log_run
+        if run is not None and run.finish_requested and not run.cleanup_started:
+            return
         item = state.begin_next()
         if item is None:
             self._finalize_batch()
@@ -11625,6 +11758,7 @@ class AnalysisPage(QWidget):
         index = state.current_index + 1
         total = len(state.items)
         self.stage_label.setText(f"组合 {index}/{total}：{job.dataset.label}")
+        token = self._begin_analysis_log_run(job.output_dir)
         self._prepare_analysis_session_log(job.output_dir, list(job.standard_selection))
         self._append_analysis_log(f"组合 {index}/{total}：{job.dataset.label}")
         self._append_analysis_log(f"输出目录：{job.output_dir}")
@@ -11664,12 +11798,13 @@ class AnalysisPage(QWidget):
             signal.connect(worker.deleteLater)
         thread.setProperty("autogmxBatchGeneration", generation)
         thread.setProperty("autogmxBatchDatasetId", dataset_id)
+        thread.setProperty("autogmxAnalysisLogToken", token)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_batch_thread_finished)
         self._thread = thread
         self._analysis_worker = worker
         self._update_vmd_buttons()
-        self._analysis_log_timer.start()
+        self._arm_analysis_log_timer(token, 1000)
         thread.start()
         QTimer.singleShot(5000, self._verify_analysis_worker_started)
 
@@ -11850,7 +11985,7 @@ class AnalysisPage(QWidget):
             self._on_batch_item_failed(
                 "分析线程结束但未返回终态。", generation, dataset_id,
             )
-        self._analysis_finished()
+        self._analysis_finished(thread.property("autogmxAnalysisLogToken"))
 
     @Slot()
     def _on_batch_thread_finished(self) -> None:
@@ -12462,7 +12597,7 @@ class AnalysisPage(QWidget):
                 setter()
 
     def _preview_existing_analysis(self) -> None:
-        if self._thread is not None or self._analysis_resume_io_thread is not None or self._batch_active:
+        if self.has_active_work() or self._batch_active:
             QMessageBox.information(self, "分析进行中", "请等待当前分析完成或安全停止后再检查。")
             return
         directory = QFileDialog.getExistingDirectory(self, "选择分析输出目录或批量分析根目录")
@@ -12483,7 +12618,10 @@ class AnalysisPage(QWidget):
     def _confirm_resume_preview_action(self, action, inspection, relocations) -> None:
         if action != "resume" or inspection is None:
             return
-        if self._thread is not None or self._analysis_resume_io_thread is not None:
+        if self._thread is not None or self._analysis_resume_io_thread is not None or (
+            self._analysis_log_run is not None and self._analysis_log_run.finish_requested
+            and not self._analysis_log_run.cleanup_started
+        ):
             return
         is_legacy = getattr(inspection, "status", None).value == "legacy_recovery_possible"
         request = inspection.request or {}
@@ -12499,12 +12637,16 @@ class AnalysisPage(QWidget):
         if not output_dir.is_absolute() or (not is_legacy and not isinstance(digest, str)):
             QMessageBox.warning(self, "无法继续分析", "恢复请求缺少可信的输出绑定或摘要。")
             return
-        self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
+        token = self._begin_analysis_log_run(output_dir)
         lease = None
         prepared = None
         stop_boundary_started = False
         try:
             lease = acquire_output_lease(output_dir, digest)
+            self._analysis_output_lease = lease
+            self._analysis_log_run.owned_lease = lease
+            self._prepare_analysis_session_log(output_dir, [], append=True)
+            self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
             self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
             if is_legacy:
                 # Task 11 must supply a complete request with resolved inputs.
@@ -12571,6 +12713,7 @@ class AnalysisPage(QWidget):
             )
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
             self._launch_prepared_single_analysis(prepared)
+            self._arm_analysis_log_timer(token, 1000)
         except Exception as exc:
             started = prepared is not None and self._prepared_single_thread_started(prepared)
             recovery_errors = []
@@ -12598,14 +12741,15 @@ class AnalysisPage(QWidget):
                 return
             if prepared is not None:
                 self._discard_prepared_single_analysis(prepared)
-            if self._analysis_output_lease is lease and lease is not None:
-                self._analysis_finished()
-            if lease is not None:
+            if self._analysis_log_run.owned_lease is lease and lease is not None:
+                self._analysis_finished(token)
+            elif lease is not None:
                 lease.close()
-            self._analysis_output_lease = None
             QMessageBox.warning(self, "无法继续分析", str(exc) + ("\n" + "\n".join(recovery_errors) if recovery_errors else ""))
 
     def _run(self) -> None:
+        if self._analysis_log_run is not None and self._analysis_log_run.finish_requested and not self._analysis_log_run.cleanup_started:
+            return
         if self._residue_dynamics_thread is not None:
             QMessageBox.information(
                 self,
@@ -12749,7 +12893,7 @@ class AnalysisPage(QWidget):
 
         self._analysis_cancel_requested = False
         self.log.clear()
-        self._analysis_session_log = None
+        token = self._begin_analysis_log_run(output_dir)
         self._prepare_analysis_session_log(output_dir, checked_flags)
         self._append_analysis_log(f"输出目录：{output_dir}")
         frame_cap = self.max_analysis_frames.value()
@@ -12795,7 +12939,7 @@ class AnalysisPage(QWidget):
         self._analysis_failure_log = None
         self._output_dir = output_dir
         self._analysis_worker_has_started = False
-        self._analysis_log_timer.start()
+        self._arm_analysis_log_timer(token, 1000)
 
         self._frozen_selection = tuple(selection)
         self._frozen_residue_request = residue_request
@@ -12811,13 +12955,17 @@ class AnalysisPage(QWidget):
             self._analysis_finished()
             return
         self._analysis_output_lease = lease
+        self._analysis_log_run.owned_lease = lease
         self._single_freeze_snapshot = snapshot
         self._analysis_resume_cancel_event = threading.Event()
         thread = QThread(self)
+        thread.setProperty("autogmxAnalysisLogToken", token)
         worker = AnalysisResumeIOWorker(
             "freeze", snapshot, output_dir, lease=lease,
             cancel_event=self._analysis_resume_cancel_event,
         )
+        if hasattr(worker, "setProperty"):
+            worker.setProperty("autogmxAnalysisLogToken", token)
         self._analysis_identity_registry = worker.identity_registry
         try:
             worker.moveToThread(thread)
@@ -12827,6 +12975,7 @@ class AnalysisPage(QWidget):
             # always take the freeze boundary above.
             lease.close()
             self._analysis_output_lease = None
+            self._analysis_log_run.owned_lease = None
             worker = StandaloneAnalysisWorker(
                 self._inputs, output_dir, selection, start_ns, end_ns,
                 self._default_gmx(), str(self.report_language.currentData() or "zh"),
@@ -12898,9 +13047,6 @@ class AnalysisPage(QWidget):
             self._on_failed(message)
         if self._frozen_single_request is not None and not self._analysis_cancel_requested:
             self._single_state_terminal("failed")
-        elif self._analysis_output_lease is not None:
-            self._analysis_output_lease.close()
-            self._analysis_output_lease = None
         self._analysis_finished()
 
     def _single_freeze_finished(self) -> None:
@@ -12914,9 +13060,7 @@ class AnalysisPage(QWidget):
             return
         if self._analysis_cancel_requested:
             self._single_state_terminal("cancelled")
-            self._analysis_output_lease.close()
-            self._analysis_output_lease = None
-            self._frozen_single_request = None
+            self._analysis_finished(self._analysis_log_run.token)
             return
         output_dir = Path(request["output_dir"])
         prepared = None
@@ -13004,6 +13148,9 @@ class AnalysisPage(QWidget):
                     if record["role"] == role and record["original_path"] == original:
                         record["original_path"] = record["resolved_path"] = str(replacement)
             thread = QThread(self)
+            if self._analysis_log_run is not None:
+                thread.setProperty("autogmxAnalysisLogToken", self._analysis_log_run.token)
+                worker.setProperty("autogmxAnalysisLogToken", self._analysis_log_run.token)
             thread.started.connect(worker.run)
             worker.started.connect(self._on_analysis_worker_started)
             worker.progress.connect(self._on_progress)
@@ -13658,10 +13805,49 @@ class AnalysisPage(QWidget):
             request_digest=request["request_digest"], lease=lease,
         )
 
-    def _analysis_finished(self) -> None:
-        batch_active = self._batch_state is not None and bool(self._batch_jobs)
-        self._refresh_analysis_command_log()
+    @Slot()
+    def _analysis_finished(self, token: int | None = None) -> None:
+        sender = self.sender()
+        if sender is not None and hasattr(sender, "property"):
+            sender_token = sender.property("autogmxAnalysisLogToken")
+            if sender_token is not None:
+                token = sender_token
+        run = self._analysis_log_run
+        if run is None:
+            # Existing direct terminal callers can have an already owned lease
+            # without a prepared presentation tail.
+            root = getattr(self, "_output_dir", None)
+            if root is None:
+                return
+            self._begin_analysis_log_run(Path(root))
+            run = self._analysis_log_run
+            run.owned_lease = self._analysis_output_lease
+        if token is None:
+            token = run.token
+        if token != run.token or run.cleanup_started or run.finish_requested:
+            return
+        run.finish_requested = True
+        run.worker_finished = True
         self._analysis_log_timer.stop()
+        if run.tail is not None:
+            run.tail.begin_finish(now=time.monotonic())
+            self._refresh_analysis_command_log(token)
+        else:
+            self._finalize_analysis_log_run(token)
+
+    def _finalize_analysis_log_run(self, token: int) -> None:
+        run = self._analysis_log_run
+        if run is None or run.token != token or run.cleanup_started:
+            return
+        run.cleanup_started = True
+        if run.destroyed_callback is not None:
+            self.destroyed.disconnect(run.destroyed_callback)
+            run.destroyed_callback = None
+        batch_active = self._batch_state is not None and bool(self._batch_jobs)
+        self._analysis_log_timer.stop()
+        if run.tail is not None:
+            run.tail.close()
+            run.tail = None
         self._append_analysis_log("分析工作线程已结束。")
         relay = self._batch_terminal_relay
         self._batch_terminal_relay = None
@@ -13676,9 +13862,11 @@ class AnalysisPage(QWidget):
         self._analysis_eta_timer.stop()
         self._update_analysis_timing()
         self._analysis_started_monotonic = None
-        if not batch_active and self._analysis_output_lease is not None:
-            self._analysis_output_lease.close()
-            self._analysis_output_lease = None
+        if not batch_active and run.owned_lease is not None:
+            run.owned_lease.close()
+            if self._analysis_output_lease is run.owned_lease:
+                self._analysis_output_lease = None
+            run.owned_lease = None
             self._frozen_single_request = None
             self._single_freeze_snapshot = None
         if batch_active:
@@ -14018,6 +14206,8 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or (self._analysis_log_run is not None and self._analysis_log_run.finish_requested
+                and not self._analysis_log_run.cleanup_started)
             or self._thread is not None
             or self._vmd_probe_thread is not None
             or self._vmd_thread is not None
