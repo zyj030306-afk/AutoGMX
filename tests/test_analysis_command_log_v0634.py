@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -60,6 +61,31 @@ def test_finish_drains_many_records_without_rewriting_source(tmp_path):
     assert all(t.messages_touched <= 16 for t in turns)
     assert all(t.chars_emitted <= 64 * 1024 for t in turns)
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_burst_and_oversize_turn_metrics_are_bounded(tmp_path):
+    path = tmp_path / "commands.log"
+    payload = b"".join(record_bytes(command=["gmx", str(i)]) for i in range(160))
+    payload += b"x" * (256 * 1024 + 1) + b"\n"
+    path.write_bytes(payload)
+    source_hash = hashlib.sha256(payload).hexdigest()
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0.0)
+    started = time.perf_counter()
+    turns = drain(tail)
+    elapsed = time.perf_counter() - started
+    assert_bounded(turns, tail.limits)
+    assert sum(turn.records_scanned for turn in turns) == 161
+    assert rendered(turns).count("命令完成（退出码 0）") == 160
+    assert rendered(turns).count("超大命令记录未完整展示") == 1
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == source_hash
+    (tmp_path / "tail-metrics.json").write_text(json.dumps({
+        "turns": len(turns), "elapsed_seconds": elapsed,
+        "bytes_read": [turn.bytes_read for turn in turns],
+        "records_scanned": [turn.records_scanned for turn in turns],
+        "chars_emitted": [turn.chars_emitted for turn in turns],
+        "source_sha256": source_hash,
+    }, indent=2), encoding="utf-8")
 
 
 def test_small_blocks_utf8_crlf_and_two_messages_across_turns(tmp_path):

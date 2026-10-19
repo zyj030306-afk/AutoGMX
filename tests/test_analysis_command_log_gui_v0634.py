@@ -8,7 +8,10 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QThread, QTimer, Signal, Slot
 import re
+import hashlib
+import json
 import threading
+import time
 import weakref
 from types import SimpleNamespace
 
@@ -107,7 +110,9 @@ def test_finish_drains_backlog_before_releasing_lease(page, keep_qapplication_al
     page._begin_analysis_log_run(root)
     page._prepare_analysis_session_log(root, ["rmsd"])
     commands = root / "logs" / "commands.log"
-    commands.write_bytes(b"".join(record_bytes(command=["gmx", str(i)]) for i in range(160)))
+    payload = b"".join(record_bytes(command=["gmx", str(i)]) for i in range(160))
+    commands.write_bytes(payload)
+    source_hash = hashlib.sha256(payload).hexdigest()
     lease = acquire_output_lease(root, None)
     close_calls = []
     original_close = lease.close
@@ -120,17 +125,102 @@ def test_finish_drains_backlog_before_releasing_lease(page, keep_qapplication_al
     page._analysis_output_lease = lease
     page._analysis_log_run.owned_lease = lease
     token = page._analysis_log_run.token
+    tail = page._analysis_log_run.tail
+    turns = []
+    insertions = []
+    original_read_turn = tail.read_turn
+    original_append_batch = page._append_analysis_log_batch
+
+    def observed_read_turn(*args, **kwargs):
+        turn = original_read_turn(*args, **kwargs)
+        turns.append(turn)
+        return turn
+
+    def observed_append_batch(fragments, *, token):
+        before = len(page.log.toPlainText())
+        original_append_batch(fragments, token=token)
+        insertions.append(len(page.log.toPlainText()) - before)
+
+    monkeypatch.setattr(tail, "read_turn", observed_read_turn)
+    monkeypatch.setattr(page, "_append_analysis_log_batch", observed_append_batch)
     page.run_button.setEnabled(False)
     sentinel = []
+    started = time.perf_counter()
     page._analysis_finished(token)
     assert page._analysis_output_lease is lease
     assert not page.run_button.isEnabled()
-    QTimer.singleShot(0, lambda: sentinel.append("gui-ran"))
+    QTimer.singleShot(0, lambda: sentinel.append((len(turns), page.log.toPlainText().count("命令完成（退出码 0）"))))
     wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
-    assert sentinel == ["gui-ran"]
+    elapsed = time.perf_counter() - started
+    assert len(sentinel) == 1
+    assert 0 < sentinel[0][0] < len(turns)
+    assert 0 < sentinel[0][1] < 160
     assert close_calls == [page.thread()]
     assert lease.owner["state"] == "abandoned_unbound"
     assert (root / "logs" / "analysis_live.log").read_text(encoding="utf-8").count("命令完成（退出码 0）") == 160
+    limits = tail.limits
+    assert all(turn.bytes_read <= limits.read_bytes for turn in turns)
+    assert all(turn.records_scanned <= limits.records for turn in turns)
+    assert all(turn.chars_emitted <= limits.render_chars for turn in turns)
+    assert all(0 <= inserted <= limits.render_chars for inserted in insertions)
+    assert sum(turn.records_scanned for turn in turns) == 160
+    assert hashlib.sha256(commands.read_bytes()).hexdigest() == source_hash
+    (tmp_path / "gui-burst-metrics.json").write_text(json.dumps({
+        "turns": len(turns), "elapsed_seconds": elapsed,
+        "heartbeat": {"after_turn": sentinel[0][0], "visible_messages": sentinel[0][1]},
+        "bytes_read": [turn.bytes_read for turn in turns],
+        "records_scanned": [turn.records_scanned for turn in turns],
+        "chars_emitted": [turn.chars_emitted for turn in turns],
+        "qt_inserted_chars": insertions,
+        "source_sha256": source_hash,
+    }, indent=2), encoding="utf-8")
+
+
+def test_large_record_and_visible_block_cap_keep_derived_messages(
+    page, keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    root = tmp_path / "out"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    commands = root / "logs" / "commands.log"
+    produced = 2005
+    payload = b"".join(record_bytes(command=["gmx", str(i)]) for i in range(produced))
+    payload += b"x" * (256 * 1024 + 1) + b"\n"
+    commands.write_bytes(payload)
+    source_hash = hashlib.sha256(payload).hexdigest()
+    tail = page._analysis_log_run.tail
+    turns = []
+    original_read_turn = tail.read_turn
+
+    def observed_read_turn(*args, **kwargs):
+        turn = original_read_turn(*args, **kwargs)
+        turns.append(turn)
+        return turn
+
+    monkeypatch.setattr(tail, "read_turn", observed_read_turn)
+    started = time.perf_counter()
+    page._analysis_finished(token)
+    wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.cleanup_started, milliseconds=30000)
+    elapsed = time.perf_counter() - started
+    live = (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+    assert live.count("命令完成（退出码 0）") == produced
+    assert live.count("超大命令记录未完整展示") == 1
+    assert page.log.document().maximumBlockCount() == 2000
+    assert page.log.document().blockCount() <= 2000
+    assert page.log.toPlainText().count("命令完成（退出码 0）") < produced
+    assert all(turn.bytes_read <= tail.limits.read_bytes for turn in turns)
+    assert all(turn.records_scanned <= tail.limits.records for turn in turns)
+    assert all(turn.chars_emitted <= tail.limits.render_chars for turn in turns)
+    assert sum(turn.records_scanned for turn in turns) == produced + 1
+    assert hashlib.sha256(commands.read_bytes()).hexdigest() == source_hash
+    (tmp_path / "gui-block-cap-metrics.json").write_text(json.dumps({
+        "produced": produced, "turns": len(turns), "elapsed_seconds": elapsed,
+        "bytes_read": [turn.bytes_read for turn in turns],
+        "records_scanned": [turn.records_scanned for turn in turns],
+        "chars_emitted": [turn.chars_emitted for turn in turns],
+        "visible_blocks": page.log.document().blockCount(),
+        "source_sha256": source_hash,
+    }, indent=2), encoding="utf-8")
 
 
 @pytest.mark.parametrize("prepared", [False, True])
