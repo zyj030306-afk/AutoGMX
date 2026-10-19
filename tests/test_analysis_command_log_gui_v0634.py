@@ -46,28 +46,29 @@ def page(keep_qapplication_alive):
     try:
         yield widget
     finally:
-        widget._analysis_log_timer.stop()
-        for thread, release, _worker in owned_threads:
-            if release is not None:
-                release.set()
-            thread.quit()
-        all_stopped = True
-        for thread, _release, _worker in owned_threads:
-            if not thread.wait(3000):
-                all_stopped = False
-        thread = widget._thread
-        if thread is not None and thread.isRunning():
-            thread.quit()
-            all_stopped = thread.wait(3000) and all_stopped
-        if not all_stopped:
-            _retained_pages.append((widget, owned_threads))
-            pytest.fail("test-owned QThread did not stop; page retained")
-        run = widget._analysis_log_run
-        if run is not None and run.owned_lease is not None:
-            run.owned_lease.close()
-            run.owned_lease = None
-        widget.deleteLater()
-        keep_qapplication_alive.processEvents()
+        if shiboken6.isValid(widget):
+            widget._analysis_log_timer.stop()
+            for thread, release, _worker in owned_threads:
+                if release is not None:
+                    release.set()
+                thread.quit()
+            all_stopped = True
+            for thread, _release, _worker in owned_threads:
+                if not thread.wait(3000):
+                    all_stopped = False
+            thread = widget._thread
+            if thread is not None and thread.isRunning():
+                thread.quit()
+                all_stopped = thread.wait(3000) and all_stopped
+            if not all_stopped:
+                _retained_pages.append((widget, owned_threads))
+                pytest.fail("test-owned QThread did not stop; page retained")
+            run = widget._analysis_log_run
+            if run is not None and run.owned_lease is not None:
+                run.owned_lease.close()
+                run.owned_lease = None
+            widget.deleteLater()
+            keep_qapplication_alive.processEvents()
 
 
 _retained_pages = []
@@ -263,6 +264,53 @@ def test_closing_guard_ignores_late_timer_and_destroy_releases_lease(
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     assert closes == [True]
     assert not shiboken6.isValid(page)
+
+
+def test_closing_live_producer_keeps_lease_until_join_and_page_deletion(
+    page, keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    root = tmp_path / "closing-live"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    lease = acquire_output_lease(root, None)
+    closes = []
+    original_close = lease.close
+    gui_ident = threading.get_ident()
+
+    def counted_close():
+        closes.append(threading.get_ident() == gui_ident)
+        original_close()
+
+    monkeypatch.setattr(lease, "close", counted_close)
+    page._analysis_output_lease = lease
+    page._analysis_log_run.owned_lease = lease
+    release = threading.Event()
+    thread = QThread(page)
+    worker = _EarlyTerminal(release)
+    page._test_owned_threads.append((thread, release, worker))
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run)
+    thread.finished.connect(worker.deleteLater)
+    page._track_analysis_log_producer(thread, token)
+    thread.start()
+    wait_until(keep_qapplication_alive, thread.isRunning)
+    page._closing = True
+    page._analysis_finished(token)
+    page._analysis_log_timer.timeout.emit()
+    run = page._analysis_log_run
+    assert run.finish_requested and not run.presentation_finished
+    assert not run.worker_finished and not run.cleanup_started
+    assert page._analysis_output_lease is lease and closes == []
+    release.set()
+    thread.quit()
+    assert thread.wait(3000)
+    wait_until(keep_qapplication_alive, lambda: run.worker_finished)
+    assert not run.cleanup_started
+    assert page._analysis_output_lease is lease and closes == []
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not shiboken6.isValid(page)
+    assert closes == [True]
 
 
 def test_fixed_root_ignores_mutated_output_dir(page, tmp_path):
@@ -572,14 +620,30 @@ def test_real_thread_late_events_are_gui_owned_and_stale_for_new_root(
     new_root = tmp_path / "new"
     new_token = page._begin_analysis_log_run(new_root)
     page._prepare_analysis_session_log(new_root, ["rmsd"])
+    (new_root / "logs" / "commands.log").write_bytes(
+        record_bytes(command=["gmx", "new-root-record"])
+    )
+    new_tail = page._analysis_log_run.tail
+    before_offset = new_tail.offset
+    live_path = new_root / "logs" / "analysis_live.log"
+    before_live = live_path.read_bytes()
     old_timer = QTimer(page)
     old_timer.setProperty("autogmxAnalysisLogToken", old_token)
     old_timer.timeout.connect(page._refresh_analysis_command_log)
     old_timer.timeout.emit()
-    page._analysis_finished(old_token)
+    late_producer = _EarlyTerminal(threading.Event())
+    late_producer.setParent(page)
+    late_producer.setProperty("autogmxAnalysisLogToken", old_token)
+    late_producer.terminal.connect(page._analysis_finished)
+    late_producer.terminal.emit()
+    keep_qapplication_alive.processEvents()
     assert page._analysis_log_run.token == new_token
     assert not page._analysis_log_run.finish_requested
-    assert not (new_root / "logs" / "commands.log").exists()
+    assert new_tail.offset == before_offset
+    assert live_path.read_bytes() == before_live
+    page._refresh_analysis_command_log(new_token)
+    assert new_tail.offset > before_offset
+    assert "gmx new-root-record" in live_path.read_text(encoding="utf-8")
     page._analysis_finished(new_token)
 
 

@@ -390,12 +390,17 @@ def test_real_page_freezes_before_environment_and_scientific_start(
         page.deleteLater()
 
 
-@pytest.mark.parametrize("outcome,backlog", [
-    ("trusted", False), ("tampered", False), ("missing", False),
-    ("failed", False), ("cancelled", False), ("trusted", True),
+@pytest.mark.parametrize("outcome,backlog,log_fault", [
+    ("trusted", False, None), ("tampered", False, None),
+    ("missing", False, None), ("failed", False, None),
+    ("cancelled", False, None), ("trusted", True, None),
+    ("trusted", False, "reader"), ("failed", False, "reader"),
+    ("cancelled", False, "reader"),
+    ("trusted", False, "derived"), ("failed", False, "derived"),
+    ("cancelled", False, "derived"),
 ])
 def test_terminal_gui_handlers_persist_before_owner_release(
-    tmp_path, monkeypatch, keep_qapplication_alive, outcome, backlog,
+    tmp_path, monkeypatch, keep_qapplication_alive, outcome, backlog, log_fault,
 ):
     from analysis import legacy_result_adapter
     from analysis.resume import AnalysisOutputLease
@@ -416,13 +421,13 @@ def test_terminal_gui_handlers_persist_before_owner_release(
     page._frozen_single_request = request
     page._analysis_output_lease = lease
     page._output_dir = output
-    if backlog:
+    if backlog or log_fault:
         page._begin_analysis_log_run(output)
         page._analysis_log_run.owned_lease = lease
         page._prepare_analysis_session_log(output, ["rmsf"])
         from test_analysis_command_log_v0634 import record_bytes
         (output / "logs" / "commands.log").write_bytes(
-            b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80))
+            b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80 if backlog else 1))
         )
     for target in ("preparing_environment", "running"):
         transition_resume_state(output, target, request_digest=request["request_digest"], lease=lease)
@@ -447,6 +452,21 @@ def test_terminal_gui_handlers_persist_before_owner_release(
         original_close(self)
 
     monkeypatch.setattr(AnalysisOutputLease, "close", checked_close)
+    fault_calls = []
+    if log_fault:
+        command_log = output / "logs" / "commands.log"
+        live_log = output / "logs" / "analysis_live.log"
+        original_open = Path.open
+
+        def fault_open(self, mode="r", *args, **kwargs):
+            if (log_fault == "reader" and self == command_log and mode == "rb") or (
+                log_fault == "derived" and self == live_log and mode == "a"
+            ):
+                fault_calls.append((self, mode))
+                raise PermissionError("test-owned presentation log fault")
+            return original_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", fault_open)
     if outcome == "tampered":
         (output / "results/analysis_results.json").write_text("{}")
     elif outcome == "missing":
@@ -459,19 +479,34 @@ def test_terminal_gui_handlers_persist_before_owner_release(
             page._on_failed("late failure cannot overwrite cancellation")
         else:
             page._on_done(summary)
-        assert json.loads((output / "state.json").read_text())["state"] == expected
+        persisted = json.loads((output / "state.json").read_text())
+        assert persisted["state"] == expected
+        if log_fault:
+            assert [entry["state"] for entry in persisted["history"]][-2:] == [
+                "running", expected,
+            ]
         assert page._analysis_output_lease is lease
         owner_path = output / ".analysis_cache/resume/owner.json"
         assert json.loads(owner_path.read_text())["state"] == "running"
         page._analysis_finished()
-        if backlog:
+        if backlog or log_fault == "reader":
             assert page._analysis_output_lease is lease
-            assert events[-1] != "close"
+            assert "close" not in events
             _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
+        if backlog:
             assert (output / "logs" / "analysis_live.log").read_text(encoding="utf-8").count(
                 "命令完成（退出码 0）"
             ) == 80
+        if log_fault == "reader":
+            assert len(fault_calls) == 3
+            assert "无法完整展示" in page.log.toPlainText()
+            assert str(command_log) in page.log.toPlainText()
+        elif log_fault == "derived":
+            assert fault_calls
+            assert "实时日志写入失败" in page.analysis_log_path_label.text()
+            assert "gmx 0" in page.log.toPlainText()
         assert events[-1] == "close"
+        assert events.count("close") == 1
         if outcome in {"trusted", "tampered"}:
             assert events[0] == ("trust:SUCCESS" if outcome == "trusted" else "trust:INVALID")
         owner = json.loads(owner_path.read_text())
