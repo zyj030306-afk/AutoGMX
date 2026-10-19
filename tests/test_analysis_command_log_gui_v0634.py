@@ -6,9 +6,13 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QThread, QTimer, Signal, Slot
 import re
 import threading
+import weakref
+from types import SimpleNamespace
+
+import shiboken6
 
 from analysis.resume import acquire_output_lease
 from app.gui.analysis_command_log import LogFragment
@@ -49,12 +53,12 @@ def page(keep_qapplication_alive):
             thread.quit()
         all_stopped = True
         for thread, _release, _worker in owned_threads:
-            if not thread.wait(5000):
+            if not thread.wait(3000):
                 all_stopped = False
         thread = widget._thread
         if thread is not None and thread.isRunning():
             thread.quit()
-            all_stopped = thread.wait(5000) and all_stopped
+            all_stopped = thread.wait(3000) and all_stopped
         if not all_stopped:
             _retained_pages.append((widget, owned_threads))
             pytest.fail("test-owned QThread did not stop; page retained")
@@ -80,6 +84,21 @@ class _EarlyTerminal(QObject):
     def run(self):
         self.terminal.emit()
         self.release.wait(5)
+
+
+class _GuiThreadRecorder(QObject):
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        self.events = []
+
+    @Slot()
+    def terminal(self):
+        self.events.append(("terminal", QThread.currentThread() == self.page.thread()))
+
+    @Slot()
+    def exited(self):
+        self.events.append(("exited", QThread.currentThread() == self.page.thread()))
 
 
 def test_finish_drains_backlog_before_releasing_lease(page, keep_qapplication_alive, tmp_path, monkeypatch):
@@ -134,6 +153,118 @@ def test_empty_finish_is_synchronous_and_once(page, tmp_path, monkeypatch, prepa
     assert page.run_button.isEnabled()
 
 
+@pytest.mark.parametrize("fault", ["reader", "derived", "partial", "oversize"])
+def test_log_faults_release_real_lease_once_without_changing_terminal_state(
+    page, keep_qapplication_alive, tmp_path, monkeypatch, fault,
+):
+    root = tmp_path / fault
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    commands = root / "logs" / "commands.log"
+    live = root / "logs" / "analysis_live.log"
+    if fault == "partial":
+        commands.write_bytes(record_bytes(command=["gmx", "incomplete"])[:-1])
+    elif fault == "oversize":
+        commands.write_bytes(b"x" * (256 * 1024 + 1) + b"\n")
+    else:
+        commands.write_bytes(record_bytes(command=["gmx", "kept"]))
+    lease = acquire_output_lease(root, None)
+    closes = []
+    original_close = lease.close
+
+    def close_once():
+        closes.append(QThread.currentThread())
+        original_close()
+
+    monkeypatch.setattr(lease, "close", close_once)
+    page._analysis_output_lease = lease
+    page._analysis_log_run.owned_lease = lease
+    original_open = type(commands).open
+
+    def fault_open(self, mode="r", *args, **kwargs):
+        if (fault == "reader" and self == commands and mode == "rb") or (
+            fault == "derived" and self == live and mode == "a"
+        ):
+            raise PermissionError("test-owned log fault")
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(type(commands), "open", fault_open)
+    page.stage_label.setText("completed")
+    page._analysis_finished(token)
+    page._analysis_finished(token)
+    wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.cleanup_started)
+    page._analysis_finished(token)
+    keep_qapplication_alive.processEvents()
+    assert closes == [page.thread()]
+    assert page.stage_label.text() == "completed"
+    assert page._analysis_output_lease is None
+    if fault == "reader":
+        assert "无法完整展示" in page.log.toPlainText()
+    elif fault == "derived":
+        assert "实时日志写入失败" in page.analysis_log_path_label.text()
+        assert "gmx kept" in page.log.toPlainText()
+    elif fault == "partial":
+        assert "尾部记录未完整写入" in page.log.toPlainText()
+    else:
+        assert "超大命令记录未完整展示" in page.log.toPlainText()
+
+
+def test_forced_page_deletion_releases_finished_run_once(
+    keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    page = AnalysisPage()
+    root = tmp_path / "deleted"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    lease = acquire_output_lease(root, None)
+    closes = []
+    original_close = lease.close
+
+    def counted_close():
+        closes.append(True)
+        original_close()
+
+    monkeypatch.setattr(lease, "close", counted_close)
+    page._analysis_output_lease = lease
+    page._analysis_log_run.owned_lease = lease
+    timer = page._analysis_log_timer
+    reference = weakref.ref(page)
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not shiboken6.isValid(page)
+    assert reference() is page
+    assert closes == [True]
+    assert not shiboken6.isValid(timer)
+    del page
+
+
+def test_closing_guard_ignores_late_timer_and_destroy_releases_lease(
+    keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    page = AnalysisPage()
+    root = tmp_path / "closing"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    lease = acquire_output_lease(root, None)
+    closes = []
+    original_close = lease.close
+
+    def counted_close():
+        closes.append(True)
+        original_close()
+
+    monkeypatch.setattr(lease, "close", counted_close)
+    page._analysis_output_lease = lease
+    page._analysis_log_run.owned_lease = lease
+    page._closing = True
+    page._analysis_log_timer.timeout.emit()
+    assert not page._analysis_log_run.finish_requested
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert closes == [True]
+    assert not shiboken6.isValid(page)
+
+
 def test_fixed_root_ignores_mutated_output_dir(page, tmp_path):
     root = tmp_path / "original"
     other = tmp_path / "other"
@@ -181,6 +312,95 @@ def test_batch_next_item_waits_for_last_log_record(page, keep_qapplication_alive
     assert scheduled == []
     wait_until(keep_qapplication_alive, lambda: bool(scheduled))
     assert scheduled == [80]
+
+
+def test_batch_handoff_starts_controlled_next_worker_with_new_root(
+    page, keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    from app.gui import main_window as gui
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    token = page._begin_analysis_log_run(first)
+    page._prepare_analysis_session_log(first, ["rmsd"])
+    (first / "logs" / "commands.log").write_bytes(
+        b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80))
+    )
+    item = SimpleNamespace(dataset_id="second")
+    dataset = SimpleNamespace(dataset_id="second", label="second")
+    job = SimpleNamespace(
+        dataset=dataset, inputs=SimpleNamespace(topology=None, trajectory=None), output_dir=second,
+        standard_selection=("rmsd",), residue_request=None,
+        big_thesis_request=None, big_thesis_only=False, start_ns=0.0,
+        end_ns=None, gmx="gmx", language="en", animation_max_frames=1,
+        animation_fps=1, max_analysis_frames=1, analysis_cpu_threads=1,
+        generate_complex_only=False, rmsd_reference_mode="tpr",
+        multimer_mode=False, aggregate_fingerprint=None,
+    )
+
+    class NextState:
+        items = (item,)
+        current_index = -1
+
+        def begin_next(self):
+            self.current_index += 1
+            return item
+
+    release = threading.Event()
+    workers = []
+
+    class ShortWorker(QObject):
+        started = Signal()
+        progress = Signal(str, float)
+        timing = Signal(object)
+        finished = Signal(object)
+        failed = Signal(str)
+        cancelled = Signal(str)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            workers.append(self)
+
+        @Slot()
+        def run(self):
+            self.started.emit()
+            self.cancelled.emit("controlled stop")
+            release.wait(5)
+
+    monkeypatch.setattr(gui, "StandaloneAnalysisWorker", ShortWorker)
+    monkeypatch.setattr(page, "_update_batch_report_buttons", lambda: None)
+    page._batch_active = True
+    page._batch_generation = 1
+    page._batch_state = NextState()
+    page._batch_jobs = (job,)
+    page._batch_jobs_by_id = {"second": job}
+    terminal = []
+
+    def on_cancelled(message, generation, dataset_id):
+        terminal.append((message, generation, dataset_id, QThread.currentThread() == page.thread()))
+        page._active_batch_terminal = True
+
+    monkeypatch.setattr(page, "_on_batch_item_cancelled", on_cancelled)
+    page._analysis_finished(token)
+    wait_until(keep_qapplication_alive, lambda: bool(workers) and page._thread is not None)
+    next_thread = page._thread
+    page._test_owned_threads.append((next_thread, release, workers[0]))
+    assert page._analysis_log_run.root == second
+    assert page._analysis_log_run.token != token
+    assert next_thread.property("autogmxBatchDatasetId") == "second"
+    assert next_thread.property("autogmxBatchGeneration") == 1
+    assert (first / "logs" / "analysis_live.log").read_text(encoding="utf-8").count(
+        "命令完成（退出码 0）"
+    ) == 80
+    assert not page._accept_batch_terminal(0, "second")
+    assert not page._accept_batch_terminal(1, "first")
+    assert page._analysis_log_run.root == second
+    wait_until(keep_qapplication_alive, lambda: bool(terminal))
+    assert terminal == [("controlled stop", 1, "second", True)]
+    page._batch_state = None
+    release.set()
+    next_thread.quit()
+    assert next_thread.wait(3000)
 
 
 def test_fragment_continuation_stays_adjacent_to_original_text(page, tmp_path):
@@ -319,6 +539,48 @@ def test_early_terminal_waits_for_real_producer_exit(page, keep_qapplication_ali
     thread.quit()
     wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
     assert page._analysis_log_run.cleanup_started
+
+
+def test_real_thread_late_events_are_gui_owned_and_stale_for_new_root(
+    page, keep_qapplication_alive, tmp_path,
+):
+    old_root = tmp_path / "old"
+    old_token = page._begin_analysis_log_run(old_root)
+    page._prepare_analysis_session_log(old_root, ["rmsd"])
+    release = threading.Event()
+    thread = QThread(page)
+    worker = _EarlyTerminal(release)
+    relay = _GuiThreadRecorder(page)
+    page._test_owned_threads.append((thread, release, worker))
+    worker.moveToThread(thread)
+    thread.started.connect(worker.run)
+    worker.terminal.connect(relay.terminal)
+    worker.terminal.connect(page._analysis_finished)
+    thread.finished.connect(relay.exited)
+    thread.finished.connect(worker.deleteLater)
+    page._track_analysis_log_producer(thread, old_token)
+    thread.start()
+    wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.finish_requested)
+    assert relay.events[0] == ("terminal", True)
+    assert page._analysis_log_run.presentation_finished
+    assert not page._analysis_log_run.cleanup_started
+    release.set()
+    thread.quit()
+    wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.cleanup_started)
+    assert thread.wait(3000)
+    assert ("exited", True) in relay.events
+    new_root = tmp_path / "new"
+    new_token = page._begin_analysis_log_run(new_root)
+    page._prepare_analysis_session_log(new_root, ["rmsd"])
+    old_timer = QTimer(page)
+    old_timer.setProperty("autogmxAnalysisLogToken", old_token)
+    old_timer.timeout.connect(page._refresh_analysis_command_log)
+    old_timer.timeout.emit()
+    page._analysis_finished(old_token)
+    assert page._analysis_log_run.token == new_token
+    assert not page._analysis_log_run.finish_requested
+    assert not (new_root / "logs" / "commands.log").exists()
+    page._analysis_finished(new_token)
 
 
 def test_owned_thread_is_joined_after_controlled_early_exit(page, keep_qapplication_alive):

@@ -262,6 +262,71 @@ def test_active_truncation_warns_and_reads_new_file(tmp_path):
     assert "new" in text
 
 
+@pytest.mark.parametrize("change", ["truncate", "replace"])
+def test_active_change_discards_partial_before_new_file(tmp_path, change):
+    path = tmp_path / "commands.log"
+    old = record_bytes(command=["old", "partial"])
+    path.write_bytes(old[:-1])
+    tail = CommandLogTail(path)
+    assert tail.read_turn(stamp="", now=0).fragments == ()
+    assert tail.buffered_bytes == len(old) - 1
+    fresh = record_bytes(command=["new", change])
+    if change == "replace":
+        replacement = tmp_path / "replacement.log"
+        replacement.write_bytes(fresh)
+        os.replace(replacement, path)
+    else:
+        # Make the truncation visible even on file systems with reused inode values.
+        path.write_bytes(fresh[:1])
+    warning = tail.read_turn(stamp="", now=1)
+    assert rendered([warning]).count("已替换或截断") == 1
+    assert tail.buffered_bytes == 0
+    if change == "truncate":
+        path.write_bytes(fresh)
+    new_turn = tail.read_turn(stamp="", now=2)
+    text = rendered([new_turn])
+    assert f"new {change}" in text
+    assert "old partial" not in text
+    assert rendered([tail.read_turn(stamp="", now=3)]) == ""
+
+
+def test_final_boundary_does_not_follow_later_appends(tmp_path):
+    path = tmp_path / "commands.log"
+    first = record_bytes(command=["gmx", "before"])
+    later = record_bytes(command=["gmx", "after"])
+    path.write_bytes(first)
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0.0)
+    with path.open("ab") as handle:
+        handle.write(later)
+    text = rendered(drain(tail))
+    assert "gmx before" in text and "gmx after" not in text
+    assert path.read_bytes() == first + later
+
+
+@pytest.mark.parametrize("change", ["truncate", "replace", "delete"])
+def test_draining_change_ends_without_reading_new_content(tmp_path, change):
+    path = tmp_path / "commands.log"
+    first = record_bytes(command=["gmx", "original" * 40])
+    path.write_bytes(first)
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0)
+    if change == "replace":
+        replacement = tmp_path / "replacement.log"
+        replacement.write_bytes(record_bytes(command=["gmx", "replacement"]))
+        os.replace(replacement, path)
+    elif change == "truncate":
+        path.write_bytes(record_bytes(command=["gmx", "new"]))
+    else:
+        path.unlink()
+    turns = drain(tail)
+    text = rendered(turns)
+    assert text.count("无法完整展示") == 1
+    assert str(path) in text
+    assert "命令完成" not in text
+    assert turns[-1].finished and tail.phase == "CLOSED"
+
+
 def test_finish_replacement_warns_and_does_not_read_replacement(tmp_path):
     path = tmp_path / "commands.log"
     replacement = tmp_path / "replacement.log"
@@ -324,6 +389,70 @@ def test_finish_io_failure_has_three_spaced_attempts(tmp_path, monkeypatch):
     assert "无法完整展示" in rendered([third])
 
 
+@pytest.mark.parametrize("failure", ["permission", "empty_read"])
+def test_drain_io_retries_on_clock_and_clears_pending_state(tmp_path, monkeypatch, failure):
+    path = tmp_path / "commands.log"
+    path.write_bytes(record_bytes())
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0)
+    original_open = Path.open
+    attempts = []
+    clock = [0.0]
+
+    class EmptyReader:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def seek(self, offset):
+            return self.handle.seek(offset)
+
+        def read(self, size):
+            return b""
+
+    def broken_open(self, *args, **kwargs):
+        if self == path and args and args[0] == "rb":
+            attempts.append(clock[0])
+            if failure == "permission":
+                raise PermissionError("test-owned path denied")
+            return EmptyReader(original_open(self, *args, **kwargs))
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", broken_open)
+    turns = []
+    for now in (0.0, 0.05, 0.1, 0.15, 0.2):
+        clock[0] = now
+        turns.append(tail.read_turn(stamp="", now=now))
+    assert attempts == [0.0, 0.1, 0.2]
+    assert turns[-1].finished and tail.phase == "CLOSED"
+    assert str(path) in rendered(turns)
+    assert rendered(turns).count("无法完整展示") == 1
+    assert tail.buffered_bytes == 0 and tail.pending_text_chars == 0
+
+
+def test_missing_after_capture_warns_but_never_created_finishes_quietly(tmp_path):
+    path = tmp_path / "commands.log"
+    path.write_bytes(record_bytes())
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0)
+    path.unlink()
+    gone = rendered(drain(tail))
+    assert "已消失" in gone and str(path) in gone
+    never = CommandLogTail(tmp_path / "never-created.log")
+    never.begin_finish(now=0)
+    quiet = never.read_turn(stamp="", now=0)
+    assert quiet.finished and quiet.fragments == ()
+
+
 def test_active_io_failure_warns_once_per_turn(tmp_path, monkeypatch):
     path = tmp_path / "commands.log"
     path.write_bytes(record_bytes())
@@ -344,6 +473,29 @@ def test_active_io_failure_warns_once_per_turn(tmp_path, monkeypatch):
     assert not turn.finished
     next_turn = tail.read_turn(stamp="", now=1)
     assert len(attempts) == 2 and next_turn.fragments == ()
+
+
+def test_active_reader_recovers_without_repeating_old_warning(tmp_path, monkeypatch):
+    path = tmp_path / "commands.log"
+    path.write_bytes(record_bytes(command=["gmx", "recovered"]))
+    tail = CommandLogTail(path)
+    original_open = Path.open
+    fail = [True]
+
+    def once_unavailable(self, *args, **kwargs):
+        if self == path and args and args[0] == "rb" and fail[0]:
+            raise PermissionError("test-owned reader fault")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", once_unavailable)
+    first = tail.read_turn(stamp="", now=0)
+    assert rendered([first]).count("读取失败") == 1
+    fail[0] = False
+    recovered = tail.read_turn(stamp="", now=1)
+    idle = tail.read_turn(stamp="", now=2)
+    assert "gmx recovered" in rendered([recovered])
+    assert "读取失败" not in rendered([recovered, idle])
+    assert idle.fragments == () and tail.phase == "ACTIVE"
 
 
 def test_message_char_boundary_includes_exact_summary(tmp_path):

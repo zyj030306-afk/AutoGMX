@@ -213,7 +213,10 @@ class CommandLogTail:
                 identity = (stat.st_dev, stat.st_ino)
                 if self._identity is None:
                     self._identity = identity
-                elif identity != self._identity or stat.st_size < self.offset:
+                elif identity != self._identity or stat.st_size < self.offset or (
+                    self.phase == "DRAINING" and self.finish_offset is not None
+                    and stat.st_size < self.finish_offset
+                ):
                     if self.phase == "DRAINING":
                         self._warning = self._source_warning("命令日志已替换或截断，无法完整展示")
                         self._terminal = True

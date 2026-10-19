@@ -276,6 +276,9 @@ def test_disk_only_reconstruction_preserves_every_effective_field(
     fresh._frozen_single_request = {"output_dir": str(output), "request_digest": disk["request_digest"]}
     fresh._analysis_output_lease = acquire_output_lease(output, disk["request_digest"])
     fresh._output_dir = output
+    fresh._begin_analysis_log_run(output)
+    fresh._analysis_log_run.owned_lease = fresh._analysis_output_lease
+    fresh._prepare_analysis_session_log(output, ["rmsd"], append=True)
     transition_resume_state(output, "preparing_environment", request_digest=disk["request_digest"], lease=fresh._analysis_output_lease)
     captured = []
 
@@ -284,8 +287,11 @@ def test_disk_only_reconstruction_preserves_every_effective_field(
         return _ScientificProbe(lambda: None)
 
     monkeypatch.setattr(gui, "StandaloneAnalysisWorker", capture_worker)
+    unexpected_dialogs = []
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: unexpected_dialogs.append(args[-1]))
     try:
         fresh._start_frozen_single_analysis()
+        assert not unexpected_dialogs, unexpected_dialogs
         _wait_until(keep_qapplication_alive, lambda: fresh._thread is None)
         assert len(captured) == 1
         args, kwargs = captured[0]
@@ -384,8 +390,13 @@ def test_real_page_freezes_before_environment_and_scientific_start(
         page.deleteLater()
 
 
-@pytest.mark.parametrize("outcome", ["trusted", "tampered", "missing", "failed", "cancelled"])
-def test_terminal_gui_handlers_persist_before_owner_release(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome,backlog", [
+    ("trusted", False), ("tampered", False), ("missing", False),
+    ("failed", False), ("cancelled", False), ("trusted", True),
+])
+def test_terminal_gui_handlers_persist_before_owner_release(
+    tmp_path, monkeypatch, keep_qapplication_alive, outcome, backlog,
+):
     from analysis import legacy_result_adapter
     from analysis.resume import AnalysisOutputLease
     from app.gui import main_window as gui
@@ -405,6 +416,14 @@ def test_terminal_gui_handlers_persist_before_owner_release(tmp_path, monkeypatc
     page._frozen_single_request = request
     page._analysis_output_lease = lease
     page._output_dir = output
+    if backlog:
+        page._begin_analysis_log_run(output)
+        page._analysis_log_run.owned_lease = lease
+        page._prepare_analysis_session_log(output, ["rmsf"])
+        from test_analysis_command_log_v0634 import record_bytes
+        (output / "logs" / "commands.log").write_bytes(
+            b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80))
+        )
     for target in ("preparing_environment", "running"):
         transition_resume_state(output, target, request_digest=request["request_digest"], lease=lease)
     expected = "completed" if outcome == "trusted" else ("cancelled" if outcome == "cancelled" else "failed")
@@ -445,6 +464,13 @@ def test_terminal_gui_handlers_persist_before_owner_release(tmp_path, monkeypatc
         owner_path = output / ".analysis_cache/resume/owner.json"
         assert json.loads(owner_path.read_text())["state"] == "running"
         page._analysis_finished()
+        if backlog:
+            assert page._analysis_output_lease is lease
+            assert events[-1] != "close"
+            _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
+            assert (output / "logs" / "analysis_live.log").read_text(encoding="utf-8").count(
+                "命令完成（退出码 0）"
+            ) == 80
         assert events[-1] == "close"
         if outcome in {"trusted", "tampered"}:
             assert events[0] == ("trust:SUCCESS" if outcome == "trusted" else "trust:INVALID")

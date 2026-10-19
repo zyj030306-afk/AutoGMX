@@ -515,8 +515,14 @@ def test_restore_failure_preserves_running_boundary_and_stop_marker(monkeypatch,
         page.deleteLater()
 
 
-@pytest.mark.parametrize("failure", ["decode", "worker", "thread", "thread_start", "thread_start_noop"])
-def test_resume_setup_failure_keeps_stop_and_resumable_state(monkeypatch, tmp_path, failure):
+@pytest.mark.parametrize("failure,backlog", [
+    ("decode", False), ("worker", False), ("thread", False),
+    ("thread_start", False), ("thread_start_noop", False),
+    ("thread_start", True), ("thread_start_noop", True),
+])
+def test_resume_setup_failure_keeps_stop_and_resumable_state(
+    monkeypatch, tmp_path, keep_qapplication_alive, failure, backlog,
+):
     from selected_residue_v0601_helpers import make_analysis_page
     from app.gui import main_window as gui
 
@@ -529,6 +535,18 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(monkeypatch, tmp_pa
     warnings = []
     monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
     monkeypatch.setattr(gui.QMessageBox, "critical", lambda *args: warnings.append(args[-1]))
+
+    if backlog:
+        from test_analysis_command_log_v0634 import record_bytes
+        original_prepare = page._prepare_analysis_session_log
+
+        def prepare_with_backlog(*args, **kwargs):
+            original_prepare(*args, **kwargs)
+            (root / "logs" / "commands.log").write_bytes(
+                b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80))
+            )
+
+        monkeypatch.setattr(page, "_prepare_analysis_session_log", prepare_with_backlog)
 
     def fail(*args, **kwargs):
         raise RuntimeError(f"injected {failure} failure")
@@ -562,6 +580,18 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(monkeypatch, tmp_pa
             ]
         assert page._thread is None
         assert page._analysis_worker is None
+        if backlog:
+            assert page._analysis_output_lease is not None
+            assert page._analysis_log_run.finish_requested
+            assert not page._analysis_log_run.cleanup_started
+            assert stop_requested(marker)
+            assert [entry["state"] for entry in resume.read_resume_state(root)["history"]][-2:] == [
+                "running", "cancelled",
+            ]
+            _wait_for_qt(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
+            assert (root / "logs" / "analysis_live.log").read_text(encoding="utf-8").count(
+                "命令完成（退出码 0）"
+            ) == 80
         assert page._analysis_output_lease is None
         assert not getattr(page, "_resume_scientific_controls_locked", False)
         assert page.run_button.isEnabled()
