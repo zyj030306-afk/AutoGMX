@@ -185,6 +185,32 @@ def test_long_hint_fragments_keep_text_and_path(tmp_path):
     assert_bounded(turns, limits)
 
 
+def test_fitting_warning_waits_for_next_turn_after_summary(tmp_path):
+    path = tmp_path / "commands.log"
+    path.write_bytes(record_bytes(returncode=2, stderr="x" * 100))
+    stamp = "2026-10-19 12:00:00"
+    summary = f"{stamp}  命令完成（退出码 2）：gmx rmsd\n"
+    warning = f"{stamp}  命令诊断未完整展示；完整原始日志：{path}；字节偏移 0\n"
+    cap = len(summary) + len(warning) - 1
+    assert len(warning) <= cap < len(summary) + len(warning)
+    limits = replace(LogLimits(), message_chars=64, render_chars=cap + 1)
+    tail = CommandLogTail(path, limits=limits)
+    tail.begin_finish(now=0)
+
+    first = tail.read_turn(stamp=stamp, now=0)
+    second = tail.read_turn(stamp=stamp, now=0.1)
+
+    assert first.fragments == (first.fragments[0],)
+    assert first.fragments[0].text == summary
+    assert first.fragments[0].begins_message and first.fragments[0].ends_message
+    assert second.fragments == (second.fragments[0],)
+    assert second.fragments[0].text == warning
+    assert second.fragments[0].begins_message and second.fragments[0].ends_message
+    assert second.fragments[0].message_id != first.fragments[0].message_id
+    assert second.finished
+    assert_bounded([first, second], limits)
+
+
 def test_active_idle_partial_and_finish_boundary(tmp_path):
     path = tmp_path / "commands.log"
     first = record_bytes()

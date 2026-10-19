@@ -300,13 +300,13 @@ class CommandLogTail:
                 if room <= 0:
                     break
                 remaining = len(value) - position
-                if not hint and remaining > room:
-                    if remaining <= cap:
-                        break
+                if not hint and remaining > cap:
                     replacement = self._source_warning("命令展示消息超过单轮限额，未完整展示")
                     value = (f"{stamp}  " if stamp else "") + replacement + "\n"
                     self._pending[0] = (message_id, value, True, 0)
                     hint, position, remaining = True, 0, len(value)
+                if position == 0 and remaining <= cap and remaining > room:
+                    break
                 length = min(room, remaining)
                 part = value[position:position + length]
                 fragments.append(LogFragment(message_id, part, position == 0, length == remaining))
