@@ -385,7 +385,7 @@ close_calls 来自包裹真实 lease.close 的 spy，不能 mock 成不释放。
 
 ## Task 4: 邻近整体验收与证据交付
 
-执行实绩（2026-10-19）：设计确认、计划编写与 Tasks 1–3 源码/测试实现已完成；Task 4 定向响应证据 74 passed，真实 Qt 轮次/插入/心跳与 2000 blocks 已记录，测试提交 `30eb5ee`。指定十一文件批次已执行但无最终 JUnit/汇总；六节点诊断 5 failed / 1 passed，进程异常退出。完整相邻稳定性、最终整合审查与接受均 **未验证/未完成**。本机报告 `D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-20261019-181227-6cb61a343c814640a79d89a20958c5c0.md`，SHA256 `B2F97E92CDE6C603820650670ED4DC52699F31DE780F31CFE29B689BB68EFFE1`。真实科学/远端/全仓运行未做。以下步骤原始清单保留；已执行的 Step 1–4 由此实绩说明，Step 5 的最终独立审查尚未完成。
+执行实绩（2026-10-19）：设计确认、计划编写与 Tasks 1–3 源码/测试实现已完成；Task 4 定向响应证据 74 passed，真实 Qt 轮次/插入/心跳与 2000 blocks 已记录，测试提交 `30eb5ee`。指定十一文件批次已执行但无最终 JUnit/汇总；六节点诊断 5 failed / 1 passed，进程异常退出。完整相邻稳定性、最终整合审查与接受均 **未验证/未完成**。本机报告 `D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-20261019-181227-6cb61a343c814640a79d89a20958c5c0.md`，SHA256 `B25A345C6CBFD129D846598AD8D1374C8655B834B92FA0CD68EB6E1997CDA70A`（复审补入逐批证据表）。真实科学/远端/全仓运行未做。以下步骤原始清单保留；已执行的 Step 1–4 由此实绩说明，Step 5 的最终独立审查尚未完成。
 
 **Files:** Modify `docs/updates/v0.6.34.md`、`docs/updates/README.md`、本文进度；必要时仅补两份新日志测试中的响应记录。生成报告仅 `D:\autogmx\reports`。本任务不因旧警告/权限债务扩大修复。
 
