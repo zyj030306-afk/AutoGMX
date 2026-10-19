@@ -6,7 +6,9 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEventLoop, QThread, QTimer
+from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer, Signal, Slot
+import re
+import threading
 
 from analysis.resume import acquire_output_lease
 from app.gui.analysis_command_log import LogFragment
@@ -35,20 +37,49 @@ def wait_until(app, predicate, milliseconds=5000):
 @pytest.fixture
 def page(keep_qapplication_alive):
     widget = AnalysisPage()
+    owned_threads = []
+    widget._test_owned_threads = owned_threads
     try:
         yield widget
     finally:
         widget._analysis_log_timer.stop()
+        for thread, release, _worker in owned_threads:
+            if release is not None:
+                release.set()
+            thread.quit()
+        all_stopped = True
+        for thread, _release, _worker in owned_threads:
+            if not thread.wait(5000):
+                all_stopped = False
         thread = widget._thread
         if thread is not None and thread.isRunning():
             thread.quit()
-            assert thread.wait(5000)
+            all_stopped = thread.wait(5000) and all_stopped
+        if not all_stopped:
+            _retained_pages.append((widget, owned_threads))
+            pytest.fail("test-owned QThread did not stop; page retained")
         run = widget._analysis_log_run
         if run is not None and run.owned_lease is not None:
             run.owned_lease.close()
             run.owned_lease = None
         widget.deleteLater()
         keep_qapplication_alive.processEvents()
+
+
+_retained_pages = []
+
+
+class _EarlyTerminal(QObject):
+    terminal = Signal()
+
+    def __init__(self, release):
+        super().__init__()
+        self.release = release
+
+    @Slot()
+    def run(self):
+        self.terminal.emit()
+        self.release.wait(5)
 
 
 def test_finish_drains_backlog_before_releasing_lease(page, keep_qapplication_alive, tmp_path, monkeypatch):
@@ -209,6 +240,7 @@ def test_finished_signal_drains_on_gui_thread(page, keep_qapplication_alive, tmp
 
     monkeypatch.setattr(lease, "close", observed_close)
     worker_thread = QThread(page)
+    page._test_owned_threads.append((worker_thread, None, None))
     worker_thread.setProperty("autogmxAnalysisLogToken", token)
     worker_thread.finished.connect(page._analysis_finished)
     worker_thread.start()
@@ -218,4 +250,90 @@ def test_finished_signal_drains_on_gui_thread(page, keep_qapplication_alive, tmp
     assert threads == [page.thread()]
     assert "命令完成（退出码 0）" in page.log.toPlainText()
     assert worker_thread.wait(5000)
-    worker_thread.deleteLater()
+
+
+@pytest.mark.parametrize("derived_enabled", [True, False])
+def test_evicted_fragment_keeps_surviving_business_lines(page, tmp_path, derived_enabled):
+    root = tmp_path / "out"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    page._append_analysis_log_batch((LogFragment(1, "路径：long-", True, False),), token=token)
+    if not derived_enabled:
+        page._analysis_log_run.live_path = None
+        page._analysis_session_log = None
+        page.analysis_log_path_label.setText("实时日志写入失败：原路径")
+    prior_label = page.analysis_log_path_label.text()
+    for _ in range(2001):
+        page._append_analysis_log("event")
+    run = page._analysis_log_run
+    if derived_enabled:
+        assert run.deferred_file_chars < 64 * 1024
+        assert run.live_path is not None
+    assert "路径：long-" not in page.log.toPlainText()
+    page._append_analysis_log_batch((LogFragment(1, "path\n", False, True),), token=token)
+    label = page.analysis_log_path_label.text()
+    assert label.startswith(prior_label)
+    assert label.count("旧命令提示已退出界面") == 1
+    assert str(root / "logs" / "commands.log") in label
+    lines = page.log.toPlainText().splitlines()
+    corrupt = [line for line in lines if "event" in line and not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}  event", line)]
+    assert corrupt == []
+    if derived_enabled:
+        assert "路径：long-path\n" in (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+
+
+def test_early_terminal_waits_for_real_producer_exit(page, keep_qapplication_alive, tmp_path):
+    root = tmp_path / "out"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    lease = acquire_output_lease(root, None)
+    page._analysis_output_lease = lease
+    page._analysis_log_run.owned_lease = lease
+    release = threading.Event()
+    thread = QThread(page)
+    thread.setProperty("autogmxAnalysisLogToken", token)
+    page._track_analysis_log_producer(thread, token)
+    emitter = _EarlyTerminal(release)
+    emitter.setProperty("autogmxAnalysisLogToken", token)
+    page._test_owned_threads.append((thread, release, emitter))
+    emitter.moveToThread(thread)
+    thread.started.connect(emitter.run)
+    emitter.terminal.connect(page._analysis_finished)
+    thread.finished.connect(emitter.deleteLater)
+    thread.start()
+    wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.finish_requested)
+    assert thread.isRunning()
+    assert page._analysis_output_lease is lease
+    assert not page._analysis_log_run.cleanup_started
+    assert page._analysis_log_run.presentation_finished
+    assert not page._analysis_log_run.worker_finished
+    assert page.has_active_work()
+    page._analysis_finished(token)
+    page._analysis_finished(token - 1)
+    stale_thread = QThread(page)
+    stale_thread.setProperty("autogmxAnalysisLogToken", token - 1)
+    stale_thread.finished.connect(page._on_analysis_log_producer_finished)
+    stale_thread.finished.emit()
+    assert page._analysis_output_lease is lease
+    release.set()
+    thread.quit()
+    wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
+    assert page._analysis_log_run.cleanup_started
+
+
+def test_owned_thread_is_joined_after_controlled_early_exit(page, keep_qapplication_alive):
+    release = threading.Event()
+    thread = QThread(page)
+    emitter = _EarlyTerminal(release)
+    emitter.moveToThread(thread)
+    page._test_owned_threads.append((thread, release, emitter))
+    thread.started.connect(emitter.run)
+    thread.start()
+    try:
+        wait_until(keep_qapplication_alive, lambda: False, milliseconds=30)
+    except AssertionError as exc:
+        assert "bounded Qt deadline exceeded" in str(exc)
+    finally:
+        release.set()
+        thread.quit()
+        assert thread.wait(5000)

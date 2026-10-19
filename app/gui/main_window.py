@@ -7871,10 +7871,16 @@ class AnalysisLogRun:
     finish_requested: bool = False
     cleanup_started: bool = False
     owned_lease: object | None = None
-    worker_finished: bool = False
+    worker_finished: bool = True
+    presentation_finished: bool = False
+    producer_threads: set[QThread] = field(default_factory=set)
     message_id: int | None = None
     message_cursor: QTextCursor | None = None
-    message_position: int = 0
+    message_block: object | None = None
+    message_block_state: int = -1
+    message_offset: int = 0
+    message_anchor: str = ""
+    evicted_hint_notice_shown: bool = False
     deferred_file_messages: list[str] = field(default_factory=list)
     deferred_file_chars: int = 0
     destroyed_callback: object | None = None
@@ -7888,6 +7894,7 @@ def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
         run.tail.close()
         run.tail = None
     run.message_cursor = None
+    run.message_block = None
     run.deferred_file_messages.clear()
     run.deferred_file_chars = 0
     if run.worker_finished and run.owned_lease is not None:
@@ -11242,6 +11249,37 @@ class AnalysisPage(QWidget):
             return
         self._analysis_log_timer.start(delay_ms)
 
+    def _track_analysis_log_producer(self, thread: QThread, token: int) -> None:
+        run = self._analysis_log_run
+        if run is None or run.token != token:
+            raise RuntimeError("analysis producer has no current log run")
+        thread.setProperty("autogmxAnalysisLogToken", token)
+        run.producer_threads.add(thread)
+        run.worker_finished = False
+        thread.finished.connect(self._on_analysis_log_producer_finished)
+
+    def _untrack_unstarted_analysis_log_producer(self, thread: QThread) -> None:
+        run = self._analysis_log_run
+        if run is None or thread not in run.producer_threads:
+            return
+        run.producer_threads.remove(thread)
+        run.worker_finished = not run.producer_threads
+        if run.finish_requested and run.presentation_finished:
+            self._finalize_analysis_log_run(run.token)
+
+    @Slot()
+    def _on_analysis_log_producer_finished(self) -> None:
+        thread = self.sender()
+        run = self._analysis_log_run
+        if run is None or thread not in run.producer_threads:
+            return
+        if thread.property("autogmxAnalysisLogToken") != run.token:
+            return
+        run.producer_threads.remove(thread)
+        run.worker_finished = not run.producer_threads
+        if run.finish_requested and run.presentation_finished:
+            self._finalize_analysis_log_run(run.token)
+
     @Slot()
     def _refresh_analysis_command_log(self, token: int | None = None) -> None:
         sender = self.sender()
@@ -11254,6 +11292,7 @@ class AnalysisPage(QWidget):
             return
         if run.tail is None:
             if run.finish_requested:
+                run.presentation_finished = True
                 self._finalize_analysis_log_run(run.token)
             return
         turn = run.tail.read_turn(
@@ -11262,6 +11301,7 @@ class AnalysisPage(QWidget):
         )
         self._append_analysis_log_batch(turn.fragments, token=run.token)
         if turn.finished:
+            run.presentation_finished = True
             self._finalize_analysis_log_run(run.token)
         else:
             delay = turn.retry_after_ms if turn.retry_after_ms is not None else (25 if turn.backlog or run.finish_requested else 1000)
@@ -11298,17 +11338,45 @@ class AnalysisPage(QWidget):
                 if cursor.position() and not cursor.atBlockStart():
                     cursor.insertText("\n")
             else:
+                block = run.message_block
                 cursor = run.message_cursor
-                cursor.setPosition(run.message_position)
+                anchor_start = run.message_offset - len(run.message_anchor)
+                anchored = (
+                    block is not None and block.isValid()
+                    and block.userState() == run.message_block_state
+                    and anchor_start >= 0
+                    and block.text()[anchor_start:run.message_offset] == run.message_anchor
+                )
+                if not anchored:
+                    cursor = self.log.textCursor()
+                    cursor.movePosition(QTextCursor.End)
+                    if cursor.position() and not cursor.atBlockStart():
+                        cursor.insertText("\n")
+                    if not run.evicted_hint_notice_shown:
+                        self.analysis_log_path_label.setText(
+                            self.analysis_log_path_label.text()
+                            + "；旧命令提示已退出界面，完整原始日志："
+                            + str(run.root / "logs" / "commands.log")
+                        )
+                        run.evicted_hint_notice_shown = True
+                else:
+                    cursor.setPosition(block.position() + run.message_offset)
             cursor.insertText(fragment.text)
             if fragment.ends_message:
                 run.message_id = None
                 run.message_cursor = None
-                run.message_position = 0
+                run.message_block = None
+                run.message_block_state = -1
+                run.message_offset = 0
+                run.message_anchor = ""
             else:
                 run.message_id = fragment.message_id
                 run.message_cursor = cursor
-                run.message_position = cursor.position()
+                run.message_block = cursor.block()
+                run.message_block_state = fragment.message_id & 0x7FFFFFFF
+                run.message_block.setUserState(run.message_block_state)
+                run.message_offset = cursor.positionInBlock()
+                run.message_anchor = cursor.block().text()[max(0, run.message_offset - 32):run.message_offset]
             self.log.setTextCursor(cursor)
             self.log.ensureCursorVisible()
 
@@ -11798,7 +11866,7 @@ class AnalysisPage(QWidget):
             signal.connect(worker.deleteLater)
         thread.setProperty("autogmxBatchGeneration", generation)
         thread.setProperty("autogmxBatchDatasetId", dataset_id)
-        thread.setProperty("autogmxAnalysisLogToken", token)
+        self._track_analysis_log_producer(thread, token)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_batch_thread_finished)
         self._thread = thread
@@ -12994,6 +13062,8 @@ class AnalysisPage(QWidget):
             worker.cancelled.connect(thread.quit)
             self._analysis_worker = worker
             self._thread = thread
+            if isinstance(thread, QThread):
+                self._track_analysis_log_producer(thread, token)
             thread.start()
             return
         thread.started.connect(worker.run)
@@ -13004,6 +13074,7 @@ class AnalysisPage(QWidget):
         worker.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._single_freeze_finished)
+        self._track_analysis_log_producer(thread, token)
         self._analysis_resume_io_thread = thread
         self._analysis_resume_io_worker = worker
         thread.start()
@@ -13169,6 +13240,7 @@ class AnalysisPage(QWidget):
             thread.finished.connect(self._analysis_finished)
             if worker.moveToThread(thread) is False:
                 raise RuntimeError("analysis worker could not move to its prepared thread")
+            self._track_analysis_log_producer(thread, self._analysis_log_run.token)
             return worker, thread
         except Exception:
             self._discard_prepared_single_analysis((worker, thread))
@@ -13185,6 +13257,8 @@ class AnalysisPage(QWidget):
         worker, thread = prepared
         if self._prepared_single_thread_started(prepared):
             raise RuntimeError("cannot discard a started analysis thread")
+        if thread is not None:
+            self._untrack_unstarted_analysis_log_producer(thread)
         # deleteLater cannot run on a thread which never entered its event loop.
         if worker is not None:
             delete(worker)
@@ -13827,17 +13901,19 @@ class AnalysisPage(QWidget):
         if token != run.token or run.cleanup_started or run.finish_requested:
             return
         run.finish_requested = True
-        run.worker_finished = True
         self._analysis_log_timer.stop()
         if run.tail is not None:
             run.tail.begin_finish(now=time.monotonic())
             self._refresh_analysis_command_log(token)
         else:
+            run.presentation_finished = True
             self._finalize_analysis_log_run(token)
 
     def _finalize_analysis_log_run(self, token: int) -> None:
         run = self._analysis_log_run
         if run is None or run.token != token or run.cleanup_started:
+            return
+        if not (run.finish_requested and run.presentation_finished and run.worker_finished):
             return
         run.cleanup_started = True
         if run.destroyed_callback is not None:
@@ -14209,6 +14285,7 @@ class AnalysisPage(QWidget):
             or (self._analysis_log_run is not None and self._analysis_log_run.finish_requested
                 and not self._analysis_log_run.cleanup_started)
             or self._thread is not None
+            or self._analysis_resume_io_thread is not None
             or self._vmd_probe_thread is not None
             or self._vmd_thread is not None
             or self._residue_catalog_thread is not None
