@@ -2,9 +2,9 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 2026-10-19 日志展示设计与计划（0.6.34，设计已确认，未实施）
+## 2026-10-19 日志展示实现与验证进度（0.6.34，未发行）
 
-[Analysis 命令日志有界展示设计](2026-10-19-analysis-command-log-bounded-presentation-design.md) · [实施计划](2026-10-19-analysis-command-log-bounded-presentation-plan.md)：用户选择日志先修并已确认书面设计；约束单次读取、分帧/解析、界面写入和结束积压交接，原始日志、科学结果与完整可信校验保持不变。计划已编写自审，尚未实施或验证性能，不代表新版本发行；完成校验后台化仍属后续独立设计。下方 dated 记录保留各自历史范围。
+[Analysis 命令日志有界展示设计](2026-10-19-analysis-command-log-bounded-presentation-design.md) · [实施计划](2026-10-19-analysis-command-log-bounded-presentation-plan.md) · [Task 4 本机验收报告](D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-20261019-181227-6cb61a343c814640a79d89a20958c5c0.md)（SHA256 `B2F97E92CDE6C603820650670ED4DC52699F31DE780F31CFE29B689BB68EFFE1`）：用户确认的日志先修已形成源码/测试实现，定向 74 passed / 0 skipped，具备真实 Qt 心跳、插入量及 2000 可见块验证。指定十一文件批次无最终 JUnit/汇总，六节点诊断 5 failed / 1 passed 且进程异常退出；整体验收与原生退出归因未闭合。原始日志、科学结果与完整可信校验规则保持；历史满 CPU 根因、慢盘同步读取与 GUI 同步可信校验未解决。版本未发行，真实科学/远端运行未做；下方 dated 记录保留各自历史范围。
 
 ## 当前 M1 源码记录：0.6.34（2026-10-10 Task 3 文档快照，未发行）
 

@@ -385,11 +385,13 @@ close_calls 来自包裹真实 lease.close 的 spy，不能 mock 成不释放。
 
 ## Task 4: 邻近整体验收与证据交付
 
+执行实绩（2026-10-19）：设计确认、计划编写与 Tasks 1–3 源码/测试实现已完成；Task 4 定向响应证据 74 passed，真实 Qt 轮次/插入/心跳与 2000 blocks 已记录，测试提交 `30eb5ee`。指定十一文件批次已执行但无最终 JUnit/汇总；六节点诊断 5 failed / 1 passed，进程异常退出。完整相邻稳定性、最终整合审查与接受均 **未验证/未完成**。本机报告 `D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-20261019-181227-6cb61a343c814640a79d89a20958c5c0.md`，SHA256 `B2F97E92CDE6C603820650670ED4DC52699F31DE780F31CFE29B689BB68EFFE1`。真实科学/远端/全仓运行未做。以下步骤原始清单保留；已执行的 Step 1–4 由此实绩说明，Step 5 的最终独立审查尚未完成。
+
 **Files:** Modify `docs/updates/v0.6.34.md`、`docs/updates/README.md`、本文进度；必要时仅补两份新日志测试中的响应记录。生成报告仅 `D:\autogmx\reports`。本任务不因旧警告/权限债务扩大修复。
 
 **Interfaces:** 消费 Tasks 1–3 的实际 commit/JUnit/run.json。源代码不应为了本任务“统计更好看”而改验收标准。
 
-- [ ] **Step 1: 在受控 GUI 测试中准备响应证据记录。** 用 160 条摘要、小记录 burst 和单条 >256KiB 日志，记录每轮 counters、Qt 哨兵插入位置和总排空时间；允许输出到该 pytest run 的 tmp_path。增加 >2000 可见块案例时断言派生日志完整、GUI 保持 block cap，不能要求控件无限保留历史。报告本机观测值而非硬编码“提速多少”；不为此在主进程执行旧版无界 reader，也不把回调字节预算说成慢盘/同步可信校验的硬实时保证。
+- [x] **Step 1: 在受控 GUI 测试中准备响应证据记录。** 用 160 条摘要、小记录 burst 和单条 >256KiB 日志，记录每轮 counters、Qt 哨兵插入位置和总排空时间；允许输出到该 pytest run 的 tmp_path。增加 >2000 可见块案例时断言派生日志完整、GUI 保持 block cap，不能要求控件无限保留历史。报告本机观测值而非硬编码“提速多少”；不为此在主进程执行旧版无界 reader，也不把回调字节预算说成慢盘/同步可信校验的硬实时保证。
 
 ```python
 assert all(t.bytes_read <= limits.read_bytes for t in turns)
@@ -406,13 +408,13 @@ assert page.log.document().maximumBlockCount() == 2000
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' -RunName ('log-t4-metrics-'+[guid]::NewGuid().ToString('N')) -TestArguments @('tests/test_analysis_command_log_v0634.py','tests/test_analysis_command_log_gui_v0634.py','-q')
 ```
 
-- [ ] **Step 2: 执行一次明确范围的邻近覆盖。** 该批不是全仓门禁，缺 pypdf 等 skip 必须如实保留；如果遇到权限拒绝不换安全配置、排除失败节点或重复原样运行。
+- [x] **Step 2: 执行一次明确范围的邻近覆盖。** 该批不是全仓门禁，缺 pypdf 等 skip 必须如实保留；如果遇到权限拒绝不换安全配置、排除失败节点或重复原样运行。
 
 ```powershell
 & 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' -RunName ('log-t4-covering-'+[guid]::NewGuid().ToString('N')) -TestArguments @('tests/test_analysis_command_log_v0634.py','tests/test_analysis_command_log_gui_v0634.py','tests/test_analysis_worker_lifetime_v0529.py','tests/test_analysis_batch_thread_affinity_v0604.py','tests/test_analysis_persistent_resume_v0627.py','tests/test_analysis_resume_confirmation_v0627.py','tests/test_analysis_resume_gui_v0627.py','tests/test_selected_residue_analysis_gui_v0601.py','tests/test_analysis_environment_v0525.py','tests/test_analysis_combined_publication_gui_v0634.py','tests/test_analysis_trust_standalone_v0614.py','-q')
 ```
 
-- [ ] **Step 3: 创建唯一的新验收报告，不覆盖旧调查。** 以下命令仅返回路径，随后使用 apply_patch 创建实际文件。
+- [x] **Step 3: 创建唯一的新验收报告，不覆盖旧调查。** 以下命令仅返回路径，随后使用 apply_patch 创建实际文件。
 
 ```powershell
 $report = Join-Path 'D:\autogmx\reports' ('AutoGMX-v0.6.34-bounded-analysis-log-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N')+'.md')
@@ -432,7 +434,7 @@ Get-FileHash -LiteralPath $report -Algorithm SHA256
 
 报告明确保留：同步可信校验仍在 GUI、慢盘可能阻塞同步小读取、历史满 CPU 根因未复现、旧权限/PDF/科学平台限制没有借本轮关闭。不相加 523/14 等既往重叠批次，不宣称新全仓通过。
 
-- [ ] **Step 4: 更新版本说明与计划实绩。** 在 v0.6.34.md 和 updates 索引追加本轮时间/范围、实际验证、报告路径/hash及已知限制；版本号不变，不改写旧 dated 快照。本文勾选必须对应已执行证据；把“设计确认/计划完成/源码实现/定向验证/真实运行未做”分别描述。
+- [x] **Step 4: 更新版本说明与计划实绩。** 在 v0.6.34.md 和 updates 索引追加本轮时间/范围、实际验证、报告路径/hash及已知限制；版本号不变，不改写旧 dated 快照。本文勾选必须对应已执行证据；把“设计确认/计划完成/源码实现/定向验证/真实运行未做”分别描述。
 
 - [ ] **Step 5: 最终自审、任务审查与文档提交。** 对照下表逐项检验，不以旧组合发布接受结论替代本轮日志实现审查；若选择子代理执行，按 subagent-driven-development 的逐任务规格/质量审查后再接受。只 stage 这三份实绩文档，`git diff --check`；commit `docs: record bounded analysis log validation and limits`，读回 HEAD/status。不推送、不打包。
 
