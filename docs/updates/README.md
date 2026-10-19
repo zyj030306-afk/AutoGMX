@@ -2,6 +2,10 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-10-19 日志展示设计（0.6.34，待书面确认，未实施）
+
+[Analysis 命令日志有界展示设计](2026-10-19-analysis-command-log-bounded-presentation-design.md)：用户选择日志先修；约束单次读取、分帧/解析、界面写入和结束积压交接，原始日志、科学结果与完整可信校验保持不变。本文不代表性能验证通过或新版本发行，完成校验后台化仍属后续独立设计。下方 dated 记录保留各自历史范围。
+
 ## 当前 M1 源码记录：0.6.34（2026-10-10 Task 3 文档快照，未发行）
 
 [M1 已批准设计](2026-10-10-m1-test-harness-design.md) · [实施计划](2026-10-10-m1-test-harness-plan.md) · [M1 分批证据与限制报告](M1_TEST_HARNESS_V0634_REPORT.md) · [版本记录](v0.6.34.md)。Task 1、Task 2 均独立规格通过 / 质量 Approved，分别为 0 Critical / 0 Important / 1 Minor（原始 logger 噪声）及 0 / 0 / 0。此 dated 快照尚未包含 Task 3 文档独立审查或 M1 最终整合复审；后续门禁见本机 [final-integration-review.md](D:/autogmx/tmp/sdd/2026-10-10-m1-harness/final-integration-review.md)，不预先声明其 verdict。
