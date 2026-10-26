@@ -72,3 +72,7 @@
 | [0.6.10](v0.6.10.md) | 历史整合版 |
 
 其他文件沿用原命名以便追溯：`MODIFIED_FILES_V*.md` 是逐版本修改清单，`PYTHON_TEST_REPORT*.md` 是测试记录，`ANALYSIS_*` 是科学正确性基线和结论，`RELEASE_NOTES_v*.md` 是较详细的发布说明，日期开头和专题命名的文件是专项审计、实现与验证报告。历史科学结论保持原样；必要的相对链接和当前仓库状态说明已同步修正。
+
+## 2026-10-26 Analysis 日志最终修正追加（0.6.34，未发行）
+
+提交 `9e871fac4b0ab487b0741e356df828cf532208ca` 处理 final review FI-I1–FI-I5（surrogate 展示、Qt anchor 坐标、历史日志追加夹具、QObject producer doubles、测试页探测/线程清理）。[新 addendum](D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-final-fix-20261026-164612-bc67d5b7d1d04db2a0c6f6c7d5c68791.md)，SHA256 `DCC247B1F456A1309EE94DBFEA4392B030821C3DB25D281D1F5AEDB82481F173`，保留原报告/hash与全部失败证据，详列独立 RED、首次夹具错误及修正覆盖。最终十一文件 **339 passed / 1 failed / 0 errors / 0 skipped，2 warnings，JUnit 591.237s，正常 exit 1**：PDF-named 节点在初始 `_run` 写 `analysis_sampling.json` 遇实际 PermissionError，发生于 PDF 删除注入前，根因未证；无绕过/重跑。五项 scoped 修正测试通过；相邻 gate 仍非绿色，控制器独立复审待办。历史 native 稳定性、权限、慢盘/GUI 同步可信校验及真实科学平台限制保持；版本/依赖/发布未变。

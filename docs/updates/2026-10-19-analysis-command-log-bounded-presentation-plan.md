@@ -462,3 +462,17 @@ Get-FileHash -LiteralPath $report -Algorithm SHA256
 2. 当前会话逐项实施并设检查点：使用 executing-plans；本会话目录未提供该技能时须如实说明，按本文 TDD/提交/验证顺序直接执行，不伪称加载了缺失技能。
 
 当前只完成计划编写与自审；执行选择前不启动子代理、不修改生产或测试源码、不运行用例。源仓库和历史 untracked 文件保持原位。
+
+## 2026-10-26 最终修正执行追加（保留以上历史快照）
+
+最终整合审查指出的 FI-I1–FI-I5 已在唯一合并修正波实现，提交 `9e871fac4b0ab487b0741e356df828cf532208ca`。生产仅两份允许模块：无效转义 Unicode 在 pending 前明确告警省略并继续、Qt cursor anchor 使用一致 UTF-16 坐标。测试保留原科学/状态/停止/可信/租约断言，修正历史 EOF 后 append、QObject controlled producer sender/property、bounded finally cleanup与构造前自动 probe 隔离。没有 global timer patch、生产 gate 放宽或手工设置 worker_finished。
+
+- [x] 当前源码实现与 isolated RED：13 tests，9 failed/4 passed，正常 exit 1；仅真正错误用例要求 RED。
+- [x] changed-code focused：102 tests，99 passed/3 failed，正常 exit 1；三项为新增 raw-audit 在注入 reader fault 仍生效时读取的夹具错误，证据保留。修正后 changed-fixture 14 passed，正常 exit 0。
+- [x] 唯一最终十一文件未过滤覆盖：340 tests / 339 passed / 1 failed / 0 errors / 0 skipped，2 warnings；JUnit 591.237s，正常 exit 1。所有五项 scoped 相关用例通过；独立 gate 非绿色。
+- [x] 自审、diff check、explicit source/test commit 与新的唯一 D: evidence addendum；三份获准状态文档追加当前证据。
+- [ ] 控制器 scoped 独立复审、最终接受；此勾选不由实施者自批。
+
+[新 final-fix addendum](D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-final-fix-20261026-164612-bc67d5b7d1d04db2a0c6f6c7d5c68791.md)，SHA256 `DCC247B1F456A1309EE94DBFEA4392B030821C3DB25D281D1F5AEDB82481F173`；链接原历史验收报告/hash、完整逐批 ledger与 final review，未改写旧快照或相加重叠批次。
+
+最终唯一失败 `test_missing_required_report_rejects_and_restores_bundle[MD_analysis_report.pdf]` 在初始 setup 写 `analysis_sampling.json` 遇实际 Errno13，早于 incomplete-report/PDF 删除注入；不属于新增日志 traceback或已证明 PDF 依赖错误。未改变权限/安全、未绕过/skip/重跑，根因未知。两条 MDAnalysis XTCReader destructor warnings保留。旧 native exits、权限/PDF/科学平台限制、慢盘与 GUI 同步可信校验未因此关闭；版本 0.6.34、不打包/推送/真实科学或远端运行。四个原始 untracked 路径原位保留。
