@@ -426,9 +426,12 @@ def test_terminal_gui_handlers_persist_before_owner_release(
         page._analysis_log_run.owned_lease = lease
         page._prepare_analysis_session_log(output, ["rmsf"])
         from test_analysis_command_log_v0634 import record_bytes
-        (output / "logs" / "commands.log").write_bytes(
-            b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80 if backlog else 1))
-        )
+        command_log = output / "logs" / "commands.log"
+        historical_commands = command_log.read_bytes() if command_log.exists() else b""
+        new_commands = b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80 if backlog else 1))
+        with command_log.open("ab") as handle:
+            handle.write(new_commands)
+        assert command_log.read_bytes() == historical_commands + new_commands
     for target in ("preparing_environment", "running"):
         transition_resume_state(output, target, request_digest=request["request_digest"], lease=lease)
     expected = "completed" if outcome == "trusted" else ("cancelled" if outcome == "cancelled" else "failed")
@@ -453,10 +456,10 @@ def test_terminal_gui_handlers_persist_before_owner_release(
 
     monkeypatch.setattr(AnalysisOutputLease, "close", checked_close)
     fault_calls = []
+    original_open = Path.open
     if log_fault:
         command_log = output / "logs" / "commands.log"
         live_log = output / "logs" / "analysis_live.log"
-        original_open = Path.open
 
         def fault_open(self, mode="r", *args, **kwargs):
             if (log_fault == "reader" and self == command_log and mode == "rb") or (
@@ -494,9 +497,12 @@ def test_terminal_gui_handlers_persist_before_owner_release(
             assert "close" not in events
             _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
         if backlog:
-            assert (output / "logs" / "analysis_live.log").read_text(encoding="utf-8").count(
+            live = (output / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+            assert live.count(
                 "命令完成（退出码 0）"
             ) == 80
+            for i in range(80):
+                assert live.count(f"命令完成（退出码 0）：gmx {i}\n") == 1
         if log_fault == "reader":
             assert len(fault_calls) == 3
             assert "无法完整展示" in page.log.toPlainText()
@@ -512,6 +518,10 @@ def test_terminal_gui_handlers_persist_before_owner_release(
         owner = json.loads(owner_path.read_text())
         assert owner["state"] == "released"
         assert page._analysis_output_lease is None
+        if backlog or log_fault:
+            # Inspect preserved bytes outside the presentation-only injected fault.
+            with original_open(command_log, "rb") as handle:
+                assert handle.read() == historical_commands + new_commands
     finally:
         page.deleteLater()
 

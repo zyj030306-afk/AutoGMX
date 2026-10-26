@@ -42,7 +42,13 @@ def wait_until(app, predicate, milliseconds=5000):
 
 
 @pytest.fixture
-def page(keep_qapplication_alive):
+def isolate_page_probes(monkeypatch):
+    monkeypatch.setattr(AnalysisPage, "_check_analysis_environment", lambda self: None)
+    monkeypatch.setattr(AnalysisPage, "_scan_vmd", lambda self: None)
+
+
+@pytest.fixture
+def page(keep_qapplication_alive, isolate_page_probes):
     widget = AnalysisPage()
     owned_threads = []
     widget._test_owned_threads = owned_threads
@@ -301,7 +307,7 @@ def test_log_faults_release_real_lease_once_without_changing_terminal_state(
 
 
 def test_forced_page_deletion_releases_finished_run_once(
-    keep_qapplication_alive, tmp_path, monkeypatch,
+    keep_qapplication_alive, tmp_path, monkeypatch, isolate_page_probes,
 ):
     page = AnalysisPage()
     root = tmp_path / "deleted"
@@ -330,7 +336,7 @@ def test_forced_page_deletion_releases_finished_run_once(
 
 
 def test_closing_guard_ignores_late_timer_and_destroy_releases_lease(
-    keep_qapplication_alive, tmp_path, monkeypatch,
+    keep_qapplication_alive, tmp_path, monkeypatch, isolate_page_probes,
 ):
     page = AnalysisPage()
     root = tmp_path / "closing"
@@ -506,6 +512,12 @@ def test_batch_handoff_starts_controlled_next_worker_with_new_root(
             release.wait(5)
 
     monkeypatch.setattr(gui, "StandaloneAnalysisWorker", ShortWorker)
+    class RegisteredThread(QThread):
+        def start(self, *args):
+            page._test_owned_threads.append((self, release, page._analysis_worker))
+            super().start(*args)
+
+    monkeypatch.setattr(gui, "QThread", RegisteredThread)
     monkeypatch.setattr(page, "_update_batch_report_buttons", lambda: None)
     page._batch_active = True
     page._batch_generation = 1
@@ -522,7 +534,6 @@ def test_batch_handoff_starts_controlled_next_worker_with_new_root(
     page._analysis_finished(token)
     wait_until(keep_qapplication_alive, lambda: bool(workers) and page._thread is not None)
     next_thread = page._thread
-    page._test_owned_threads.append((next_thread, release, workers[0]))
     assert page._analysis_log_run.root == second
     assert page._analysis_log_run.token != token
     assert next_thread.property("autogmxBatchDatasetId") == "second"
@@ -541,19 +552,74 @@ def test_batch_handoff_starts_controlled_next_worker_with_new_root(
     assert next_thread.wait(3000)
 
 
-def test_fragment_continuation_stays_adjacent_to_original_text(page, tmp_path):
+@pytest.mark.parametrize("prefix", ["路径：long-", "path:😀-long-", "😀" * 40 + "-long-"])
+@pytest.mark.parametrize("derived_enabled", [True, False])
+def test_fragment_continuation_stays_adjacent_to_original_text(page, tmp_path, prefix, derived_enabled):
     root = tmp_path / "out"
     token = page._begin_analysis_log_run(root)
     page._prepare_analysis_session_log(root, ["rmsd"])
-    page._append_analysis_log_batch((LogFragment(1, "路径：long-", True, False),), token=token)
+    page._append_analysis_log_batch((LogFragment(1, prefix, True, False),), token=token)
+    if not derived_enabled:
+        page._analysis_log_run.live_path = None
+        page._analysis_session_log = None
+        page.analysis_log_path_label.setText("实时日志写入失败：原路径")
+    prior_label = page.analysis_log_path_label.text()
     page._append_analysis_log("其他事件")
     assert "其他事件" in page.log.toPlainText()
     assert "其他事件" not in (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
-    assert page._analysis_log_run.deferred_file_chars > 0
+    assert (page._analysis_log_run.deferred_file_chars > 0) is derived_enabled
     page._append_analysis_log_batch((LogFragment(1, "path\n", False, True),), token=token)
-    assert "路径：long-path" in page.log.toPlainText()
-    assert "路径：long-path\n" in (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+    text = page.log.toPlainText()
+    assert prefix + "path\n" in text
+    assert text.index(prefix + "path") < text.index("其他事件")
+    assert page.analysis_log_path_label.text() == prior_label
+    if derived_enabled:
+        live = (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+        assert prefix + "path\n" in live
+        assert live.index(prefix + "path") < live.index("其他事件")
     assert page._analysis_log_run.deferred_file_chars == 0
+
+
+def test_escaped_surrogate_fields_finish_once_without_changing_raw_log(
+    page, keep_qapplication_alive, tmp_path, monkeypatch,
+):
+    root = tmp_path / "surrogates"
+    token = page._begin_analysis_log_run(root)
+    page._prepare_analysis_session_log(root, ["rmsd"])
+    commands = root / "logs" / "commands.log"
+    payload = (
+        b'{"command":["gmx","\\ud800"],"returncode":0}\n'
+        b'{"command":["gmx","bad-detail"],"returncode":2,"stderr":"\\udfff"}\n'
+        + record_bytes(command=["gmx", "valid-😀"], returncode=2, stderr="detail-😀")
+    )
+    commands.write_bytes(payload)
+    source_hash = hashlib.sha256(payload).hexdigest()
+    lease = acquire_output_lease(root, None)
+    page._analysis_output_lease = lease
+    run = page._analysis_log_run
+    run.owned_lease = lease
+    closes = []
+    original_close = lease.close
+
+    def counted_close():
+        closes.append(QThread.currentThread())
+        original_close()
+
+    monkeypatch.setattr(lease, "close", counted_close)
+    page.stage_label.setText("prior scientific failure")
+    page._analysis_finished(token)
+    wait_until(keep_qapplication_alive, lambda: run.cleanup_started)
+    page._analysis_finished(token)
+    assert closes == [page.thread()]
+    assert page._analysis_output_lease is None
+    assert lease.owner["state"] == "abandoned_unbound"
+    assert run.presentation_finished and run.worker_finished
+    assert page.stage_label.text() == "prior scientific failure"
+    live = (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
+    assert live.count("Unicode") == 2
+    assert "gmx valid-😀" in live and "detail-😀" in live
+    assert "gmx valid-😀" in page.log.toPlainText()
+    assert hashlib.sha256(commands.read_bytes()).hexdigest() == source_hash
 
 
 def test_file_only_buffer_overflow_disables_derived_log_without_losing_gui_or_lease(page, tmp_path):

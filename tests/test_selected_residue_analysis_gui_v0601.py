@@ -12,8 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEventLoop, QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+import shiboken6
 
 from analysis.input_datasets import (
     AnalysisDataset,
@@ -598,24 +599,34 @@ class _FakeSignal:
             callback(*args)
 
 
-class _FakeThread:
+class _FakeThread(QObject):
+    """Controlled synchronous producer with real Qt sender/property semantics."""
+    started = Signal()
+    finished = Signal()
     instances = []
 
     def __init__(self, _parent=None) -> None:
-        self.started = _FakeSignal()
-        self.finished = _FakeSignal()
+        super().__init__(_parent)
         self.quit_called = False
-        self._properties = {}
+        self.was_started = False
+        self._running = False
         self.instances.append(self)
 
-    def setProperty(self, name, value) -> None:
-        self._properties[name] = value
-
-    def property(self, name):
-        return self._properties.get(name)
-
     def start(self) -> None:
+        self.was_started = self._running = True
         self.started.emit()
+
+    def isRunning(self) -> bool:
+        return self._running
+
+    def finish(self) -> None:
+        assert self.was_started
+        if self._running:
+            self._running = False
+            self.finished.emit()
+
+    def wait(self, _milliseconds) -> bool:
+        return not self._running
 
     def quit(self, *_args) -> None:
         self.quit_called = True
@@ -625,6 +636,47 @@ class _FakeThread:
 
     def requestInterruption(self) -> None:
         pass
+
+
+def _wait_for(predicate, milliseconds=5000):
+    loop, tick, deadline = QEventLoop(), QTimer(), QTimer()
+    tick.setInterval(5)
+    deadline.setSingleShot(True)
+    tick.timeout.connect(lambda: loop.quit() if predicate() else None)
+    deadline.timeout.connect(loop.quit)
+    try:
+        tick.start()
+        deadline.start(milliseconds)
+        if not predicate():
+            loop.exec()
+        assert predicate(), "bounded Qt handoff deadline exceeded"
+    finally:
+        tick.stop()
+        deadline.stop()
+
+
+@pytest.fixture
+def fake_thread_pages():
+    pages = []
+    try:
+        yield pages
+    finally:
+        for page in pages:
+            if not shiboken6.isValid(page):
+                continue
+            page._closing = True
+            page._analysis_log_timer.stop()
+            page._analysis_eta_timer.stop()
+            for thread in _FakeThread.instances:
+                if shiboken6.isValid(thread) and thread.parent() is page and thread.isRunning():
+                    thread.quit()
+                    thread.finish()
+                    assert thread.wait(3000)
+            run = page._analysis_log_run
+            if run is not None and run.owned_lease is not None:
+                run.owned_lease.close()
+                run.owned_lease = None
+            page.deleteLater()
 
 
 class _FakeWorker:
@@ -666,11 +718,12 @@ def _fake_two_job_batch(page, tmp_path, monkeypatch):
 
 
 def test_fake_workers_are_serial_and_late_terminal_is_ignored(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, fake_thread_pages,
 ) -> None:
     from app.gui import main_window
 
     page = make_analysis_page(monkeypatch)
+    fake_thread_pages.append(page)
     plan = _fake_two_job_batch(page, tmp_path, monkeypatch)
     _FakeThread.instances = []
     _FakeWorker.instances = []
@@ -681,6 +734,10 @@ def test_fake_workers_are_serial_and_late_terminal_is_ignored(
     first = _FakeWorker.instances[0]
     first.failed.emit("first failed")
     first.failed.emit("duplicate")
+    first_run = page._analysis_log_run
+    assert _FakeThread.instances[0].isRunning()
+    assert first_run.producer_threads == {_FakeThread.instances[0]}
+    assert not first_run.worker_finished and not first_run.cleanup_started
     assert len(_FakeWorker.instances) == 1
     assert page._batch_state.records[0].message == "first failed"
     partial = json.loads(
@@ -690,8 +747,10 @@ def test_fake_workers_are_serial_and_late_terminal_is_ignored(
     assert (tmp_path / "out" / "batch_analysis_report.html").is_file()
 
     page.animation_fps.setValue(2)
-    _FakeThread.instances[0].finished.emit()
-    QApplication.processEvents()
+    _FakeThread.instances[0].finish()
+    _wait_for(lambda: len(_FakeWorker.instances) == 2)
+    assert first_run.worker_finished and first_run.cleanup_started
+    assert not _FakeThread.instances[0].isRunning()
     assert len(_FakeWorker.instances) == 2
     second = _FakeWorker.instances[1]
     assert second.args[8] == plan[1].animation_fps
@@ -699,8 +758,11 @@ def test_fake_workers_are_serial_and_late_terminal_is_ignored(
     assert page._batch_state.records[1].status.value == "running"
 
     second.finished.emit({"plots": [], "csv_files": [], "warnings": []})
-    _FakeThread.instances[1].finished.emit()
-    QApplication.processEvents()
+    second_run = page._analysis_log_run
+    assert not second_run.worker_finished and not second_run.cleanup_started
+    _FakeThread.instances[1].finish()
+    _wait_for(lambda: not page._batch_active)
+    assert second_run.worker_finished and second_run.cleanup_started
     assert not page._batch_active
     assert page._batch_state is None
     assert page._batch_jobs == ()
@@ -720,12 +782,13 @@ def test_fake_workers_are_serial_and_late_terminal_is_ignored(
 
 
 def test_offscreen_batch_acceptance_covers_first_section_independent_drafts_and_reports(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, fake_thread_pages,
 ) -> None:
     """Exercise the approved batch workflow as one durable GUI acceptance."""
     from app.gui import main_window
 
     page = make_analysis_page(monkeypatch)
+    fake_thread_pages.append(page)
     headings = [
         label.text()
         for label in page.findChildren(QLabel)
@@ -769,8 +832,8 @@ def test_offscreen_batch_acceptance_covers_first_section_independent_drafts_and_
     monkeypatch.setattr(main_window, "StandaloneAnalysisWorker", _FakeWorker)
     page._start_batch(plan)
     _FakeWorker.instances[0].failed.emit("first failed")
-    _FakeThread.instances[0].finished.emit()
-    QApplication.processEvents()
+    _FakeThread.instances[0].finish()
+    _wait_for(lambda: len(_FakeWorker.instances) == 2)
     assert len(_FakeWorker.instances) == 2
 
     successful_report = plan[1].output_dir / "analysis" / "report.html"
@@ -782,8 +845,8 @@ def test_offscreen_batch_acceptance_covers_first_section_independent_drafts_and_
         "warnings": [],
         "report": {"html": str(successful_report)},
     })
-    _FakeThread.instances[1].finished.emit()
-    QApplication.processEvents()
+    _FakeThread.instances[1].finish()
+    _wait_for(lambda: not page._batch_active)
 
     root = tmp_path / "out"
     payload = json.loads(
@@ -804,11 +867,12 @@ def test_offscreen_batch_acceptance_covers_first_section_independent_drafts_and_
 
 
 def test_fake_stop_skips_pending_and_never_starts_it(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, fake_thread_pages,
 ) -> None:
     from app.gui import main_window
 
     page = make_analysis_page(monkeypatch)
+    fake_thread_pages.append(page)
     plan = _fake_two_job_batch(page, tmp_path, monkeypatch)
     _FakeThread.instances = []
     _FakeWorker.instances = []
@@ -828,8 +892,11 @@ def test_fake_stop_skips_pending_and_never_starts_it(
     assert stopped == [plan[0].output_dir]
     assert page._batch_state.skipped_dataset_ids == ("two",)
     _FakeWorker.instances[0].cancelled.emit("stopped")
-    _FakeThread.instances[0].finished.emit()
-    QApplication.processEvents()
+    run = page._analysis_log_run
+    assert not run.worker_finished and not run.cleanup_started
+    _FakeThread.instances[0].finish()
+    _wait_for(lambda: not page._batch_active)
+    assert run.worker_finished and run.cleanup_started
     assert len(_FakeWorker.instances) == 1
     assert not page._batch_active
     page.deleteLater()
@@ -1226,9 +1293,10 @@ def test_interaction_only_request_is_allowed(
 
 
 def test_main_run_splits_gui_only_flag_from_standard_worker_selection(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, fake_thread_pages,
 ) -> None:
     page = make_analysis_page(monkeypatch)
+    fake_thread_pages.append(page)
     _configure_page_residue_request(page, tmp_path)
     page._analysis_env_ready = True
     page._inputs.runnable = lambda: (True, [])
@@ -1243,21 +1311,6 @@ def test_main_run_splits_gui_only_flag_from_standard_worker_selection(
 
         def connect(self, callback) -> None:
             self.callbacks.append(callback)
-
-    class FakeThread:
-        def __init__(self, _parent=None) -> None:
-            self.started = FakeSignal()
-            self.finished = FakeSignal()
-            self.was_started = False
-
-        def start(self) -> None:
-            self.was_started = True
-
-        def quit(self) -> None:
-            pass
-
-        def deleteLater(self) -> None:
-            pass
 
     class FakeWorker:
         def __init__(self, *args, **kwargs) -> None:
@@ -1279,12 +1332,10 @@ def test_main_run_splits_gui_only_flag_from_standard_worker_selection(
         def deleteLater(self) -> None:
             pass
 
-    monkeypatch.setattr("app.gui.main_window.QThread", FakeThread)
+    _FakeThread.instances = []
+    monkeypatch.setattr("app.gui.main_window.QThread", _FakeThread)
     monkeypatch.setattr(
         "app.gui.main_window.StandaloneAnalysisWorker", FakeWorker
-    )
-    monkeypatch.setattr(
-        "app.gui.main_window.QTimer.singleShot", lambda *_args: None
     )
 
     page._run()

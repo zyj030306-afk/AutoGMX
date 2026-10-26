@@ -181,6 +181,27 @@ def test_returncode_states_and_diagnostics(tmp_path, value, status):
         assert "\n19\n" in text
 
 
+@pytest.mark.parametrize("field", ["command", "stdout", "stderr"])
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+def test_escaped_surrogates_are_explicit_notices_and_preserve_next_unicode(tmp_path, field, surrogate):
+    path = tmp_path / "commands.log"
+    invalid = {"command": ["gmx", surrogate]} if field == "command" else {field: surrogate}
+    raw = json.dumps({"command": ["gmx"], "returncode": 2, **invalid}).encode("ascii") + b"\n"
+    payload = raw + record_bytes(command=["gmx", "valid-😀"], returncode=2, stderr="detail-😀")
+    path.write_bytes(payload)
+    tail = CommandLogTail(path)
+    tail.begin_finish(now=0)
+    turns = drain(tail)
+    text = rendered(turns)
+    text.encode("utf-8", errors="strict")
+    assert text.count("Unicode") == 1
+    assert str(path) in text and "字节偏移 0" in text
+    assert "gmx valid-😀" in text and "detail-😀" in text
+    assert tail.phase == "CLOSED" and turns[-1].finished
+    assert path.read_bytes() == payload
+    assert_bounded(turns, tail.limits)
+
+
 def test_long_summary_and_diagnostic_have_explicit_source_hints(tmp_path):
     path = tmp_path / "commands.log"
     path.write_bytes(record_bytes(command=["x" * 8200], returncode=2, stderr="y" * 8200))

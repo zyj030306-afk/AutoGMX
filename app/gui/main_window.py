@@ -11327,7 +11327,7 @@ class AnalysisPage(QWidget):
             try:
                 with path.open("a", encoding="utf-8") as handle:
                     handle.write("".join(file_parts))
-            except OSError:
+            except (OSError, UnicodeError):
                 run.live_path = None
                 self._analysis_session_log = None
                 self.analysis_log_path_label.setText(f"实时日志写入失败：{path}")
@@ -11340,13 +11340,19 @@ class AnalysisPage(QWidget):
             else:
                 block = run.message_block
                 cursor = run.message_cursor
-                anchor_start = run.message_offset - len(run.message_anchor)
+                # Cursor positions are UTF-16 units, not Python character indexes.
+                anchor_start = run.message_offset - len(run.message_anchor.encode("utf-16-le")) // 2
+                anchor_cursor = QTextCursor(self.log.document())
                 anchored = (
                     block is not None and block.isValid()
                     and block.userState() == run.message_block_state
                     and anchor_start >= 0
-                    and block.text()[anchor_start:run.message_offset] == run.message_anchor
+                    and run.message_offset <= block.length() - 1
                 )
+                if anchored:
+                    anchor_cursor.setPosition(block.position() + anchor_start)
+                    anchor_cursor.setPosition(block.position() + run.message_offset, QTextCursor.KeepAnchor)
+                    anchored = anchor_cursor.selectedText() == run.message_anchor
                 if not anchored:
                     cursor = self.log.textCursor()
                     cursor.movePosition(QTextCursor.End)
@@ -11376,7 +11382,9 @@ class AnalysisPage(QWidget):
                 run.message_block_state = fragment.message_id & 0x7FFFFFFF
                 run.message_block.setUserState(run.message_block_state)
                 run.message_offset = cursor.positionInBlock()
-                run.message_anchor = cursor.block().text()[max(0, run.message_offset - 32):run.message_offset]
+                anchor_cursor = QTextCursor(cursor)
+                anchor_cursor.movePosition(QTextCursor.StartOfBlock, QTextCursor.KeepAnchor)
+                run.message_anchor = anchor_cursor.selectedText()[-32:]
             self.log.setTextCursor(cursor)
             self.log.ensureCursorVisible()
 

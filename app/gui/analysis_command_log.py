@@ -139,6 +139,15 @@ class CommandLogTail:
                 raise ValueError("invalid stdout")
             if stderr is not None and not isinstance(stderr, str):
                 raise ValueError("invalid stderr")
+            # JSON escapes can decode to lone surrogates despite valid raw UTF-8.
+            # Reject explicitly before pending text reaches Qt or the UTF-8 writer.
+            for value in command:
+                value.encode("utf-8", errors="strict")
+            for value in (stdout, stderr):
+                if value is not None:
+                    value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return [(self._source_warning("命令记录包含无效 Unicode，未完整展示", start), True)]
         except (UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
             return [(self._source_warning("命令记录格式无效，未完整展示", start), True)]
         status = "超时" if timed_out else (f"退出码 {code}" if code is not None else "退出码未知")
