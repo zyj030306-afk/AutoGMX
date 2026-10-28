@@ -76,7 +76,7 @@ from analysis.resume import (
     acquire_output_lease, read_frozen_request, read_resume_state,
     revalidate_confirmed_resume, persist_confirmed_resume, confirmed_resume_relocations,
     adopt_legacy_resume_under_lease,
-    inspect_resume, confirm_resume_state,
+    inspect_resume, confirm_resume_state, copy_resume_request_as_new,
     transition_resume_state,
     selected_residue_request_json, big_thesis_request_json, comparison_request_json,
 )
@@ -12692,6 +12692,9 @@ class AnalysisPage(QWidget):
             self._confirm_resume_preview_action(action, inspection, relocations)
 
     def _confirm_resume_preview_action(self, action, inspection, relocations) -> None:
+        if action == "rerun" and inspection is not None:
+            self._rerun_frozen_preview(inspection, relocations)
+            return
         if action != "resume" or inspection is None:
             return
         if self._thread is not None or self._analysis_resume_io_thread is not None or (
@@ -12790,6 +12793,7 @@ class AnalysisPage(QWidget):
             self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
             self._launch_prepared_single_analysis(prepared)
             self._arm_analysis_log_timer(token, 1000)
+            return True
         except Exception as exc:
             started = prepared is not None and self._prepared_single_thread_started(prepared)
             recovery_errors = []
@@ -12822,6 +12826,39 @@ class AnalysisPage(QWidget):
             elif lease is not None:
                 lease.close()
             QMessageBox.warning(self, "无法继续分析", str(exc) + ("\n" + "\n".join(recovery_errors) if recovery_errors else ""))
+
+    def _rerun_frozen_preview(self, inspection, relocations) -> None:
+        """Copy a freshly verified request, then use the confirmed launch boundary."""
+        dialog = self.sender()
+        if not isinstance(dialog, AnalysisResumeDialog):
+            dialog = None
+        if getattr(self, "_frozen_rerun_starting", False):
+            return
+        launched = False
+        try:
+            if self.has_active_work() or self._batch_active:
+                QMessageBox.information(self, "分析进行中", "请等待当前工作完成或安全停止后再重新运行。")
+                return
+            self._frozen_rerun_starting = True
+            target = QFileDialog.getExistingDirectory(self, "选择不同的空输出目录")
+            if not target:
+                return
+            # The modal picker runs a nested event loop: work may have started.
+            if self.has_active_work() or self._batch_active:
+                raise ValueError("当前已有分析工作，无法重新运行。")
+            copied = copy_resume_request_as_new(
+                inspection, Path(target), proposed_relocations=relocations,
+            )
+            current = inspect_resume(Path(copied["output_dir"]))
+            launched = bool(self._confirm_resume_preview_action("resume", current, {}))
+            if launched and dialog is not None:
+                dialog.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "无法重新运行", str(exc))
+        finally:
+            self._frozen_rerun_starting = False
+            if dialog is not None:
+                dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
         if self._analysis_log_run is not None and self._analysis_log_run.finish_requested and not self._analysis_log_run.cleanup_started:

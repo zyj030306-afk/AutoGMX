@@ -192,6 +192,10 @@ class AnalysisResumeDialog(QDialog):
             return
         if action == "resume" and not self.confirm_button.isEnabled():
             return
+        if action == "rerun":
+            if not self.rerun_button.isEnabled():
+                return
+            self.rerun_button.setEnabled(False)
         if action == "resume":
             # The caller owns the lease and race revalidation.  Disable the
             # one-shot confirmation so a second click cannot launch twice.

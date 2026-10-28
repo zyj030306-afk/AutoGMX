@@ -2,6 +2,12 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-10-28 分析复制、已发布结果与立即重跑（未发行）
+
+[设计](2026-10-28-analysis-functional-repair-design.md) · [实施计划](2026-10-28-analysis-functional-repair-plan.md) · [Task 3 本机证据](D:/autogmx/tmp/sdd/2026-10-28-analysis-functional-repair/task-3-report.md)。重新运行使用源目录冻结参数和已验证输入，在用户选择的不同空目录创建新请求，再走既有确认、租约与启动边界。真实对话框信号覆盖 COMPLETED、PUBLISHED_RESULTS_AVAILABLE、重定位重点残基及 Big Thesis 路径、取消/失败重试和重复点击。
+
+最终指定覆盖批次：100 passed / 119.05 s / exit 0，0 failures/errors/skips，无 pytest warnings 汇总；原始日志另有 16 条合成 TPR 解析 CRITICAL 和 1 条 netCDF4 WARNING。批次包含三个修复测试文件、既有恢复确认与 GUI 测试，以及持久化参数重建和组合发布数值保持节点。证据保存在 `D:/autogmx/tests/task3-rerun-covering-20261028-05`。未重复 Task 2 的完整发布工作线程批次，未做真实 MD/远端验证、打包或发行；历史失败证据保留。
+
 ## 2026-10-19 日志展示实现与验证进度（0.6.34，未发行）
 
 [Analysis 命令日志有界展示设计](2026-10-19-analysis-command-log-bounded-presentation-design.md) · [实施计划](2026-10-19-analysis-command-log-bounded-presentation-plan.md) · [Task 4 本机验收报告](D:/autogmx/reports/AutoGMX-v0.6.34-bounded-analysis-log-20261019-181227-6cb61a343c814640a79d89a20958c5c0.md)（SHA256 `B25A345C6CBFD129D846598AD8D1374C8655B834B92FA0CD68EB6E1997CDA70A`，含复审补充逐批证据表）：用户确认的日志先修已形成源码/测试实现，定向 74 passed / 0 skipped，具备真实 Qt 心跳、插入量及 2000 可见块验证。指定十一文件批次无最终 JUnit/汇总，六节点诊断 5 failed / 1 passed 且进程异常退出；整体验收与原生退出归因未闭合。原始日志、科学结果与完整可信校验规则保持；历史满 CPU 根因、慢盘同步读取与 GUI 同步可信校验未解决。版本未发行，真实科学/远端运行未做；下方 dated 记录保留各自历史范围。
