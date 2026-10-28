@@ -26,10 +26,10 @@
 
 **Interfaces:** Keep `copy_resume_request_as_new(inspection, output_dir)` compatible; extend with keyword-only `proposed_relocations=None`. Return a validated frozen request only after matching initial state exists. `confirm_resume_state` retains its current signature and single-use proof contract.
 
-- [ ] Add regression tests using existing `frozen`, `snapshot` helpers: copy then inspect yields RESUMABLE_EXACT, state is created and bound to new digest, source inventory unchanged; relocated identical inputs are copied with verified locations usable in later inspect; mismatched input, changed source snapshot, same/nested/nonempty target and live target lock reject; injected state-write failure cannot return success.
-- [ ] Run focused RED tests using wrapper and retain output on D:.
-- [ ] Revalidate source snapshot read-only with proposed relocations, preserve scientific values and consistently rebind approved input paths and output-owned auxiliary paths. Under target lease initialize request/state, bind lease as existing initialization code does, check target race collisions without deleting unrelated data. Partial writes fail closed.
-- [ ] For fresh created state, validate the persisted confirmation capability first, then follow the existing legal transitions:
+- [x] Add regression tests using existing `frozen`, `snapshot` helpers: copy then inspect yields RESUMABLE_EXACT, state is created and bound to new digest, source inventory unchanged; relocated identical inputs are copied with verified locations usable in later inspect; mismatched input, changed source snapshot, same/nested/nonempty target and live target lock reject; injected state-write failure cannot return success.
+- [x] Run focused RED tests using wrapper and retain output on D:.
+- [x] Revalidate source snapshot read-only with proposed relocations, preserve scientific values and consistently rebind approved input paths and output-owned auxiliary paths. Under target lease initialize request/state, bind lease as existing initialization code does, check target race collisions without deleting unrelated data. Partial writes fail closed.
+- [x] For fresh created state, validate the persisted confirmation capability first, then follow the existing legal transitions:
 
 ```python
 # Inside confirm_resume_state, under the same lease lock, after capability checks:
@@ -39,7 +39,7 @@ if read_resume_state(root)["state"] == "created":
 # Existing guarded transition to running follows; consume proof only on success.
 ```
 
-- [ ] Cover valid created confirmation, direct created->running rejection, unpersisted/stale/other-lease/reused proof rejection. Run focused copy plus existing confirmation/persistent-resume tests; self-review and commit explicit task files.
+- [x] Cover valid created confirmation, direct created->running rejection, unpersisted/stale/other-lease/reused proof rejection. Run focused copy plus existing confirmation/persistent-resume tests; self-review and commit explicit task files.
 
 ### Task 2: Verified publication availability without false completion
 
@@ -47,9 +47,9 @@ if read_resume_state(root)["state"] == "created":
 
 **Interfaces:** Add `ResumeStatus.PUBLISHED_RESULTS_AVAILABLE = "published_results_available"`. Existing COMPLETED keeps exact complete-cache criteria. Copy helper accepts the new status only after read-only revalidation. GUI offers open/rerun/copy and no resume for the new status. Existing dialog copy action forwards its `proposed_relocations` to Task 1 helper and has a relocated-input regression case.
 
-- [ ] Add a test using `trusted_frozen` and real `publish_combined_analysis`: transition saved state legally, publish supplemental combined summary, verify trusted loader success and unchanged frozen results, then assert PUBLISHED_RESULTS_AVAILABLE rather than COMPLETED or UNTRUSTED. Include Chinese label, actions and read-only byte inventory.
-- [ ] RED via wrapper. Preserve synthetic-input backend limitations.
-- [ ] Refactor complete/cache inspection to retain verified committed-publication evidence without hashing it twice. Narrow fallback to missing complete cache and genuinely verified committed publication; retain existing request/input checks. Verify available source/scientific binding metadata for the publication against the frozen request; availability is explicitly not full-request completion. Invalid present cache, pending/corrupt publication, modified result artifact, no trust publication and forged completed state must remain refused. Auxiliary requests never become COMPLETED solely from standard cache.
+- [x] Add a test using `trusted_frozen` and real `publish_combined_analysis`: transition saved state legally, publish supplemental combined summary, verify trusted loader success and unchanged frozen results, then assert PUBLISHED_RESULTS_AVAILABLE rather than COMPLETED or UNTRUSTED. Include Chinese label, actions and read-only byte inventory.
+- [x] RED via wrapper. Preserve synthetic-input backend limitations.
+- [x] Refactor complete/cache inspection to retain verified committed-publication evidence without hashing it twice. Narrow fallback to missing complete cache and genuinely verified committed publication; retain existing request/input checks. Verify available source/scientific binding metadata for the publication against the frozen request; availability is explicitly not full-request completion. Invalid present cache, pending/corrupt publication, modified result artifact, no trust publication and forged completed state must remain refused. Auxiliary requests never become COMPLETED solely from standard cache.
 
 ```python
 if completed:
@@ -58,7 +58,7 @@ if published_results_available:
     return ResumeInspection(ResumeStatus.PUBLISHED_RESULTS_AVAILABLE, ...)
 ```
 
-- [ ] Test all refusal branches above, genuinely complete cache unchanged, missing cache without publication rejected, source untouched, new-status copy usable. Run new cases plus existing GUI and combined publication tests; self-review and commit explicit task files.
+- [x] Test all refusal branches above, genuinely complete cache unchanged, missing cache without publication rejected, source untouched, new-status copy usable. Run new cases plus existing GUI and combined publication tests; self-review and commit explicit task files.
 
 ### Task 3: Connect immediate frozen rerun to existing execution lifecycle
 
@@ -76,3 +76,7 @@ Task 3 evidence (2026-10-28): expected RED 1 failed; focused GREEN 10 passed; ex
 ## Integration closure
 
 After all scoped reviews, conduct one read-only broad review of the combined range. Run a covering batch only to resolve a concrete remaining integration gap. Write final generated report to D:, preserve pre-repair evidence, and report what was verified and what still requires real scientific/remote testing.
+
+### 2026-10-28 acceptance record
+
+All three task reviews and the final whole-repair integration review are specification PASS / quality APPROVED, with no open actionable findings. Reviewed functional code range: `93b5997..1247be9`. Final covering evidence: 100 passed /0 failures/errors/skips /119.047s JUnit /exit 0; raw synthetic TPR and netCDF logs remain documented. Final report: `D:/autogmx/reports/AutoGMX-functional-repair-20261028.md`; independent final review: `D:/autogmx/tmp/sdd/2026-10-28-analysis-functional-repair/final-integration-review.md`. Historical failures and real scientific/remote/native/large-input latency limitations remain separate. Subsequent closure edits affect documentation only.

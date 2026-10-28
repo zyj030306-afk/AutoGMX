@@ -4,6 +4,8 @@
 
 ## 2026-10-28 分析复制、已发布结果与立即重跑（未发行）
 
+三项任务独立审查和最终整合审查均为规格 PASS /质量 APPROVED，无开放的可操作发现。完整[本机验证与决策记录](D:/autogmx/reports/AutoGMX-functional-repair-20261028.md)及[最终独立审查](D:/autogmx/tmp/sdd/2026-10-28-analysis-functional-repair/final-integration-review.md)保留全部阶段失败和范围限制；审查功能代码 `93b5997..1247be9`，后续收尾提交仅更新文档。
+
 [设计](2026-10-28-analysis-functional-repair-design.md) · [实施计划](2026-10-28-analysis-functional-repair-plan.md) · [Task 3 本机证据](D:/autogmx/tmp/sdd/2026-10-28-analysis-functional-repair/task-3-report.md)。重新运行使用源目录冻结参数和已验证输入，在用户选择的不同空目录创建新请求，再走既有确认、租约与启动边界。真实对话框信号覆盖 COMPLETED、PUBLISHED_RESULTS_AVAILABLE、重定位重点残基及 Big Thesis 路径、取消/失败重试和重复点击。
 
 最终指定覆盖批次：100 passed / 119.05 s / exit 0，0 failures/errors/skips，无 pytest warnings 汇总；原始日志另有 16 条合成 TPR 解析 CRITICAL 和 1 条 netCDF4 WARNING。批次包含三个修复测试文件、既有恢复确认与 GUI 测试，以及持久化参数重建和组合发布数值保持节点。证据保存在 `D:/autogmx/tests/task3-rerun-covering-20261028-05`。未重复 Task 2 的完整发布工作线程批次，未做真实 MD/远端验证、打包或发行；历史失败证据保留。
