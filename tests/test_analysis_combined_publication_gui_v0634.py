@@ -230,16 +230,46 @@ def test_committed_worker_result_passes_real_single_completion_gate(
     assert load_snapshot_or_legacy(root).snapshot == frozen
 
     monkeypatch.setattr(main_window.QTimer, "singleShot", lambda *_args: None)
-    page = main_window.AnalysisPage()
+    from selected_residue_v0601_helpers import make_analysis_page
+    from test_analysis_persistent_resume_v0627 import _page, _project, _wait_until
+    from analysis.resume import acquire_output_lease, read_frozen_request, transition_resume_state
+    from app.gui.analysis_resume_worker import AnalysisResumeIOWorker
+    page = make_analysis_page(monkeypatch)
     terminal, errors = [], []
-    page._frozen_single_request = {"output_dir": str(root), "request": {"selection": ["rmsf"]}}
-    monkeypatch.setattr(page, "_single_state_terminal", terminal.append)
-    monkeypatch.setattr(page, "_on_failed", errors.append)
+    source = _page(tmp_path)
+    source._inputs = _project(tmp_path)[0]
+    source._selected_flags = lambda: ["rmsf"]
+    source._frozen_selection = ("rmsf",)
+    source._resolved_analysis_output_dir = lambda: root
+    lease = acquire_output_lease(root, None)
+    freeze = AnalysisResumeIOWorker("freeze", main_window.build_single_analysis_request(source), root, lease=lease)
+    freeze.failed.connect(errors.append)
+    freeze.run()
+    assert not errors
+    page._frozen_single_request = request = read_frozen_request(root)
+    page._analysis_output_lease = lease
+    page._output_dir = root
+    page._begin_analysis_log_run(root)
+    page._analysis_log_run.owned_lease = lease
+    for state in ("preparing_environment", "running"):
+        transition_resume_state(root, state, request_digest=request["request_digest"], lease=lease)
+    persist = page._single_state_terminal
+    def terminal_state(state):
+        persist(state)
+        terminal.append(state)
+    monkeypatch.setattr(page, "_single_state_terminal", terminal_state)
+    monkeypatch.setattr(main_window.QMessageBox, "critical", lambda *args: errors.append(args[-1]))
     try:
         page._on_done(done[0])
+        _wait_until(keep_qapplication_alive, lambda: bool(terminal or errors))
+        _wait_until(keep_qapplication_alive, lambda: page._completion_validation_job is None)
         assert terminal == ["completed"]
         assert not errors
+        assert json.loads((root / "state.json").read_text())["state"] == "completed"
+        assert load_snapshot_or_legacy(root).snapshot == frozen
     finally:
+        page._analysis_finished()
+        _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
         page.deleteLater()
         keep_qapplication_alive.processEvents()
 

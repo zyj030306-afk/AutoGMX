@@ -43,6 +43,10 @@ from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
 from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
+from .analysis_completion_validation import (
+    AnalysisCompletionValidationJob, CompletionValidationContext,
+    CompletionValidationOutcome, CompletionValidationProgress,
+)
 from .analysis_command_log import CommandLogTail, LogFragment
 from .analysis_resume_dialog import AnalysisResumeDialog
 from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
@@ -7884,12 +7888,18 @@ class AnalysisLogRun:
     deferred_file_messages: list[str] = field(default_factory=list)
     deferred_file_chars: int = 0
     destroyed_callback: object | None = None
+    terminal_pending: bool = False
+    terminal_state: str | None = None
+    completion_job: object | None = None
+    cleanup_error: str | None = None
 
 
 def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
     """Release only a finished worker's lease without touching destroyed widgets."""
     if run is None:
         return
+    if run.completion_job is not None:
+        run.completion_job.detach()
     if run.tail is not None:
         run.tail.close()
         run.tail = None
@@ -7898,8 +7908,12 @@ def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
     run.deferred_file_messages.clear()
     run.deferred_file_chars = 0
     if run.worker_finished and run.owned_lease is not None:
-        run.owned_lease.close()
-        run.owned_lease = None
+        try:
+            run.owned_lease.close()
+        except Exception as exc:
+            run.cleanup_error = str(exc)
+        else:
+            run.owned_lease = None
 
 
 class AnalysisPage(QWidget):
@@ -7912,6 +7926,7 @@ class AnalysisPage(QWidget):
         self._updating_analysis_primary_ligand = False
         self._thread: QThread | None = None
         self._analysis_worker: StandaloneAnalysisWorker | None = None
+        self._completion_validation_job = None
         self._analysis_resume_io_thread: QThread | None = None
         self._analysis_resume_io_worker: AnalysisResumeIOWorker | None = None
         self._analysis_resume_cancel_event = None
@@ -11128,7 +11143,7 @@ class AnalysisPage(QWidget):
     def _begin_analysis_log_run(self, output_dir: Path) -> int:
         old = self._analysis_log_run
         if old is not None:
-            if old.owned_lease is not None or (not old.cleanup_started and (old.finish_requested or self._thread is not None)):
+            if old.owned_lease is not None or old.terminal_pending or old.completion_job is not None or (not old.cleanup_started and (old.finish_requested or self._thread is not None)):
                 raise RuntimeError("previous analysis log run still owns work")
             if old.destroyed_callback is not None:
                 self.destroyed.disconnect(old.destroyed_callback)
@@ -11807,7 +11822,7 @@ class AnalysisPage(QWidget):
 
     def _start_next_batch_job(self) -> None:
         state = self._batch_state
-        if state is None or self._thread is not None:
+        if state is None or self._thread is not None or self._completion_validation_job is not None:
             return
         run = self._analysis_log_run
         if run is not None and run.finish_requested and not run.cleanup_started:
@@ -12697,7 +12712,7 @@ class AnalysisPage(QWidget):
             return
         if action != "resume" or inspection is None:
             return
-        if self._thread is not None or self._analysis_resume_io_thread is not None or (
+        if self._completion_validation_job is not None or self._thread is not None or self._analysis_resume_io_thread is not None or (
             self._analysis_log_run is not None and self._analysis_log_run.finish_requested
             and not self._analysis_log_run.cleanup_started
         ):
@@ -12861,6 +12876,8 @@ class AnalysisPage(QWidget):
                 dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
+        if self._completion_validation_job is not None:
+            return
         if self._analysis_log_run is not None and self._analysis_log_run.finish_requested and not self._analysis_log_run.cleanup_started:
             return
         if self._residue_dynamics_thread is not None:
@@ -13302,6 +13319,10 @@ class AnalysisPage(QWidget):
         worker, thread = prepared
         if self._prepared_single_thread_started(prepared):
             raise RuntimeError("cannot discard a started analysis thread")
+        if self._thread is thread and self._analysis_log_run is not None:
+            # A staged producer which never started cannot emit its terminal
+            # payload. Existing launch-error recovery owns its disposition.
+            self._analysis_log_run.terminal_pending = False
         if thread is not None:
             self._untrack_unstarted_analysis_log_producer(thread)
         # deleteLater cannot run on a thread which never entered its event loop.
@@ -13315,6 +13336,9 @@ class AnalysisPage(QWidget):
 
     def _stage_prepared_single_analysis(self, prepared) -> None:
         worker, thread = prepared
+        # Establish this before scientific start; thread.finished is not a
+        # guarantee that its queued terminal payload has been handled.
+        self._analysis_log_run.terminal_pending = True
         self._thread = thread
         self._update_manual_comparison_button()
         # Keep a Python-side strong reference.  Without it PySide may collect
@@ -13332,6 +13356,17 @@ class AnalysisPage(QWidget):
             raise RuntimeError("analysis thread did not start; the saved analysis remains resumable")
 
     def _stop_analysis(self) -> None:
+        run = self._analysis_log_run
+        if run is not None and run.cleanup_error is not None:
+            self._finalize_analysis_log_run(run.token)
+            return
+        job = self._completion_validation_job
+        if job is not None:
+            self._analysis_cancel_requested = True
+            job.cancel_event.set()
+            self.stop_analysis_button.setEnabled(False)
+            self.stage_label.setText("正在安全停止校验…")
+            return
         if self._analysis_resume_io_thread is not None and self._thread is None:
             self._analysis_env_continuation_generation += 1
             event = self._analysis_resume_cancel_event
@@ -13418,7 +13453,14 @@ class AnalysisPage(QWidget):
 
     @Slot(str)
     def _on_analysis_cancelled(self, message: str) -> None:
+        run = self._analysis_log_run
+        if run is not None and run.terminal_state is not None:
+            return
+        if run is not None:
+            run.terminal_state = "cancelled"
         self._analysis_cancel_requested = True
+        if self._completion_validation_job is not None:
+            self._completion_validation_job.cancel_event.set()
         self.stage_label.setText("分析已安全停止，可从断点继续")
         self.progress.setFormat(
             f"已停止 · {self._analysis_progress_percent:.1f}% · 可继续"
@@ -13429,7 +13471,11 @@ class AnalysisPage(QWidget):
             "整体动画从首个缺失帧继续。"
         )
         self.open_output_button.setEnabled(True)
-        self._single_state_terminal("cancelled")
+        try:
+            self._single_state_terminal("cancelled")
+        except Exception as exc:
+            self._append_analysis_log(f"停止状态无法保存，保留现场供恢复：{exc}")
+        self._settle_analysis_terminal("cancelled")
 
     @Slot()
     def _on_analysis_worker_started(self) -> None:
@@ -13766,29 +13812,123 @@ class AnalysisPage(QWidget):
         if not isinstance(summary, dict):
             self._on_failed("分析工作线程返回了无效摘要。")
             return
-        if self._frozen_single_request is not None:
-            # A published trust bundle is the authoritative completion gate.
-            # If this run did not request numerical outputs (for example a
-            # plot-only request), the worker's validated summary is sufficient.
-            root = Path(self._frozen_single_request["output_dir"])
-            trust_manifest = root / "manifest" / "artifact_manifest.json"
-            effective = self._frozen_single_request.get("request", {})
-            requested_scientific = bool(
-                isinstance(effective, Mapping)
-                and (
-                    effective.get("selection")
-                    or effective.get("residue_request")
-                    or not effective.get("big_thesis_only", False)
-                )
+        run = self._analysis_log_run
+        if run is not None and (run.terminal_state is not None or run.cleanup_started):
+            return
+        if self._analysis_cancel_requested:
+            self._on_analysis_cancelled("分析已安全停止。")
+            return
+        if self._completion_needs_validation():
+            self._schedule_completion_validation(summary)
+            return
+        self._apply_completed_analysis_summary(summary)
+
+    def _completion_needs_validation(self) -> bool:
+        if self._frozen_single_request is None:
+            return False
+        effective = self._frozen_single_request.get("request", {})
+        return bool(isinstance(effective, Mapping) and (
+            effective.get("selection") or effective.get("residue_request")
+            or not effective.get("big_thesis_only", False)))
+
+    def _schedule_completion_validation(self, summary: dict):
+        if self._completion_validation_job is not None:
+            return
+        request = self._frozen_single_request
+        root = Path(request["output_dir"])
+        if self._analysis_log_run is None:
+            self._begin_analysis_log_run(root)
+            self._analysis_log_run.owned_lease = self._analysis_output_lease
+        run = self._analysis_log_run
+        run.terminal_pending = True
+        context = CompletionValidationContext(run.token, root, request.get("request_digest"))
+        self.run_button.setEnabled(False)
+        self.stop_analysis_button.setEnabled(True)
+        self._set_resume_scientific_controls_locked(True)
+        self.stage_label.setText("正在校验分析结果…")
+        try:
+            job = AnalysisCompletionValidationJob(
+                context, summary, run,
+                identity_registry=getattr(self, "_analysis_identity_registry", None),
             )
-            if requested_scientific:
-                if not trust_manifest.exists():
-                    self._on_failed("分析结果信任清单缺失，未发布完成状态。")
-                    return
-                from analysis.legacy_result_adapter import load_snapshot_or_legacy
-                if load_snapshot_or_legacy(root).status.value != "SUCCESS":
-                    self._on_failed("分析结果信任清单校验失败，未发布完成状态。")
-                    return
+            self._completion_validation_job = run.completion_job = job
+            job.outcomeReady.connect(self._on_completion_validation_outcome)
+            job.progress.connect(self._on_completion_validation_progress)
+            job.exited.connect(self._on_completion_validation_exited)
+            job.start()
+        except Exception as exc:
+            self._on_failed(f"分析结果校验无法启动：{exc}")
+
+    def _matches_completion_validation(self, outcome) -> bool:
+        job = self._completion_validation_job
+        run = self._analysis_log_run
+        request = self._frozen_single_request
+        return bool(isinstance(outcome, CompletionValidationOutcome)
+            and job is not None and run is not None and request is not None
+            and outcome.context == job.context
+            and outcome.context == CompletionValidationContext(
+                run.token, Path(request["output_dir"]), request.get("request_digest"))
+            and not run.cleanup_started and run.terminal_state is None)
+
+    @Slot(object)
+    def _on_completion_validation_outcome(self, outcome):
+        if self._matches_completion_validation(outcome):
+            self._accept_completion_validation_outcome(outcome)
+
+    def _accept_completion_validation_outcome(self, outcome):
+        job = self._completion_validation_job
+        if self._analysis_cancel_requested or job.cancel_event.is_set() or outcome.status == "cancelled":
+            self._on_analysis_cancelled("分析结果信任校验已取消。")
+        elif outcome.status == "success" and isinstance(outcome.summary, dict):
+            try:
+                self._apply_completed_analysis_summary(outcome.summary)
+            except Exception as exc:
+                self._on_failed(f"分析结果完成状态无法保存：{exc}")
+        else:
+            message = outcome.message if isinstance(outcome.message, str) else ""
+            self._on_failed(message or "分析结果信任清单校验失败。")
+
+    @Slot(object)
+    def _on_completion_validation_progress(self, progress):
+        if isinstance(progress, CompletionValidationProgress) and self._matches_completion_validation(
+            CompletionValidationOutcome(progress.context, "progress", "", None)
+        ) and not self._analysis_cancel_requested:
+            self.stage_label.setText("正在校验分析结果… " + progress.message)
+
+    @Slot(object)
+    def _on_completion_validation_exited(self, context):
+        job = self._completion_validation_job
+        if job is None or job.context != context:
+            return
+        # Keep the job identity until outcome acceptance even if finished was
+        # delivered first. Clearing here would reject the pending outcome.
+        if self._analysis_log_run.terminal_pending:
+            return
+        self._completion_validation_job = None
+        self._analysis_log_run.completion_job = None
+        self._finalize_analysis_log_run(context.token)
+
+    def _settle_analysis_terminal(self, state):
+        run = self._analysis_log_run
+        if run is None:
+            return
+        if run.terminal_state is None:
+            run.terminal_state = state
+        run.terminal_pending = False
+        job = self._completion_validation_job
+        if job is not None and job._exited:
+            self._on_completion_validation_exited(job.context)
+        self._finalize_analysis_log_run(run.token)
+
+    def _apply_completed_analysis_summary(self, summary: dict):
+        if self._frozen_single_request is not None:
+            state = read_resume_state(self._frozen_single_request["output_dir"])
+            if isinstance(state, Mapping) and state.get("state") in {"failed", "cancelled"}:
+                if state["state"] == "cancelled":
+                    self._on_analysis_cancelled("分析已安全停止。")
+                else:
+                    self._on_failed("分析已失败，忽略迟到的完成摘要。")
+                return
             self._single_state_terminal("completed")
         self._analysis_cancel_requested = False
         self._on_progress("分析完成", 100.0)
@@ -13881,10 +14021,23 @@ class AnalysisPage(QWidget):
         self.open_output_button.setEnabled(True)
         self.run_button.setText("重新运行分析")
         self._update_batch_report_buttons()
+        self._settle_analysis_terminal("completed")
 
     @Slot(str)
     def _on_failed(self, message: str) -> None:
-        self._single_state_terminal("failed")
+        run = self._analysis_log_run
+        if run is not None and run.terminal_state is not None:
+            return
+        if run is not None:
+            # Reserve disposition before a modal dialog can deliver queued
+            # cancellation/outcome events in its nested Qt event loop.
+            run.terminal_state = "failed"
+        if self._completion_validation_job is not None:
+            self._completion_validation_job.cancel_event.set()
+        try:
+            self._single_state_terminal("failed")
+        except Exception as exc:
+            message += f"\n失败状态无法保存，保留现场供恢复：{exc}"
         self.stage_label.setText("分析失败")
         self.progress.setFormat(
             f"失败 · {self._analysis_progress_percent:.1f}%"
@@ -13897,6 +14050,7 @@ class AnalysisPage(QWidget):
             self._analysis_failure_log = failure_log
             self.open_analysis_failure_button.setVisible(True)
             self._append_analysis_log(f"\n分析失败日志：{failure_log}")
+        self._settle_analysis_terminal("failed")
         QMessageBox.critical(self, "分析失败", detail)
 
     def _single_state_terminal(self, target: str) -> None:
@@ -13958,12 +14112,9 @@ class AnalysisPage(QWidget):
         run = self._analysis_log_run
         if run is None or run.token != token or run.cleanup_started:
             return
-        if not (run.finish_requested and run.presentation_finished and run.worker_finished):
+        if not (run.finish_requested and run.presentation_finished and run.worker_finished) or run.terminal_pending:
             return
         run.cleanup_started = True
-        if run.destroyed_callback is not None:
-            self.destroyed.disconnect(run.destroyed_callback)
-            run.destroyed_callback = None
         batch_active = self._batch_state is not None and bool(self._batch_jobs)
         self._analysis_log_timer.stop()
         if run.tail is not None:
@@ -13984,12 +14135,25 @@ class AnalysisPage(QWidget):
         self._update_analysis_timing()
         self._analysis_started_monotonic = None
         if not batch_active and run.owned_lease is not None:
-            run.owned_lease.close()
+            try:
+                run.owned_lease.close()
+            except Exception as exc:
+                run.cleanup_started = False
+                run.cleanup_error = str(exc)
+                self.stage_label.setText("分析资源释放失败；点击安全停止重试")
+                self._append_analysis_log(f"输出租约释放失败，保留占用：{exc}")
+                self.run_button.setEnabled(False)
+                self.stop_analysis_button.setEnabled(True)
+                return
+            run.cleanup_error = None
             if self._analysis_output_lease is run.owned_lease:
                 self._analysis_output_lease = None
             run.owned_lease = None
             self._frozen_single_request = None
             self._single_freeze_snapshot = None
+        if run.destroyed_callback is not None:
+            self.destroyed.disconnect(run.destroyed_callback)
+            run.destroyed_callback = None
         if batch_active:
             self._active_batch_job = None
             self._update_batch_report_buttons()
@@ -14327,6 +14491,7 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or self._completion_validation_job is not None
             or (self._analysis_log_run is not None and self._analysis_log_run.finish_requested
                 and not self._analysis_log_run.cleanup_started)
             or self._thread is not None

@@ -444,7 +444,8 @@ def test_terminal_gui_handlers_persist_before_owner_release(
         events.append("trust:" + result.status.value)
         return result
 
-    monkeypatch.setattr(legacy_result_adapter, "load_snapshot_or_legacy", checked_load)
+    from app.gui import analysis_completion_validation
+    monkeypatch.setattr(analysis_completion_validation, "load_snapshot_or_legacy", checked_load)
     monkeypatch.setattr(gui.QMessageBox, "critical", lambda *a: None)
     monkeypatch.setattr(page, "_write_analysis_failure_log", lambda detail: None)
     original_close = AnalysisOutputLease.close
@@ -482,6 +483,7 @@ def test_terminal_gui_handlers_persist_before_owner_release(
             page._on_failed("late failure cannot overwrite cancellation")
         else:
             page._on_done(summary)
+            _wait_until(keep_qapplication_alive, lambda: read_state_terminal(output, expected))
         persisted = json.loads((output / "state.json").read_text())
         assert persisted["state"] == expected
         if log_fault:
@@ -495,6 +497,8 @@ def test_terminal_gui_handlers_persist_before_owner_release(
         if backlog or log_fault == "reader":
             assert page._analysis_output_lease is lease
             assert "close" not in events
+            _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
+        else:
             _wait_until(keep_qapplication_alive, lambda: page._analysis_output_lease is None)
         if backlog:
             live = (output / "logs" / "analysis_live.log").read_text(encoding="utf-8")
@@ -524,6 +528,10 @@ def test_terminal_gui_handlers_persist_before_owner_release(
                 assert handle.read() == historical_commands + new_commands
     finally:
         page.deleteLater()
+
+
+def read_state_terminal(output, expected):
+    return json.loads((output / "state.json").read_text())["state"] == expected
 
 
 def test_checkpoint_reuse_regenerates_downstream_via_standalone_pipeline(tmp_path, monkeypatch):
