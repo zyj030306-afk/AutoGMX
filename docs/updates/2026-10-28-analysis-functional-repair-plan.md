@@ -45,7 +45,7 @@ if read_resume_state(root)["state"] == "created":
 
 **Files:** Modify `analysis/resume.py`, `app/gui/analysis_resume_dialog.py`; create `tests/test_analysis_resume_published_results.py`.
 
-**Interfaces:** Add `ResumeStatus.PUBLISHED_RESULTS_AVAILABLE = "published_results_available"`. Existing COMPLETED keeps exact complete-cache criteria. Copy helper accepts the new status only after read-only revalidation. GUI offers open/rerun/copy and no resume for the new status.
+**Interfaces:** Add `ResumeStatus.PUBLISHED_RESULTS_AVAILABLE = "published_results_available"`. Existing COMPLETED keeps exact complete-cache criteria. Copy helper accepts the new status only after read-only revalidation. GUI offers open/rerun/copy and no resume for the new status. Existing dialog copy action forwards its `proposed_relocations` to Task 1 helper and has a relocated-input regression case.
 
 - [ ] Add a test using `trusted_frozen` and real `publish_combined_analysis`: transition saved state legally, publish supplemental combined summary, verify trusted loader success and unchanged frozen results, then assert PUBLISHED_RESULTS_AVAILABLE rather than COMPLETED or UNTRUSTED. Include Chinese label, actions and read-only byte inventory.
 - [ ] RED via wrapper. Preserve synthetic-input backend limitations.
@@ -68,7 +68,7 @@ if published_results_available:
 
 - [ ] Add real dialog-signal/page-handler tests with `make_analysis_page`, trusted fixture, controlled picker, and controlled launch boundary. Assert source snapshot unchanged and requested scientific options equal decoded source even when UI differs. Target is new directory, target state reaches running using real lease/proof, one launch, selected-residue/Big Thesis outputs rebound and verified relocated inputs supported.
 - [ ] RED via wrapper. Test cancel/no changes, source/nonempty target, changed source/input after preview, active work, duplicate click, prepare/start failure cleanup. Use real filesystem and durable APIs; mocks limited to picker, scientific backend and launch seam.
-- [ ] Add narrow rerun handler, route successful copy into existing preparation lifecycle, maintain existing lock/log/thread ownership and safety controls. Cancel leaves current controls/state untouched. Errors are user-visible and release target ownership when no thread started. Disable repeated action during a start attempt; restore retry on cancel/failure. Active batch/comparison/residue/VMD work also blocks rerun.
+- [ ] Add narrow rerun handler, route successful copy into existing preparation lifecycle, maintain existing lock/log/thread ownership and safety controls. Cancel leaves current controls/state untouched. Errors are user-visible and release target ownership when no thread started. Disable repeated action during a start attempt; restore retry on cancel/failure. Active batch/comparison/residue/VMD work also blocks rerun. Dismiss the preview on a successfully launched rerun so progress is visible; retain it on cancel/failure.
 - [ ] Run focused new tests plus existing resume confirmation, GUI, combined publication and persistent request tests once for amended code. No broad unrelated suite. Record limitations and known historical failures, update docs index with dated entry; self-review and commit explicit task files.
 
 ## Integration closure
