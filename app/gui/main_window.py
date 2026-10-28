@@ -13319,10 +13319,12 @@ class AnalysisPage(QWidget):
         worker, thread = prepared
         if self._prepared_single_thread_started(prepared):
             raise RuntimeError("cannot discard a started analysis thread")
-        if self._thread is thread and self._analysis_log_run is not None:
+        run = self._analysis_log_run
+        if (thread is not None and self._thread is thread and run is not None
+                and thread.property("autogmxAnalysisLogToken") == run.token):
             # A staged producer which never started cannot emit its terminal
             # payload. Existing launch-error recovery owns its disposition.
-            self._analysis_log_run.terminal_pending = False
+            run.terminal_pending = False
         if thread is not None:
             self._untrack_unstarted_analysis_log_producer(thread)
         # deleteLater cannot run on a thread which never entered its event loop.

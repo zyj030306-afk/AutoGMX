@@ -94,4 +94,14 @@ def _on_completion_validation_outcome(self, outcome):
 
 ## Final closure
 
+### Task 2 implementation evidence (2026-10-28; controller review pending)
+
+Implementation and local commits are recorded in [Task 2 report](D:/autogmx/tmp/sdd/2026-10-28-analysis-completion-validation/task-2-report.md). GUI now schedules the complete trust loader on the dedicated worker with immutable identity acceptance, a pending-terminal barrier established before scientific start, parentless retained validation lifetime, cooperative stop, and producer/log/lease barriers. Direct completion callers retain explicit scientific finish semantics; plot-only and batch display remain synchronous.
+
+RED: 1 failed / 1 passed /26.736 s. Intervening fixture corrections and scoped failures remain in the report. Covering `completion-task2-covering-20261028-07`: 173 passed /5 genuine regressions /2 synthetic XTCReader warnings /301.946 s JUnit /exit 1. Five never-started scientific launch-cleanup regressions were corrected by clearing pending only for the current, token-matching, proven-never-started staged thread. Post-covering worker telemetry is bounded to 10Hz without dropping cancellation/hash checkpoints or initial progress notice.
+
+Final scoped `completion-task2-final-delta-20261028-08`: 24 passed /42.129 s JUnit /exit 0, no failures/errors/skips or pytest warning summary. Includes whole worker file, deterministic progress/cancel checkpoints, GUI heartbeat/stop, both failed launch families (nine cases), and the previously-unrun original combination-number preservation node. Final controlled 350ms block: 34 GUI ticks, maximum gap 62.216 ms; completed precedes lease close and immutable evidence remains unchanged. This final scoped batch validates the discard/telemetry delta; the entire earlier covering batch was not repeated on final code. Raw synthetic TPR/netCDF records are separately documented, not suppressed.
+
+Task 2 implementation checklist executed; independent task and final integration review remain controller-owned. Resume confirmation and rerun preparation stay synchronous and open; no real MD, remote/native stability, packaging, release or full production-input performance claim. Controller's [phase report](D:/autogmx/reports/AutoGMX-analysis-completion-validation-20261028.md) remains pending review completion.
+
 After both task reviews, run one broad read-only integration review on the entire current plan range. Extra tests only for an unresolved concrete risk. The original controlled diagnostic completion node may be used for before/after evidence; its resume-confirmation node is expected to remain failing and must not be hidden or called resolved. Record observed heartbeat improvement, durable state/lease ordering and remaining scope separately. No real remote/scientific/native stability acceptance claim.

@@ -104,14 +104,49 @@ def test_real_committed_publication(tmp_path, monkeypatch, mode):
         assert current_strong_file_identity() is registry
         calls.append(path)
         return load_snapshot_or_legacy(path)
-    def on_progress(item):
-        if mode == 'during-hash' and item.total_bytes:
-            cancel.set()
+    if mode == 'during-hash':
+        from workflow import file_identity
+        checkpoint = file_identity._validation_checkpoint
+        def cancel_during_hash(path, done=0, total=0):
+            if total and done:
+                cancel.set()
+            return checkpoint(path, done, total)
+        # Cancellation is tied to actual hashing, independently of throttled
+        # presentation signals; no scientific checkpoint is removed.
+        monkeypatch.setattr(file_identity, '_validation_checkpoint', cancel_during_hash)
     result, progress = execute(context(root), summary, cancel, monkeypatch,
-                               loader=real_loader, registry=registry, on_progress=on_progress)
+                               loader=real_loader, registry=registry)
     assert result.status == {'trusted': 'success', 'tampered': 'failed', 'during-hash': 'cancelled'}[mode]
     assert registry.requests > 0
     assert calls == [root]
     assert all(path.read_bytes() == data for path, data in files.items())
     if mode == 'trusted':
-        assert progress and any(item.total_bytes > 0 for item in progress)
+        assert progress and registry.actual_full_reads > 0 and registry.bytes_read > 0
+
+
+def test_progress_is_bounded_without_skipping_cancellation_checkpoints(tmp_path, monkeypatch):
+    from app.gui import analysis_completion_validation as module
+    from workflow.file_identity import file_validation_scope, _validation_checkpoint
+    clock, checks, notices = [0.0], [], []
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    cancel = threading.Event()
+    worker = module.AnalysisCompletionValidationWorker(context(tmp_path), {}, cancel_event=cancel)
+    worker.progress.connect(notices.append, Qt.DirectConnection)
+    def check():
+        checks.append(True)
+        worker._check_cancel()
+    with file_validation_scope(check, worker._progress):
+        for index in range(50):
+            clock[0] = index * .001
+            _validation_checkpoint(tmp_path / f'{index}.bin', index, 100)
+        assert len(notices) == 1 and notices[0].done_bytes == 0
+        assert len(checks) == 100
+        clock[0] = .101
+        _validation_checkpoint(tmp_path / 'next.bin', 50, 100)
+        assert len(notices) == 2 and notices[-1].done_bytes == 50
+        assert len(checks) == 102
+        clock[0] = .102
+        cancel.set()
+        with pytest.raises(module._ValidationCancelled):
+            _validation_checkpoint(tmp_path / 'cancel.bin', 51, 100)
+        assert len(checks) == 103 and len(notices) == 2

@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from time import monotonic
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 
@@ -49,12 +50,19 @@ class AnalysisCompletionValidationWorker(QObject):
         self._cancel_event = cancel_event
         self._identity_registry = identity_registry
         self._started = False
+        self._last_progress_at = None
 
     def _check_cancel(self):
         if self._cancel_event.is_set():
             raise _ValidationCancelled()
 
     def _progress(self, path, done, total):
+        now = monotonic()
+        if self._last_progress_at is not None and now - self._last_progress_at < 0.1:
+            return
+        self._last_progress_at = now
+        # Limit queued UI telemetry only. file_validation_scope still checks
+        # cancellation on both sides of every original hashing checkpoint.
         self.progress.emit(CompletionValidationProgress(
             self.context, f"校验输出证据：{path.name}", done, total))
 

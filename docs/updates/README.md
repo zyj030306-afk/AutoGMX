@@ -2,6 +2,16 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-10-28 分析完成阶段后台可信校验（未发行，待独立审查）
+
+[批准设计](2026-10-28-analysis-completion-validation-design.md) · [实施计划](2026-10-28-analysis-completion-validation-plan.md) · [Task 2 完整本机记录](D:/autogmx/tmp/sdd/2026-10-28-analysis-completion-validation/task-2-report.md) · [阶段报告（控制器待完成独立审查）](D:/autogmx/reports/AutoGMX-analysis-completion-validation-20261028.md)。完整可信加载、SHA256 与科学状态规则保持，完成校验移至后台；取消、任务身份、科学/校验线程退出及日志结束共同约束租约释放。校验进度最多每秒通知 10 次，原哈希/取消检查点及初始通知保持。
+
+覆盖批次 `completion-task2-covering-20261028-07`：173 passed / 5 failed / 2 warnings，JUnit 301.946 s，exit 1。五个真实回归均为从未启动的科学线程丢弃后未清除新增终态屏障，导致重跑/恢复启动失败时租约未释放；已将清除限定为当前运行、token 匹配且已证明未启动的线程。覆盖批次的两条 pytest warning 为合成 XTCReader 析构缺少 `_xdr`，另有 55 条合成 TPR CRITICAL 和 1 条 netCDF4 logger WARNING；原失败和告警保留。
+
+最终修改后的窄范围 `completion-task2-final-delta-20261028-08`：24 passed / 0 failures/errors/skips，JUnit 42.129 s，exit 0，无 pytest warnings 汇总，原始日志 8 条合成 TPR CRITICAL + 1 条 netCDF4 WARNING。包含全部 worker 测试、确定性进度限频/取消检查点测试、GUI 心跳/停止、前述两个失败家族的九个案例和原组合数值保持节点；此节点在后续批次，未计入前一覆盖批次。覆盖批次早于丢弃修复及限频修改，未在最终代码上重复整个批次，不能称整批最终全绿。
+
+最终 350ms 事件同步后端阻塞中，GUI 有 34 次心跳、最大间隔 62.216 ms，完整加载运行于真实后台线程；验证期间状态 running、租约保留，completed 先于释放，原 manifest/结果/冻结请求哈希及科学快照保持。最大间隔是补充证据，不是大型真实数据性能基准。恢复确认/重跑准备仍同步，独立审查待控制器完成；未运行真实 MD、远端 GUI/原生稳定性验收、打包或发行。
+
 ## 2026-10-28 分析复制、已发布结果与立即重跑（未发行）
 
 三项任务独立审查和最终整合审查均为规格 PASS /质量 APPROVED，无开放的可操作发现。完整[本机验证与决策记录](D:/autogmx/reports/AutoGMX-functional-repair-20261028.md)及[最终独立审查](D:/autogmx/tmp/sdd/2026-10-28-analysis-functional-repair/final-integration-review.md)保留全部阶段失败和范围限制；审查功能代码 `93b5997..1247be9`，后续收尾提交仅更新文档。
