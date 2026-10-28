@@ -1425,6 +1425,13 @@ def copy_resume_request_as_new(
         return replacements.get(value, value) if isinstance(value, str) else value
 
     request["request"]["inputs_snapshot"] = rebind_inputs(request["request"]["inputs_snapshot"])
+    residue = request["request"].get("residue_request")
+    if isinstance(residue, dict):
+        fingerprint = residue.get("topology_fingerprint")
+        if isinstance(fingerprint, list) and len(fingerprint) == 3 and isinstance(fingerprint[0], str):
+            # The strict auxiliary decoder binds the full fingerprint tuple.
+            # Rebind only its approved location; content identity stays frozen.
+            fingerprint[0] = replacements.get(fingerprint[0], fingerprint[0])
     # Only output-owned auxiliary paths are rebased.
     for key in ("residue_request", "big_thesis_request"):
         auxiliary = request["request"].get(key)

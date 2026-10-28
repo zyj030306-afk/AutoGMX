@@ -128,6 +128,54 @@ def test_target_collision_after_lease_acquisition_is_preserved(tmp_path, monkeyp
     assert not (target / "request.json").exists()
 
 
+def test_relocated_topology_copy_prepares_real_selected_residue_request(tmp_path, monkeypatch):
+    from app.gui.analysis_resume_worker import decode_frozen_request
+    from selected_residue_v0601_helpers import make_catalog, make_workflow_request
+    import analysis.residue_selection as selection
+
+    root, request, topology, trajectory = frozen(tmp_path)
+    identity = resume.hash_input("topology", topology)
+    fingerprint = (identity.resolved_path, identity.size_bytes, identity.sha256)
+    workflow = make_workflow_request(
+        tmp_path, topology=topology, trajectory=trajectory,
+        topology_fingerprint=fingerprint, output_dir=root / "selected_residues",
+    )
+    payload = resume.selected_residue_request_json(workflow)
+    request["request"]["residue_request"] = payload
+    request["request_digest"] = resume.canonical_request_digest(request)
+    (root / "request.json").unlink()
+    (root / "state.json").unlink()
+    resume.write_frozen_request(root, request)
+    with resume.acquire_output_lease(root, request["request_digest"]) as lease:
+        resume.write_resume_state(root, resume.initial_resume_state(request), lease=lease)
+
+    moved = tmp_path / "moved.tpr"
+    topology.rename(moved)
+    key = resume.input_relocation_key(resume.InputIdentity(**request["inputs"][0]))
+    relocations = {key: moved}
+    preview = resume.inspect_resume(root, proposed_relocations=relocations)
+    before = snapshot(root)
+    target = tmp_path / "copy"
+    target.mkdir()
+    copied = resume.copy_resume_request_as_new(preview, target, proposed_relocations=relocations)
+    seen = []
+    def catalog(path):
+        seen.append(path)
+        return make_catalog()
+    monkeypatch.setattr(selection, "build_residue_catalog", catalog)
+    restored = decode_frozen_request(resume.read_frozen_request(target))["residue_request"]
+    assert restored.topology == moved.resolve()
+    assert restored.trajectory == trajectory.resolve()
+    assert restored.output_dir == target / "selected_residues"
+    assert restored.topology_fingerprint == (str(moved.resolve()), *fingerprint[1:])
+    expected = dict(payload, output_dir=str(target / "selected_residues"),
+                    topology_fingerprint=[str(moved.resolve()), *fingerprint[1:]])
+    assert copied["request"]["residue_request"] == expected
+    assert resume.selected_residue_request_json(restored) == expected
+    assert seen == [moved.resolve()]
+    assert snapshot(root) == before
+
+
 @pytest.mark.parametrize("case", ["valid", "unpersisted", "stale", "other_lease"])
 def test_created_confirmation_capability(tmp_path, case):
     root, request, _, _ = frozen(tmp_path)
