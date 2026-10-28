@@ -941,7 +941,7 @@ def confirm_resume_state(
     output_dir: str | Path, *, request_digest: str, lease: AnalysisOutputLease,
     proof: ResumeInspection,
 ) -> dict[str, object]:
-    """Publish the cancelled→running edge only after confirmed resume prep."""
+    """Publish a running state only after confirmed resume preparation."""
     if not isinstance(proof, ResumeInspection) or proof.status not in {
         ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
     }:
@@ -953,6 +953,11 @@ def confirm_resume_state(
         capability = _require_confirmation_capability(proof, lease, root, request_digest)
         if not capability.persisted or _canonical_bytes(read_resume_state(root)) != capability.state_bytes:
             raise ValueError("resume proof state is stale or was not persisted")
+        if read_resume_state(root)["state"] == "created":
+            _transition_resume_state(
+                root, "preparing_environment", request_digest=request_digest,
+                lease=lease, confirmation=capability,
+            )
         result = _transition_resume_state(
             root, "running", request_digest=request_digest, lease=lease,
             confirmation=capability,
@@ -1374,7 +1379,9 @@ def _inspect_complete_cache(root, request, records, check_cancel=lambda: None):
     return True
 
 
-def copy_resume_request_as_new(inspection: ResumeInspection, output_dir) -> dict[str, object]:
+def copy_resume_request_as_new(
+    inspection: ResumeInspection, output_dir, *, proposed_relocations=None,
+) -> dict[str, object]:
     """Explicit copy action, never part of inspection; source files stay immutable."""
     if inspection.request is None or inspection.status not in {
         ResumeStatus.COMPLETED, ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
@@ -1384,10 +1391,41 @@ def copy_resume_request_as_new(inspection: ResumeInspection, output_dir) -> dict
     source = Path(inspection.request["output_dir"]).resolve()
     if target == source or target.is_relative_to(source) or any(target.iterdir()):
         raise ValueError("复制为新分析必须选择不同的空输出目录")
+    current = inspect_resume(source, proposed_relocations=proposed_relocations)
+    if (current.status not in {
+        ResumeStatus.COMPLETED, ResumeStatus.RESUMABLE_EXACT,
+        ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+    } or current.request != inspection.request or current.state != inspection.state
+            or current.input_checks != inspection.input_checks
+            or current.checkpoint_evidence != inspection.checkpoint_evidence
+            or current.pending_work != inspection.pending_work):
+        raise ValueError("Source resume evidence changed after preview")
+    relocations = confirmed_resume_relocations(
+        current, proposed_relocations=proposed_relocations,
+    )
     request = json.loads(_canonical_bytes(dict(inspection.request)))
     request["output_dir"] = str(target)
     request["created_at"] = _utc_now()
-    # Only output-owned paths are rebased. Input locations remain unchanged.
+    # Preserve frozen content identities while making verified locations the
+    # new request's original locations, including support input snapshots.
+    replacements = {}
+    for raw in request["inputs"]:
+        key = input_relocation_key(InputIdentity(**raw))
+        if key in relocations:
+            path = relocations[key]
+            replacements[raw["original_path"]] = path
+            replacements[raw["resolved_path"]] = path
+            raw["original_path"] = raw["resolved_path"] = path
+
+    def rebind_inputs(value):
+        if isinstance(value, dict):
+            return {key: rebind_inputs(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [rebind_inputs(item) for item in value]
+        return replacements.get(value, value) if isinstance(value, str) else value
+
+    request["request"]["inputs_snapshot"] = rebind_inputs(request["request"]["inputs_snapshot"])
+    # Only output-owned auxiliary paths are rebased.
     for key in ("residue_request", "big_thesis_request"):
         auxiliary = request["request"].get(key)
         if isinstance(auxiliary, dict):
@@ -1396,8 +1434,24 @@ def copy_resume_request_as_new(inspection: ResumeInspection, output_dir) -> dict
                 if value and Path(value).is_relative_to(source):
                     auxiliary[field] = str(target / Path(value).relative_to(source))
     request["request_digest"] = canonical_request_digest(request)
-    write_frozen_request(target, request)
-    return request
+    with acquire_output_lease(target, None) as lease:
+        # A writer can win between the empty-directory check and acquisition.
+        # Only this fresh lease's own metadata may exist; never remove collisions.
+        allowed = {
+            target / ".analysis_cache", target / ".analysis_cache" / "resume",
+            target / ".analysis_cache" / "resume" / "writer.lock",
+            target / ".analysis_cache" / "resume" / "owner.json",
+        }
+        for path in target.rglob("*"):
+            _no_links(path)
+            if path not in allowed:
+                raise ValueError("Copy target changed during initialization")
+        lease.bind_request_digest(request["request_digest"])
+        write_frozen_request(target, request)
+        write_resume_state(target, initial_resume_state(request), lease=lease)
+        persisted = read_frozen_request(target)
+        read_resume_state(target)
+    return persisted
 
 
 # These adapters are deliberately Qt-free.  They are the durable boundary used
