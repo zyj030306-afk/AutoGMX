@@ -51,6 +51,7 @@ class ResumeStatus(str, Enum):
     RESUMABLE_EXACT = "resumable_exact"
     RESUMABLE_RELOCATED_INPUTS = "resumable_relocated_inputs"
     COMPLETED = "completed"
+    PUBLISHED_RESULTS_AVAILABLE = "published_results_available"
     INPUT_MISSING = "input_missing"
     INPUT_CHANGED = "input_changed"
     SCIENTIFIC_MISMATCH = "scientific_mismatch"
@@ -1175,15 +1176,17 @@ def inspect_resume(output_dir, *, proposed_relocations=None, progress=None, canc
     check_cancel()
     try:
         pending = _reconstruct_preview_plan(request)
-        from workflow.file_identity import file_validation_scope
+        from workflow.file_identity import (
+            current_strong_file_identity, file_validation_scope, strong_file_identity_scope,
+        )
         relocations = {Path(record.resolved_path): check.matched_path
                        for record, check in zip(records, checks, strict=True)
                        if check.status == _INPUT_RELOCATED}
-        with file_validation_scope(check_cancel, lambda path, done, total: progress(
+        with strong_file_identity_scope(current_strong_file_identity()), file_validation_scope(check_cancel, lambda path, done, total: progress(
             f"校验输出证据：{path.name}", 100.0 * done / max(1, total)
         ) if progress else None):
             evidence = _inspect_checkpoint_evidence(root, check_cancel, progress, relocations)
-            completed = _inspect_complete_cache(root, request, records, check_cancel)
+            completed, published_results_available = _inspect_complete_cache(root, request, records, check_cancel)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         return ResumeInspection(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, request, state,
                                 checks, (), (), f"无法验证输出：{exc}；请修复证据或选择新的空输出目录。")
@@ -1191,6 +1194,9 @@ def inspect_resume(output_dir, *, proposed_relocations=None, progress=None, canc
     if completed:
         return ResumeInspection(ResumeStatus.COMPLETED, request, state, checks, (), (),
                                 "完整缓存与产物信任验证通过。只能打开结果、重新运行或复制为新分析。", evidence)
+    if published_results_available:
+        return ResumeInspection(ResumeStatus.PUBLISHED_RESULTS_AVAILABLE, request, state, checks, (), pending,
+                                "已提交的发布结果与冻结请求验证通过；这不代表全部可选分析已完成。可打开结果、重新运行或复制为新分析。", evidence)
     if state["state"] == "completed":
         return ResumeInspection(ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY, request, state,
                                 checks, (), pending, "保存状态为 completed，但完整缓存/产物未通过验证；不能声明完成。", evidence)
@@ -1323,19 +1329,22 @@ def _inspect_complete_cache(root, request, records, check_cancel=lambda: None):
     Auxiliary selected-residue/Big Thesis completeness is not proved by this cache.
     """
     from analysis.standalone import _load_complete_analysis_cache
-    from analysis.legacy_result_adapter import load_snapshot_or_legacy
-    from analysis.result_model import AnalysisStatus
+    from analysis.combined_publication import capture_combined_publication
     values = request["request"]
     cache = root / ".analysis_cache" / "analysis_manifest.json"
     _no_links(cache)
     trust_paths = (root / "manifest/artifact_manifest.json", root / "manifest/run_manifest.json",
-                   root / "results/analysis_results.json", root / "analysis_results.json")
+                   root / "results/analysis_results.json", root / "analysis_results.json",
+                   root / "manifest/publication_transaction.json")
+    publication = None
     if any(path.exists() for path in trust_paths):
-        loaded = load_snapshot_or_legacy(root)
-        if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
-            raise ValueError("产物信任验证失败")
+        # Capture the verified committed generation once, including its immutable
+        # run provenance. A saved completed state is never publication evidence.
+        publication = capture_combined_publication(root)
     if not cache.exists():
-        return False
+        if publication is not None:
+            _validate_published_request_binding(root, request, records, publication.provenance)
+        return False, publication is not None
     for path in root.rglob("*"):
         check_cancel()
         _no_links(path)
@@ -1349,7 +1358,7 @@ def _inspect_complete_cache(root, request, records, check_cancel=lambda: None):
     if Path(summary.get("output_root", "")).resolve() != root:
         raise ValueError("缓存输出根目录不匹配，预览不能迁移缓存")
     if values.get("residue_request") or values.get("big_thesis_request"):
-        return False
+        return False, False
     snapshot = values["inputs_snapshot"]
     cached_inputs = summary.get("inputs", {})
     if not isinstance(cached_inputs, dict):
@@ -1371,12 +1380,44 @@ def _inspect_complete_cache(root, request, records, check_cancel=lambda: None):
     recorded = {(item["role"], item["size"], item["sha256"]) for item in payload["inputs"]}
     if expected != recorded:
         raise ValueError("缓存输入身份与冻结请求不一致")
-    loaded = load_snapshot_or_legacy(root)
-    if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+    if publication is None:
         raise ValueError("产物信任验证失败")
     if _load_complete_analysis_cache(root, manifest["signature"], payload, read_only=True) is None:
         raise ValueError("完整缓存验证失败")
-    return True
+    return True, False
+
+
+def _validate_published_request_binding(root, request, records, provenance):
+    """Bind available standard publication metadata, without proving auxiliaries."""
+    by_role = {item.role: item for item in records if not item.role.startswith("support:")}
+    for role, field in (("topology", "tpr"), ("trajectory", "source_trajectory"),
+                        ("coordinates", "input_structure"), ("energy", "energy"), ("index", "user_index")):
+        expected = by_role.get(role)
+        actual = getattr(provenance, field)
+        if ((expected is None) != (actual is None) or
+                (expected is not None and actual is not None and
+                 (expected.size_bytes, expected.sha256) != (actual.size, actual.sha256))):
+            raise ValueError(f"发布源输入与冻结请求不一致：{role}")
+    # analysis_summary is a registered, hash-verified publication control.
+    summary = json.loads((root / "analysis_summary.json").read_text(encoding="utf-8"))
+    values = request["request"]
+    definition = summary["planned_analysis_definition"]["scientific_options"]
+    if not isinstance(definition, Mapping) or not isinstance(summary["inputs"], Mapping):
+        raise ValueError("发布科学定义或输入结构无效")
+    expected_fields = {
+        "analysis_implementation_generation": request["analysis_generation"],
+        "selected_analyses": values["selection"],
+        "time_window_ns": {"start": values["start_ns"], "end": values["end_ns"]},
+        "heavy_analysis_max_frames": values["max_analysis_frames"],
+        "rmsd_reference_mode": values["rmsd_reference_mode"],
+        "multimer_policy": "aggregate" if values["multimer_mode"] else "monomer",
+    }
+    for key, expected in expected_fields.items():
+        if definition.get(key) != expected:
+            raise ValueError(f"发布科学定义与冻结请求不一致：{key}")
+    for key in ("ligand_resnames", "primary_ligand_resname"):
+        if summary["inputs"].get(key) != values["inputs_snapshot"].get(key):
+            raise ValueError(f"发布配体定义与冻结请求不一致：{key}")
 
 
 def copy_resume_request_as_new(
@@ -1384,7 +1425,8 @@ def copy_resume_request_as_new(
 ) -> dict[str, object]:
     """Explicit copy action, never part of inspection; source files stay immutable."""
     if inspection.request is None or inspection.status not in {
-        ResumeStatus.COMPLETED, ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
+        ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE,
+        ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
     }:
         raise ValueError("只有通过检查的请求可以复制")
     target = _trusted_output_dir(output_dir)
@@ -1393,7 +1435,7 @@ def copy_resume_request_as_new(
         raise ValueError("复制为新分析必须选择不同的空输出目录")
     current = inspect_resume(source, proposed_relocations=proposed_relocations)
     if (current.status not in {
-        ResumeStatus.COMPLETED, ResumeStatus.RESUMABLE_EXACT,
+        ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE, ResumeStatus.RESUMABLE_EXACT,
         ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
     } or current.request != inspection.request or current.state != inspection.state
             or current.input_checks != inspection.input_checks

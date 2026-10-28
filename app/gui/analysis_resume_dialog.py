@@ -24,6 +24,7 @@ STATUS_LABELS = {
     ResumeStatus.LEGACY_RECOVERY_POSSIBLE: "旧版本分析可迁移恢复",
     ResumeStatus.LEGACY_INSUFFICIENT_INFORMATION: "旧版本信息不足，无法安全恢复",
     ResumeStatus.COMPLETED: "分析已经完成",
+    ResumeStatus.PUBLISHED_RESULTS_AVAILABLE: "已发布结果可用",
     ResumeStatus.SCIENTIFIC_MISMATCH: "科学定义不一致，不能续分析",
     ResumeStatus.CORRUPT_RESUME_MANIFEST: "恢复清单无效，不能续分析",
     ResumeStatus.UNTRUSTED_OUTPUT_DIRECTORY: "输出证据不可信，不能续分析",
@@ -166,7 +167,7 @@ class AnalysisResumeDialog(QDialog):
             ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
             ResumeStatus.LEGACY_RECOVERY_POSSIBLE,
         })
-        completed = result.status is ResumeStatus.COMPLETED
+        completed = result.status in {ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE}
         self.confirm_button.setVisible(not completed)
         for button in (self.open_results_button, self.rerun_button, self.copy_button):
             button.setVisible(completed)
@@ -198,7 +199,7 @@ class AnalysisResumeDialog(QDialog):
         self.actionRequested.emit(action, self.inspection, dict(self.proposed_relocations))
 
     def _open_results(self):
-        if self.inspection and self.inspection.status is ResumeStatus.COMPLETED:
+        if self.inspection and self.inspection.status in {ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE}:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir)))
 
     def _copy_as_new(self):
@@ -206,7 +207,9 @@ class AnalysisResumeDialog(QDialog):
         if not target:
             return
         try:
-            request = copy_resume_request_as_new(self.inspection, Path(target))
+            request = copy_resume_request_as_new(
+                self.inspection, Path(target), proposed_relocations=dict(self.proposed_relocations),
+            )
         except (OSError, TypeError, ValueError) as exc:
             QMessageBox.warning(self, "无法复制", str(exc))
             return
