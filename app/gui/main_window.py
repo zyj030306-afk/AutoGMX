@@ -13604,13 +13604,17 @@ class AnalysisPage(QWidget):
         self._analysis_env_continuation_generation += 1
         self._run_after_env_repair = False
         self._repair_after_env_check = False
-        if self._analysis_cancel_requested:
-            self._on_analysis_cancelled("分析请求冻结已安全停止：" + message)
-        else:
-            self._on_failed(message)
-        if self._frozen_single_request is not None and not self._analysis_cancel_requested:
-            self._single_state_terminal("failed")
-        self._analysis_finished()
+        try:
+            # These terminal handlers already guard and report persistence
+            # failures. Repeating the save here can strand an exited producer.
+            if self._analysis_cancel_requested:
+                self._on_analysis_cancelled("分析请求冻结已安全停止：" + message)
+            else:
+                self._on_failed(message)
+        finally:
+            # Saving failure evidence is distinct from finishing our logs and
+            # releasing ownership; the existing native/lease barriers remain.
+            self._analysis_finished()
 
     def _start_frozen_single_analysis(self) -> None:
         request = self._frozen_single_request

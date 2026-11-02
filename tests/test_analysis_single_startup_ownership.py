@@ -3,6 +3,7 @@
 import time
 import threading
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -247,6 +248,79 @@ def test_nested_admission_during_preview_is_ignored(tmp_path, monkeypatch, keep_
 class ForeignEmitter(QObject):
     succeeded = Signal(object)
     finished = Signal()
+
+
+def test_post_freeze_state_save_failure_finalizes_without_rewriting_evidence(
+    tmp_path, monkeypatch, keep_qapplication_alive,
+):
+    app = keep_qapplication_alive
+    page = admission_page(tmp_path, monkeypatch)
+    page._analysis_env_ready = False
+    held = barriers()
+    callbacks, transitions, errors = [], [], []
+    original_transition = gui.transition_resume_state
+    original_hook = sys.excepthook
+
+    def record_exception(*args):
+        errors.append(args[1])
+        original_hook(*args)  # preserve the original Qt callback diagnostic
+
+    def denied_transition(*args, **kwargs):
+        transitions.append((args, kwargs))
+        raise PermissionError('persistent post-freeze state save denied')
+
+    monkeypatch.setattr(sys, 'excepthook', record_exception)
+    monkeypatch.setattr(gui, 'transition_resume_state', denied_transition)
+    monkeypatch.setattr(gui, 'AnalysisResumeIOWorker', lambda *a, **k: HeldFreezeWorker(*a, **k, barriers=held))
+    monkeypatch.setattr(page, '_start_analysis_environment_process', lambda **k: callbacks.append('environment'))
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker', lambda *a, **k: callbacks.append('science'))
+    thread = None
+    try:
+        page._run()
+        task = page._single_freeze_task
+        thread, worker = task.thread, task.worker
+        held.entry.set()
+        wait_until(app, lambda: held.terminal.is_set() and task.result is not None)
+        root = task.run.root
+        before = {name: (root / name).read_bytes() for name in ('request.json', 'state.json')}
+        assert json.loads(before['state.json'])['state'] == 'created'
+        assert transitions == [] and not task.native_exit.is_set()
+        held.exit.set()
+        wait_until(app, lambda: task.native_exit.is_set() and (errors or not page.has_active_work()))
+        assert not errors, 'state persistence failure escaped the Qt callback'
+        assert callbacks == []
+        assert task.disposed and not isValid(worker)
+        assert task.run.worker_finished and not task.run.producer_threads
+        assert task.run.finish_requested and task.run.presentation_finished and task.run.cleanup_started
+        assert task.run.tail is None and page._single_freeze_task is None
+        assert page._analysis_output_lease is None
+        assert page.run_button.isEnabled() and page.start_ns.isEnabled()
+        assert '失败状态无法保存' in page.log.toPlainText()
+        assert 'persistent post-freeze state save denied' in page.log.toPlainText()
+        assert '失败状态无法保存' in page._analysis_failure_log.read_text(encoding='utf-8')
+        assert {name: (root / name).read_bytes() for name in before} == before
+        assert len(transitions) == 2  # preparing_environment and guarded failed-save attempt
+        log_before = (root / 'logs' / 'analysis_live.log').read_bytes()
+        page._on_single_freeze_failed('duplicate failure')
+        page._on_single_freeze_failed('duplicate failure again')
+        assert len(transitions) == 2 and not errors and callbacks == []
+        assert (root / 'logs' / 'analysis_live.log').read_bytes() == log_before
+        digest = json.loads(before['request.json'])['request_digest']
+        with resume.acquire_output_lease(root, digest):
+            pass
+        assert {name: (root / name).read_bytes() for name in before} == before
+        monkeypatch.setattr(gui, 'transition_resume_state', original_transition)
+        page._analysis_env_ready = True
+        page.output.setText(str(tmp_path / 'fresh-retry'))
+        explicit_retry(page, monkeypatch, app)
+        assert {name: (root / name).read_bytes() for name in before} == before
+    finally:
+        held.entry.set()
+        held.exit.set()
+        if thread is not None and isValid(thread):
+            wait_until(app, lambda: not thread.isRunning())
+        page.deleteLater()
+        app.processEvents()
 
 
 @pytest.mark.parametrize('cancel', [False, True])
