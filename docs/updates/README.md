@@ -2,9 +2,9 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 2026-11-02 恢复／重跑／复制后台准备（未发行，Task 3 源码完成、待独立复审）
+## 2026-11-02 恢复／重跑／复制后台准备（未发行，源码及独立整合审查通过）
 
-[批准设计](2026-11-02-analysis-resume-preparation-design.md) · [实施计划与恢复检查点](2026-11-02-analysis-resume-preparation-plan.md) · [Task 3 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/task-3-report.md)。Task 1/2 已独立审查通过；本条记录不预先声明 Task 3 或最终整合审查通过。恢复、原参数新目录重跑及独立复制对话框使用后台准备；真实 Qt 350ms 事件屏障分别覆盖重新验证、严格残基目录解码、重跑源验证和复制，断言非 GUI 线程及至少五次心跳，不宣称真实大型轨迹性能基准。
+[批准设计](2026-11-02-analysis-resume-preparation-design.md) · [实施计划与恢复检查点](2026-11-02-analysis-resume-preparation-plan.md) · [Task 3 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/task-3-report.md)。三项任务独立审查均为规格 PASS／质量 APPROVED；最终整合审查范围 `e74e655..ca15e2a` 为 APPROVE／规格 PASS／质量 APPROVED，无 Critical／Important，仅保留非阻断的合成夹具诊断噪声。审查原文已返回本次会话，但自动审批服务因 `continuation_history_incomplete` 未执行最终 D: 报告保存，报告落盘仍待服务恢复；不宣称该文件已存在。恢复、原参数新目录重跑及独立复制对话框使用后台准备；真实 Qt 350ms 事件屏障分别覆盖重新验证、严格残基目录解码、重跑源验证和复制，断言非 GUI 线程及至少五次心跳，不宣称真实大型轨迹性能基准。
 
 顺序为后台持租约完整验证／解码 → GUI 用同一验证数据装配原科学对象和冻结控件 → 后台再次验证、持久化确认、清除 stop、提交 running → 当前结果和准备生产者退出均到达 → 一次性租约交接 → 挂接日志并启动同一对象。准备前段取消保留原 stop；清除 stop 后、confirm 前取消保留 created 与已写入 resume_count，不能抹除历史或制造非法 created→cancelled；已提交后取消恢复 stop 和合法 cancelled。关闭对话框等待准备收尾，复制成功等待生产者退出及租约释放，不启动科学命令。
 
