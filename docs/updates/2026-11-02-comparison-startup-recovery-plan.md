@@ -136,6 +136,8 @@ Implementation and implementer self-review complete; independent task spec/quali
 
 Full report: `D:/autogmx/tmp/sdd/2026-11-02-comparison-startup-recovery/task-1-report.md`. Checkboxes above remain the task contract; this checkpoint records implementation evidence, not independent review approval.
 
+Task review found one Important issue: ordinary denied close invalidated failed-start ownership and bypassed recovery; the native test masked this with private-state repairs. Fix round 1 preserves the failed-start owner/request when close is refused, leaving normal close/clear/destroy invalidation unchanged. Removed all three test repairs; real denied-close → native exit → explicit retry now passes for both task kinds. Only affected native cases and existing close/clear/destroy invalidation nodes ran: `comparison-startup-close-fix-20261102-01`, **16 passed / 7.66s / exit0**. Scoped independent re-review remains pending; this does not replace the original review or claim whole-suite revalidation.
+
 Controller records BASE before dispatch, writes exact BASE..HEAD diff package to D:, dispatches independent task review (spec PASS and quality APPROVED both required), then strongest-available-model whole-phase integration review. Use skill fix-loop if findings occur, without pausing for approval already provided. Final report D:/autogmx/reports/AutoGMX-comparison-startup-recovery-20261102.md. Preserve D: ledger/workspace instead of deleting historical evidence. Reports are source verification, not native/scientific/remote acceptance; no release/version change.
 
 ## Plan self-review

@@ -15440,6 +15440,17 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Runtime 安装仍在进行",
                                     "项目可以编辑保存；为避免破坏安装环境，请等待安装结束后关闭软件。")
             return
+        comparison_startup = self.analysis_page._comparison_startup
+        if (comparison_startup is not None and comparison_startup.failure is not None
+                and self.analysis_page._comparison_thread is comparison_startup.thread):
+            # This close is refused, not a committed page shutdown. Preserve the
+            # failed-start owner and publication so actual exit can restore retry.
+            self.analysis_page._cancel_comparison("窗口关闭")
+            event.ignore()
+            self.statusBar().showMessage("比较启动失败正在安全收尾，请等待线程退出后再关闭。")
+            QMessageBox.warning(self, "比较任务仍在收尾",
+                                "请等待比较线程安全退出；原报告和重试请求将保持可用。")
+            return
         if (
             self.analysis_page._comparison_thread is not None
             or self.analysis_page._pending_comparison_request is not None

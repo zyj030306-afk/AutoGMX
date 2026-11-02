@@ -257,10 +257,13 @@ def test_native_start_then_raise_retains_until_exit(context, monkeypatch, kind, 
         gui.MainWindow.closeEvent(window, event)
         assert not event.isAccepted()
         assert warnings
-        # Close invalidates the page intentionally; isolate that guard from retry.
-        page._closing = False
-        page._comparison_generation = generation
-        page._pending_comparison_request = ctx.request
+        # A refused close leaves the visible page's startup recovery intact;
+        # no test-side repair before actual exit and the explicit retry below.
+        assert not page._closing
+        assert page._comparison_generation == generation
+        assert page._pending_comparison_request is ctx.request
+        assert page._comparison_thread is thread
+        assert not page.run_button.isEnabled()
     ctx.release.set()
     spin_until(lambda: not page.has_active_work())
     assert_recovered(ctx, kind)

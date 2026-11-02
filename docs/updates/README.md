@@ -8,6 +8,8 @@
 
 维护 RED：20 failed / 60.98s / exit1，其中14项有效启动恢复失败，另6项为原生测试夹具 Slot 分派超时（不作为 after-start 生产缺陷证据）；修正夹具后 focused GREEN 为20 passed / 7.56s，扩展不确定状态／逆序回调后24 passed / 7.58s。唯一指定覆盖 `comparison-startup-covering-20261102-01` 为79 passed / 149.78s / exit0（执行门补强之前）；补强执行门后仅运行受影响新文件及3个现有直接 worker／无科学重算节点，`comparison-startup-gate-20261102-01` 为31 passed / 14.08s / exit0。保留 netCDF4 可选依赖 WARNING 与5条合成 TPR 的 CRITICAL 原始日志；无原生崩溃或中断。独立任务规格／质量审查及最终整合审查仍待控制代理执行；不宣称真实 MD、权限根因、跨平台或生产接受，不重跑已完成恢复阶段。
 
+独立任务审查发现拒绝关闭窗口会使启动失败任务失去恢复身份，测试还手动修复了该状态。第1轮修正仅在失败启动仍持有生产者时拒绝关闭且保留请求／身份；去除测试私有状态修复。`comparison-startup-close-fix-20261102-01` 的真实线程恢复与原有关闭／清空／销毁失效节点 **16 passed / 7.66s / exit0**；独立定向复审及最终审查待完成。
+
 ## 2026-11-02 恢复／重跑／复制后台准备（未发行，源码及独立整合审查通过）
 
 [批准设计](2026-11-02-analysis-resume-preparation-design.md) · [实施计划与恢复检查点](2026-11-02-analysis-resume-preparation-plan.md) · [Task 3 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/task-3-report.md) · [最终整合审查](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/phase-review.md) · [阶段总结](D:/autogmx/reports/AutoGMX-analysis-resume-preparation-20261102.md)。三项任务独立审查均为规格 PASS／质量 APPROVED；最终整合审查范围 `e74e655..ca15e2a` 为 APPROVE／规格 PASS／质量 APPROVED，无 Critical／Important，仅保留非阻断的合成夹具诊断噪声。此前审批服务会话错误导致的报告保存中断现已完成补存，逐字回读校验通过；本次未重跑测试。恢复、原参数新目录重跑及独立复制对话框使用后台准备；真实 Qt 350ms 事件屏障分别覆盖重新验证、严格残基目录解码、重跑源验证和复制，断言非 GUI 线程及至少五次心跳，不宣称真实大型轨迹性能基准。
