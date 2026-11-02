@@ -190,6 +190,7 @@ class AnalysisResumeIOWorker(QObject):
         proposed_relocations: Mapping[str, Path] | None = None,
         cancel_event: threading.Event | None = None,
         identity_registry: StrongFileIdentityRegistry | None = None,
+        execution_gate: threading.Event | None = None,
     ) -> None:
         super().__init__()
         if operation not in {"freeze", "inspect"}:
@@ -202,6 +203,7 @@ class AnalysisResumeIOWorker(QObject):
         self.proposed_relocations = proposed_relocations
         self.cancel_event = cancel_event or threading.Event()
         self.identity_registry = identity_registry if identity_registry is not None else StrongFileIdentityRegistry()
+        self.execution_gate = execution_gate
 
     def report_progress(self, message: str, percent: float) -> None:
         self.progress.emit(str(message), float(percent))
@@ -273,6 +275,12 @@ class AnalysisResumeIOWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
+            if self.operation == "freeze" and self.execution_gate is not None:
+                while not self.execution_gate.wait(0.05):
+                    if self.cancel_event.is_set():
+                        raise ResumeCancelled("输入冻结在启动放行前已取消")
+                if self.cancel_event.is_set():
+                    raise ResumeCancelled("输入冻结在启动放行前已取消")
             with strong_file_identity_scope(self.identity_registry):
                 if self.operation == "inspect":
                     result = inspect_resume(

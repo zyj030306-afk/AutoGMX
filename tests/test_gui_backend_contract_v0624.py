@@ -768,9 +768,11 @@ def test_standalone_reference_mode_is_frozen_for_batch_worker(
 
 @pytest.mark.parametrize("mode", ("first_analyzed_frame", "tpr"))
 def test_standalone_reference_mode_reaches_single_worker(
-    tmp_path: Path, monkeypatch, mode: str,
+    tmp_path: Path, monkeypatch, mode: str, keep_qapplication_alive,
 ) -> None:
     from app.gui import main_window
+    from analysis import standalone
+    from test_analysis_persistent_resume_v0627 import _page, _ScientificProbe, _wait_until
 
     page = make_analysis_page(monkeypatch)
     try:
@@ -782,23 +784,22 @@ def test_standalone_reference_mode_reaches_single_worker(
             ("TPR 参考结构", "tpr"),
         ]
         page._analysis_env_ready = True
-        page._inputs = SimpleNamespace(
-            runnable=lambda: (True, []),
-            topology=tmp_path / "md.tpr",
-            trajectory=tmp_path / "md.xtc",
-        )
+        page._inputs = _page(tmp_path)._inputs
         page._paths = [tmp_path]
         page.output.setText(str(tmp_path / "analysis_standalone"))
         page._checks["rmsd"].setChecked(True)
         page.rmsd_reference_mode.setCurrentIndex(
             page.rmsd_reference_mode.findData(mode)
         )
-        _FakeThread.instances = []
-        _FakeWorker.instances = []
-        monkeypatch.setattr(main_window, "QThread", _FakeThread)
-        monkeypatch.setattr(main_window, "StandaloneAnalysisWorker", _FakeWorker)
+        captured = []
+        monkeypatch.setattr(standalone, 'choose_analysis_sampling',
+                            lambda *a, **k: {'selected_interval_frames': 100})
+        monkeypatch.setattr(main_window, "StandaloneAnalysisWorker",
+                            lambda *a, **k: _ScientificProbe(lambda: captured.append(k)))
         page._run()
-        assert _FakeWorker.instances[0].kwargs["rmsd_reference_mode"] == mode
+        _wait_until(keep_qapplication_alive, lambda: bool(captured) and not page.has_active_work())
+        assert len(captured) == 1
+        assert captured[0]["rmsd_reference_mode"] == mode
     finally:
         page._analysis_log_timer.stop()
         page._analysis_eta_timer.stop()

@@ -7969,6 +7969,69 @@ def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
             run.owned_lease = None
 
 
+class SingleFreezeTask(QObject):
+    """GUI relay for exactly one first-freeze producer, not a success/exit alias."""
+
+    def __init__(self, page, run):
+        super().__init__(page)
+        self.page = page
+        self.run = run
+        self.token = run.token
+        self.thread = None
+        self.worker = None
+        self.cancel_event = threading.Event()
+        self.execution_gate = threading.Event()
+        self.native_exit = threading.Event()
+        self.failure = None
+        self.result = None
+        self.terminal_received = False
+        self.admitted = False
+        self.disposed = False
+        self.continuation_taken = False
+
+    def current(self):
+        page = self.page
+        return (not self.disposed and page._single_freeze_task is self
+                and page._analysis_log_run is self.run and self.run.token == self.token
+                and page._analysis_resume_io_thread is self.thread
+                and page._analysis_resume_io_worker is self.worker)
+
+    def from_worker(self):
+        if not self.current():
+            return False
+        sender = self.sender()
+        return (sender is self.worker
+                and sender.property("autogmxAnalysisLogToken") == self.token
+                and self.thread.property("autogmxAnalysisLogToken") == self.token)
+
+    @Slot(str, float)
+    def progress(self, message, percent):
+        if self.from_worker() and self.admitted and self.failure is None:
+            self.page._on_progress(message, percent)
+
+    @Slot(object)
+    def succeeded(self, request):
+        if not self.from_worker() or not self.admitted or self.failure is not None or self.terminal_received:
+            return
+        self.terminal_received = True
+        if not isinstance(request, dict) or request.get("output_dir") != str(self.run.root) or not isinstance(request.get("request_digest"), str):
+            self.page._fail_single_freeze(self, "冻结请求格式或归属无效。")
+            return
+        self.result = request
+
+    @Slot(str)
+    def failed(self, message):
+        if not self.from_worker() or self.failure is not None or self.terminal_received:
+            return
+        self.terminal_received = True
+        self.page._fail_single_freeze(self, message)
+
+    @Slot()
+    def exited(self):
+        if self.current() and self.native_exit.is_set():
+            self.page._single_freeze_finished(self)
+
+
 class AnalysisPage(QWidget):
     """Standalone analysis: import external TPR/XTC/TRR/EDR and analyze without simulating."""
 
@@ -7993,6 +8056,9 @@ class AnalysisPage(QWidget):
         self._analysis_resume_io_worker: AnalysisResumeIOWorker | None = None
         self._analysis_resume_cancel_event = None
         self._analysis_output_lease = None
+        self._single_freeze_task = None
+        self._single_admission_pending = False
+        self._single_control_states = None
         self._frozen_single_request: dict[str, object] | None = None
         self._single_freeze_snapshot: dict[str, object] | None = None
         self._analysis_env_continuation_generation = 0
@@ -11203,11 +11269,20 @@ class AnalysisPage(QWidget):
         if resume_requested and self._frozen_single_request is not None:
             self._on_single_freeze_failed("分析环境准备失败：" + detail)
 
-    def _begin_analysis_log_run(self, output_dir: Path) -> int:
+    def _begin_analysis_log_run(self, output_dir: Path, *, owned_lease=None) -> int:
         old = self._analysis_log_run
         if old is not None:
             if old.owned_lease is not None or old.terminal_pending or old.completion_job is not None or (not old.cleanup_started and (old.finish_requested or self._thread is not None)):
                 raise RuntimeError("previous analysis log run still owns work")
+        # Bind first-new-run ownership before timer/log setup can fail. Other
+        # callers retain their existing explicit lease-binding workflow.
+        self._analysis_log_token += 1
+        token = self._analysis_log_token
+        run = AnalysisLogRun(token, Path(output_dir), owned_lease=owned_lease)
+        self._analysis_log_run = run
+        run.destroyed_callback = lambda _object=None, owned_run=run: _release_destroyed_analysis_log_run(owned_run)
+        self.destroyed.connect(run.destroyed_callback)
+        if old is not None:
             if old.destroyed_callback is not None:
                 self.destroyed.disconnect(old.destroyed_callback)
                 old.destroyed_callback = None
@@ -11219,12 +11294,6 @@ class AnalysisPage(QWidget):
         except (RuntimeError, TypeError):
             pass
         previous.deleteLater()
-        self._analysis_log_token += 1
-        token = self._analysis_log_token
-        run = AnalysisLogRun(token, Path(output_dir))
-        self._analysis_log_run = run
-        run.destroyed_callback = lambda _object=None, owned_run=run: _release_destroyed_analysis_log_run(owned_run)
-        self.destroyed.connect(run.destroyed_callback)
         self._analysis_session_log = None
         timer = QTimer(self)
         timer.setSingleShot(True)
@@ -13173,6 +13242,16 @@ class AnalysisPage(QWidget):
                 dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
+        if (self.has_active_work() or self._analysis_output_lease is not None
+                or (self._analysis_log_run is not None and self._analysis_log_run.owned_lease is not None)):
+            return
+        self._single_admission_pending = True
+        try:
+            self._run_admitted()
+        finally:
+            self._single_admission_pending = False
+
+    def _run_admitted(self) -> None:
         if self._comparison_thread is not None:
             return
         if self._preparation_active():
@@ -13322,9 +13401,35 @@ class AnalysisPage(QWidget):
                 ) != QMessageBox.Yes:
                     return
 
+        self._frozen_selection = tuple(selection)
+        self._frozen_residue_request = residue_request
+        self._frozen_big_thesis_request = big_thesis_request
+        self._frozen_big_thesis_only = big_thesis_only
+        try:
+            snapshot = build_single_analysis_request(self)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            lease = acquire_output_lease(output_dir, None)
+        except Exception as exc:
+            # No log run is ours yet. Do not call any target-writing handler.
+            self.stage_label.setText("分析无法启动；输出目录未取得占用，可重试")
+            QMessageBox.warning(self, "分析无法启动", str(exc))
+            return
+        self._analysis_output_lease = lease
+        self._output_dir = output_dir
+        try:
+            token = self._begin_analysis_log_run(output_dir, owned_lease=lease)
+            self._initialize_single_freeze(snapshot, output_dir, checked_flags, token)
+        except Exception as exc:
+            task = self._single_freeze_task
+            if task is not None:
+                self._fail_single_freeze(task, str(exc))
+            else:
+                # A log/UI setup error still owns its acquired lease.
+                self._on_single_freeze_failed(str(exc))
+
+    def _initialize_single_freeze(self, snapshot, output_dir, checked_flags, token):
         self._analysis_cancel_requested = False
         self.log.clear()
-        token = self._begin_analysis_log_run(output_dir)
         self._prepare_analysis_session_log(output_dir, checked_flags)
         self._append_analysis_log(f"输出目录：{output_dir}")
         frame_cap = self.max_analysis_frames.value()
@@ -13372,78 +13477,102 @@ class AnalysisPage(QWidget):
         self._analysis_worker_has_started = False
         self._arm_analysis_log_timer(token, 1000)
 
-        self._frozen_selection = tuple(selection)
-        self._frozen_residue_request = residue_request
-        self._frozen_big_thesis_request = big_thesis_request
-        self._frozen_big_thesis_only = big_thesis_only
-        self._analysis_env_continuation_generation += 1
-        try:
-            snapshot = build_single_analysis_request(self)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            lease = acquire_output_lease(output_dir, None)
-        except Exception as exc:
-            self._on_failed(str(exc))
-            self._analysis_finished()
-            return
-        self._analysis_output_lease = lease
-        self._analysis_log_run.owned_lease = lease
         self._single_freeze_snapshot = snapshot
-        self._analysis_resume_cancel_event = threading.Event()
-        thread = QThread(self)
-        thread.setProperty("autogmxAnalysisLogToken", token)
-        worker = AnalysisResumeIOWorker(
-            "freeze", snapshot, output_dir, lease=lease,
-            cancel_event=self._analysis_resume_cancel_event,
-        )
-        if hasattr(worker, "setProperty"):
-            worker.setProperty("autogmxAnalysisLogToken", token)
-        self._analysis_identity_registry = worker.identity_registry
-        try:
-            worker.moveToThread(thread)
-        except TypeError:
-            # Keep existing lightweight GUI tests (which replace QThread with
-            # a signal-only fake) on their legacy worker seam. Real Qt threads
-            # always take the freeze boundary above.
-            lease.close()
-            self._analysis_output_lease = None
-            self._analysis_log_run.owned_lease = None
-            worker = StandaloneAnalysisWorker(
-                self._inputs, output_dir, selection, start_ns, end_ns,
-                self._default_gmx(), str(self.report_language.currentData() or "zh"),
-                self.animation_max_frames.value(), self.animation_fps.value(),
-                self.max_analysis_frames.value(), self.analysis_cpu_threads.value(),
-                self.generate_complex_only.isChecked(),
-                rmsd_reference_mode=rmsd_reference_mode,
-                residue_request=residue_request, big_thesis_request=big_thesis_request,
-                big_thesis_only=big_thesis_only,
-                multimer_mode=self.multimer_mode.isChecked(),
-            )
-            worker.moveToThread(thread)
-            thread.started.connect(worker.run)
-            worker.finished.connect(thread.quit)
-            worker.failed.connect(thread.quit)
-            worker.cancelled.connect(thread.quit)
-            self._analysis_worker = worker
-            self._thread = thread
-            if isinstance(thread, QThread):
-                self._track_analysis_log_producer(thread, token)
-            thread.start()
-            return
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(self._on_single_request_frozen)
-        worker.failed.connect(self._on_single_freeze_failed)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._single_freeze_finished)
-        self._track_analysis_log_producer(thread, token)
+        self._set_resume_scientific_controls_locked(True)
+        self._analysis_env_continuation_generation += 1
+        task = SingleFreezeTask(self, self._analysis_log_run)
+        self._single_freeze_task = task
+        self._analysis_resume_cancel_event = task.cancel_event
+        thread = task.thread = QThread(self)
         self._analysis_resume_io_thread = thread
+        thread.setProperty("autogmxAnalysisLogToken", token)
+        # Immutable producer-to-Event binding: QObject.sender() is not a
+        # cross-thread DirectConnection identity contract. Only this concrete
+        # thread can publish this native barrier; queued GUI exits cannot.
+        thread.finished.connect(task.native_exit.set, Qt.DirectConnection)
+        thread.finished.connect(task.exited)
+        worker = task.worker = AnalysisResumeIOWorker(
+            "freeze", snapshot, output_dir, lease=self._analysis_output_lease,
+            cancel_event=task.cancel_event, execution_gate=task.execution_gate,
+        )
         self._analysis_resume_io_worker = worker
+        worker.setProperty("autogmxAnalysisLogToken", token)
+        self._analysis_identity_registry = worker.identity_registry
+        if worker.moveToThread(thread) is False:
+            raise RuntimeError("freeze worker could not move to its thread")
+        thread.started.connect(worker.run)
+        worker.progress.connect(task.progress)
+        worker.succeeded.connect(task.succeeded)
+        worker.failed.connect(task.failed)
+        # quit is thread safe; do not depend on GUI event dispatch for exit.
+        worker.finished.connect(thread.quit, Qt.DirectConnection)
+        # Keep the sender alive until its queued outcome and native-exit
+        # messages have been consumed by this exact task.
+        self._analysis_log_run.producer_threads.add(thread)
+        self._analysis_log_run.worker_finished = False
         thread.start()
+        if not thread.isRunning() or thread.isFinished() or task.native_exit.is_set():
+            raise RuntimeError("freeze thread did not enter a live native start")
+        task.admitted = True
+        task.execution_gate.set()
+
+    def _fail_single_freeze(self, task, message):
+        if not task.current() or task.failure is not None:
+            return
+        task.failure = str(message)
+        task.cancel_event.set()
+        task.execution_gate.set()
+        # Unobservable is not unstarted; a native exit relay must settle it.
+        try:
+            never_started = task.thread is None or (
+                not task.thread.isRunning() and not task.thread.isFinished()
+                and not task.native_exit.is_set())
+        except Exception:
+            never_started = False
+        if not never_started and task.thread is not None:
+            task.run.producer_threads.add(task.thread)
+            task.run.worker_finished = False
+        self._on_single_freeze_failed(task.failure)
+        if never_started:
+            self._single_freeze_finished(task, never_started=True)
+
+    def _single_freeze_finished(self, task, *, never_started=False) -> None:
+        if not task.current() or not (never_started or task.native_exit.is_set()):
+            return
+        from shiboken6 import delete, isValid
+        if task.worker is not None and isValid(task.worker):
+            delete(task.worker)
+        task.run.producer_threads.discard(task.thread)
+        task.run.worker_finished = not task.run.producer_threads
+        if task.thread is not None:
+            if never_started:
+                delete(task.thread)
+            else:
+                task.thread.deleteLater()
+        self._analysis_resume_io_thread = None
+        self._analysis_resume_io_worker = None
+        self._analysis_resume_cancel_event = None
+        self._single_freeze_task = None
+        task.disposed = True
+        try:
+            if task.failure is None:
+                if task.result is None:
+                    self._on_single_freeze_failed("输入冻结线程退出但未返回有效请求。")
+                else:
+                    self._on_single_request_frozen(task.result, task)
+        except Exception as exc:
+            self._on_single_freeze_failed(str(exc))
+        self._finalize_analysis_log_run(task.token)
+        task.deleteLater()
 
     @Slot(object)
-    def _on_single_request_frozen(self, request: object) -> None:
+    def _on_single_request_frozen(self, request: object, task=None) -> None:
+        if (task is None or not task.disposed or task.failure is not None
+                or task.run is not self._analysis_log_run or task.token != task.run.token
+                or task.result is not request or task.run.finish_requested
+                or task.continuation_taken):
+            return
+        task.continuation_taken = True
         if not isinstance(request, dict):
             self._on_single_freeze_failed("冻结请求格式无效。")
             return
@@ -13482,11 +13611,6 @@ class AnalysisPage(QWidget):
         if self._frozen_single_request is not None and not self._analysis_cancel_requested:
             self._single_state_terminal("failed")
         self._analysis_finished()
-
-    def _single_freeze_finished(self) -> None:
-        self._analysis_resume_io_thread = None
-        self._analysis_resume_io_worker = None
-        self._analysis_resume_cancel_event = None
 
     def _start_frozen_single_analysis(self) -> None:
         request = self._frozen_single_request
@@ -14396,6 +14520,8 @@ class AnalysisPage(QWidget):
         run = self._analysis_log_run
         if run is None or run.token != token or run.cleanup_started:
             return
+        if self._single_freeze_task is not None:
+            return
         if run.launch_recovery is not None:
             if run.finish_requested and run.presentation_finished and run.worker_finished and not run.terminal_pending:
                 recovery = run.launch_recovery
@@ -14427,7 +14553,6 @@ class AnalysisPage(QWidget):
         self._thread = None
         self._update_manual_comparison_button()
         self._analysis_worker = None
-        self._set_resume_scientific_controls_locked(False)
         self._analysis_worker_has_started = False
         self._update_vmd_buttons()
         self._analysis_eta_timer.stop()
@@ -14453,6 +14578,7 @@ class AnalysisPage(QWidget):
         if run.destroyed_callback is not None:
             self.destroyed.disconnect(run.destroyed_callback)
             run.destroyed_callback = None
+        self._set_resume_scientific_controls_locked(False)
         if batch_active:
             self._active_batch_job = None
             self._update_batch_report_buttons()
@@ -14476,11 +14602,20 @@ class AnalysisPage(QWidget):
             "rmsd_reference_mode", "residue_focus_panel",
             "analysis_checks_group", "output", "dataset_panel", "clear_files_button",
         )
+        if locked and self._single_freeze_snapshot is not None and self._single_control_states is None:
+            self._single_control_states = {
+                name: getattr(self, name).isEnabled()
+                for name in names if getattr(self, name, None) is not None
+            }
         for name in names:
             control = getattr(self, name, None)
             setter = getattr(control, "setEnabled", None)
             if callable(setter):
                 setter(not locked)
+        if not locked and self._single_control_states is not None:
+            for name, enabled in self._single_control_states.items():
+                getattr(self, name).setEnabled(enabled)
+            self._single_control_states = None
 
     def _restore_frozen_request_controls(
         self, request: Mapping[str, object], *, verified_residue=None,
@@ -14792,6 +14927,8 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or self._single_admission_pending
+            or self._single_freeze_task is not None
             or self._preparation_active()
             or self._completion_validation_job is not None
             or (self._analysis_log_run is not None and self._analysis_log_run.finish_requested
@@ -15484,6 +15621,8 @@ class MainWindow(QMainWindow):
             )
             return
         if self.analysis_page.has_active_work():
+            if self.analysis_page._single_freeze_task is not None:
+                self.analysis_page._stop_analysis()
             if self.analysis_page._comparison_thread is not None:
                 self.analysis_page._cancel_comparison("窗口关闭", invalidate=True)
             event.ignore()

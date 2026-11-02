@@ -118,6 +118,33 @@ Use incremented suffix only if directory already exists. This is the task’s co
 
 ## Review and closure
 
+### Task 1 implementation checkpoint — 2026-11-02, pending independent review
+
+Implementation and self-review complete against BASE `c3ad16d5aad1ef18fcc0c020aaf9a572f57b41d8`; local implementation commit is identified in the D: task report. Steps 1–5 and 7 implemented. Step 6 executed with the deviation below; independent spec/quality and whole-phase review remain required, not implicitly passed by this checkpoint.
+
+All run names below are under `D:/autogmx/tests/` and use the stock wrapper, sequentially with no source edits during active tests. Each has preserved `console.log`, `pytest.log`, `results.xml`, and `run.json`; shell/native codes are listed separately in the full report (equal for these maintained runs).
+
+| Run | Result | pytest seconds | shell/native |
+| --- | --- | --- | --- |
+| single-startup-red-20261102-01 | 8 failed | 25.58 | 1/1 |
+| single-startup-red-20261102-02 | 1 failed | 10.92 | 1/1 |
+| single-startup-green-20261102-01 | 8 failed | 16.27 | 1/1 |
+| single-startup-green-20261102-02 | 10 passed, 4 failed | 43.70 | 1/1 |
+| single-startup-green-20261102-03 | 4 passed | 11.41 | 0/0 |
+| single-startup-green-20261102-04 | 21 passed | 19.98 | 0/0 |
+| single-startup-green-20261102-05 | 23 passed | 19.70 | 0/0 |
+| single-startup-green-20261102-06 | 2 failed | 21.34 | 1/1 |
+| single-startup-covering-20261102-01 | 25 failed, 34 passed, 2 warnings | 218.96 | 1/1 |
+| single-startup-amended-20261102-01 | 27 passed, 2 warnings | 24.81 | 0/0 |
+
+RED-01 contention fixture failed reading Windows' locked `writer.lock`; only the fixture was amended, and RED-02 then demonstrated overwritten live-log bytes plus an unauthorized failure log before production changes. GREEN-01 corrected fresh-directory initialization and retry semantics. GREEN-02's four native-entry fixture timeouts are not native-start-after evidence; independent module-level QObject Slot composition with exact `QThread.currentThread()` assertions replaced the inherited Qt Slot fixture, verified in GREEN-03 and later.
+
+Execution mistake: the implementer batched waiting for GREEN-06 with starting the sole covering run before reading GREEN-06's failure. The added direct-slot `self.sender()` check failed to observe native exit. GREEN-05 predates that faulty delta and is not final-code evidence. The sole covering ran to completion unchanged, was preserved, and was not repeated. The approved minimal correction binds the concrete thread's `finished` directly to its task's Event.set; GUI cleanup still requires the exact current task/run/token/thread/worker and the native Event. Foreign GUI completion messages cannot set that Event or release a live producer. Final amended scope is the new 23 cases plus two normal freeze/environment/science cases and two single-reference cases. It is not a repository-wide or all-final-covering GREEN claim.
+
+The contention test now uses the existing frozen digest and asserts `ACTIVE_OUTPUT_LOCK` while the holder lives, then reacquires with that digest after release. Earlier `None` rejection alone was not proof of exclusion. An explicit new analysis retry uses a fresh directory because existing frozen-request directories correctly reject unbound leases; pre-publication startup failures retry their original directory without deleting evidence.
+
+All maintained runs have zero JUnit errors/skips. Covering diagnostics include 18 synthetic-TPR CRITICAL log records, one netCDF4 WARNING record, and two pytest XTCReader `_xdr` destructor warnings; amended has one netCDF4 WARNING and two identical-category XTCReader warnings, unsuppressed. Historical audit's native `-1073741819` remains unexplained and was not rerun. No scientific algorithm/schema/hash changes, real GROMACS/UU/large-data/Linux/HPC acceptance, push, package, or version bump. Original four untracked entries preserved. Full report: `D:/autogmx/tmp/sdd/2026-11-02-single-analysis-startup-ownership/task-1-report.md`.
+
 Controller records Task1 BASE before dispatch and generates exact BASE..HEAD diff to D:. Independent task review must return spec PASS and quality APPROVED, followed by one strongest-model whole-phase review after any scoped task fixes. Preserve initial failures, findings and fixes. Final summary `D:/autogmx/reports/AutoGMX-single-startup-ownership-20261102.md`; tracked docs record source-only approval and real/native/scientific limitations. Keep the D: workspace and historical evidence per user policy. No push/package/version change.
 
 ## Plan self-review
