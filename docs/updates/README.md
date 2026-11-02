@@ -2,6 +2,10 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-11-02 首次单分析日志归属／冻结启动（审计完成，设计待批准）
+
+[设计](2026-11-02-single-analysis-startup-ownership-design.md) · [本机诊断报告](D:/autogmx/reports/AutoGMX-single-startup-audit-20261102.md)。在 `f7433df` 上确认：竞争输出租约时先写日志，41字节旧日志被改写为1194字节；冻结thread／worker构造、start-before及静默未启动四种故障留下禁用按钮或锁占用。定向5 failed /13.27s，JUnit完整保存，wrapper shell exit1、实际原生退出 `-1073741819`，退出根因未确认，不称正常退出。全部为D盘隔离夹具，轨迹元数据替换为100帧，没有科学执行。应用尚未修改；建议先闭合本启动边界，首次预检／严格解码主线程阻塞另列后续。
+
 ## 2026-11-02 Comparison 启动失败恢复（未发行，源码及独立整合审查通过）
 
 [批准设计](2026-11-02-comparison-startup-recovery-design.md) · [实施计划](2026-11-02-comparison-startup-recovery-plan.md) · [Task 1 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-comparison-startup-recovery/task-1-report.md)。两个比较入口共用任务身份／启动失败锁存与实际线程退出收尾；未启动对象定向释放，已启动／状态不明的生产者保留活动保护。颜色更新失败保留原报告、结果及已提交请求，不自动循环重试；真实 worker 的可选后台执行门确保 `start` 成功返回前不进入比较引擎、重绘或报告发布。
