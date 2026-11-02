@@ -140,6 +140,14 @@ Task review found one Important issue: ordinary denied close invalidated failed-
 
 Controller records BASE before dispatch, writes exact BASE..HEAD diff package to D:, dispatches independent task review (spec PASS and quality APPROVED both required), then strongest-available-model whole-phase integration review. Use skill fix-loop if findings occur, without pausing for approval already provided. Final report D:/autogmx/reports/AutoGMX-comparison-startup-recovery-20261102.md. Preserve D: ledger/workspace instead of deleting historical evidence. Reports are source verification, not native/scientific/remote acceptance; no release/version change.
 
+### Final closure (2026-11-02)
+
+The checkpoint and initial FAIL/NEEDS FIXES history above are preserved. Scoped fix review is now ADDRESSED / spec PASS / quality APPROVED, and the final whole-phase review of `aff9f4420e280c8765b55c7fdb911808fd66e97e..ab33351f1605f3427405759288a139bbd81b3663` is **APPROVE / spec PASS / quality APPROVED**, with no open Critical/Important. The retained nonblocking diagnostic Minor maps the five TPR records to synthetic sentinel fixture bytes; optional netCDF4 noise remains unsuppressed.
+
+Final review: `D:/autogmx/tmp/sdd/2026-11-02-comparison-startup-recovery/phase-review.md`, SHA256 `EAD2698DC05F3DD2DA3D2AE1307A472EAB6E9FE3D159DAB8C138AA7C382A7378`. The review agent encountered a continuation-history/account error after saving this complete report; the controller read the report in full and verified its hash, range and final verdict. No duplicate review or test run was needed.
+
+Summary: `D:/autogmx/reports/AutoGMX-comparison-startup-recovery-20261102.md`, SHA256 `F42D4C646AC1759B18DDB906560512E0232EAF017E86122800F24AB742503F98`. Verification remains three separate temporal boundaries: 79 covering cases before gate/close changes, 31 targeted cases after the gate, and 16 affected cases after the final close fix. No final full-suite, universal scientific equivalence, real-MD/remote/Linux/HPC or production acceptance claim. All implementation and review gates for this approved phase are complete; only this documentation closure follows the reviewed application code. Original untracked entries and historical D: evidence remain; no version bump, push or package.
+
 ## Plan self-review
 
 One cohesive task implements both entries and their shared lifetime rules, so no artificial inter-task interface or duplicated implementation is required. All three observed failures and the approved started/uncertain/late-message/collision boundaries map to the new test deliverable. Existing real trust/no-science/stale-retry gates remain in the covering batch. No placeholder implementation or unrelated subsystem is requested; pseudocode records ordering while the existing concrete callbacks remain authoritative.
