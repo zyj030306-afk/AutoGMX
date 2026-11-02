@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Mapping
 
@@ -23,6 +25,57 @@ from analysis.resume import (
     decode_big_thesis_request,
     decode_selected_residue_request,
 )
+
+
+@dataclass(frozen=True)
+class DecodedFrozenExecution:
+    execution_request: dict
+    decoded: dict
+    frozen_input_records: tuple[dict, ...]
+
+
+def decode_verified_execution_request(request, approved) -> DecodedFrozenExecution:
+    """Decode a detached execution view using already-verified relocations.
+
+    The caller owns verification authority and any thread-local validation
+    hooks. This transformation neither writes state nor constructs Qt objects.
+    """
+    execution_request = json.loads(json.dumps(request))
+    raw_inputs = execution_request["request"]["inputs_snapshot"]
+    replacements = []
+    for raw_key, raw_path in (approved or {}).items():
+        try:
+            role, original = json.loads(raw_key)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid verified input relocation key") from exc
+        replacement = str(Path(raw_path))
+        replacements.append((role, original, replacement))
+        for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
+            if raw_inputs.get(field_name) == original:
+                raw_inputs[field_name] = replacement
+                if field_name in (raw_inputs.get("binding_paths") or {}):
+                    raw_inputs["binding_paths"][field_name] = replacement
+        if role.startswith("support:"):
+            support_role = role.split(":", 1)[1]
+            raw_inputs["support_files"][support_role] = [
+                replacement if str(item) == original else item
+                for item in raw_inputs["support_files"].get(support_role, [])
+            ]
+    # Only the transient verified pathname changes; size and SHA-256 remain
+    # frozen and the strict decoder still rebuilds the catalog from that file.
+    residue_payload = execution_request["request"].get("residue_request")
+    if isinstance(residue_payload, Mapping):
+        fingerprint = residue_payload.get("topology_fingerprint")
+        topology_value = raw_inputs.get("topology")
+        if isinstance(fingerprint, list) and len(fingerprint) == 3 and topology_value:
+            fingerprint[0] = str(Path(topology_value).expanduser().resolve())
+    decoded = decode_frozen_request(execution_request)
+    records = deepcopy(execution_request.get("inputs") or [])
+    for record in records:
+        for role, original, replacement in replacements:
+            if record["role"] == role and record["original_path"] == original:
+                record["original_path"] = record["resolved_path"] = replacement
+    return DecodedFrozenExecution(execution_request, decoded, tuple(records))
 
 
 def decode_frozen_request(request: Mapping[str, object]):

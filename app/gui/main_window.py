@@ -42,7 +42,7 @@ from .explicit_buffer_panel import ExplicitBufferPanel
 from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
-from .analysis_resume_worker import AnalysisResumeIOWorker, decode_frozen_request
+from .analysis_resume_worker import AnalysisResumeIOWorker, decode_verified_execution_request
 from .analysis_completion_validation import (
     AnalysisCompletionValidationJob, CompletionValidationContext,
     CompletionValidationOutcome, CompletionValidationProgress,
@@ -13219,46 +13219,15 @@ class AnalysisPage(QWidget):
             return self._prepare_frozen_single_analysis_with_identity(request, approved)
 
     def _prepare_frozen_single_analysis_with_identity(self, request, approved):
-        """Decode, relocate, construct and wire the existing worker without writes/start."""
+        execution = decode_verified_execution_request(request, approved)
+        return self._construct_prepared_single_analysis(request, execution)
+
+    def _construct_prepared_single_analysis(self, request, execution):
+        """Construct and wire verified domain data without input I/O or start."""
         output_dir = Path(request["output_dir"])
         worker = thread = None
         try:
-            # Relocations are execution-only presentation state.  The frozen
-            # request remains byte-for-byte immutable.  Decode a detached
-            # execution view so the catalog is rebuilt from the verified,
-            # relocated topology rather than the missing historical pathname.
-            execution_request = json.loads(json.dumps(request))
-            raw_inputs = execution_request["request"]["inputs_snapshot"]
-            if approved:
-                relocation_map = {}
-                for raw_key, raw_path in approved.items():
-                    try:
-                        role, original = json.loads(raw_key)
-                    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-                        raise ValueError("invalid verified input relocation key") from exc
-                    replacement = Path(raw_path)
-                    relocation_map[original] = replacement
-                    for field_name in ("topology", "trajectory", "coordinates", "energy", "index"):
-                        if raw_inputs.get(field_name) == original:
-                            raw_inputs[field_name] = str(replacement)
-                            if field_name in (raw_inputs.get("binding_paths") or {}):
-                                raw_inputs["binding_paths"][field_name] = str(replacement)
-                    if role.startswith("support:"):
-                        support_role = role.split(":", 1)[1]
-                        raw_inputs["support_files"][support_role] = [
-                            str(replacement) if str(item) == original else item
-                            for item in raw_inputs["support_files"].get(support_role, [])
-                        ]
-            # A relocation changes only the transient verified pathname.  Keep
-            # the frozen request immutable while rebasing the execution copy's
-            # topology-fingerprint path; size and SHA-256 remain authoritative.
-            residue_payload = execution_request["request"].get("residue_request")
-            if isinstance(residue_payload, Mapping):
-                fingerprint = residue_payload.get("topology_fingerprint")
-                topology_value = raw_inputs.get("topology")
-                if isinstance(fingerprint, list) and len(fingerprint) == 3 and topology_value:
-                    fingerprint[0] = str(Path(topology_value).expanduser().resolve())
-            decoded = decode_frozen_request(execution_request)
+            decoded = execution.decoded
             self._prepared_resume_residue_request = decoded.get("residue_request")
             worker = StandaloneAnalysisWorker(
                 decoded["inputs"], output_dir, decoded["selection"],
@@ -13274,12 +13243,7 @@ class AnalysisPage(QWidget):
                 aggregate_fingerprint=decoded["aggregate_fingerprint"],
             )
             worker.identity_registry = getattr(self, "_analysis_identity_registry", None)
-            worker.frozen_input_records = deepcopy(execution_request.get("inputs") or [])
-            for record in worker.frozen_input_records:
-                for key, replacement in (approved or {}).items():
-                    role, original = json.loads(key)
-                    if record["role"] == role and record["original_path"] == original:
-                        record["original_path"] = record["resolved_path"] = str(replacement)
+            worker.frozen_input_records = deepcopy(list(execution.frozen_input_records))
             thread = QThread(self)
             if self._analysis_log_run is not None:
                 thread.setProperty("autogmxAnalysisLogToken", self._analysis_log_run.token)

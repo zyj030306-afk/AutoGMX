@@ -85,6 +85,7 @@ def test_native_freeze_to_prepared_worker_uses_same_registry(tmp_path, monkeypat
         request = read_frozen_request(output)
         assert io.identity_registry.actual_full_reads == 2
         page = make_analysis_page(monkeypatch)
+        page._begin_analysis_log_run(output)
         page._analysis_identity_registry = io.identity_registry
         seen = []
         def inspect_scope(worker):

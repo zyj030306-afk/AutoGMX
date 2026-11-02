@@ -553,7 +553,7 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(
 
     original_thread = gui.QThread
     if failure == "decode":
-        monkeypatch.setattr(gui, "decode_frozen_request", fail)
+        monkeypatch.setattr("app.gui.analysis_resume_worker.decode_frozen_request", fail)
     elif failure == "worker":
         monkeypatch.setattr(gui, "StandaloneAnalysisWorker", fail)
     elif failure == "thread":

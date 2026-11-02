@@ -967,14 +967,22 @@ def confirm_resume_state(
         return result
 
 
+def _check_preparation_cancel(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise ResumeCancelled("analysis preparation cancelled")
+
+
 def revalidate_confirmed_resume(
     output_dir: str | Path,
     inspection: ResumeInspection,
     *,
     proposed_relocations: Mapping[str, Path] | None,
     lease: AnalysisOutputLease,
+    cancel_event: threading.Event | None = None,
+    progress=None,
 ) -> ResumeInspection:
     """Re-read every resume identity while the caller owns the output lease."""
+    _check_preparation_cancel(cancel_event)
     if inspection.status not in {
         ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
     } or inspection.request is None or inspection.state is None:
@@ -983,6 +991,7 @@ def revalidate_confirmed_resume(
     if not isinstance(lease, AnalysisOutputLease):
         raise TypeError("confirmed resume requires an AnalysisOutputLease")
     with lease._state_lock:
+        _check_preparation_cancel(cancel_event)
         request = read_frozen_request(root)
         _require_active_lease(lease, root, request["request_digest"])
         state = read_resume_state(root)
@@ -990,7 +999,10 @@ def revalidate_confirmed_resume(
             raise ValueError("request changed after preview")
         if _canonical_bytes(inspection.state) != _canonical_bytes(state):
             raise ValueError("state changed after preview")
-        current = inspect_resume(root, proposed_relocations=proposed_relocations)
+        _check_preparation_cancel(cancel_event)
+        current = inspect_resume(root, proposed_relocations=proposed_relocations,
+                                 cancel_event=cancel_event, progress=progress)
+        _check_preparation_cancel(cancel_event)
         if current.status not in {ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS}:
             raise ValueError(f"resume evidence changed after preview: {current.status.value}")
         if current.request is None or current.request["request_digest"] != request["request_digest"]:
@@ -998,6 +1010,7 @@ def revalidate_confirmed_resume(
         if current.state is None or _canonical_bytes(current.state) != _canonical_bytes(state):
             raise ValueError("state changed after preview")
         capability = _ConfirmedResumeCapability(lease, root, current, request, state)
+        _check_preparation_cancel(cancel_event)
         object.__setattr__(current, "_confirmation", capability)
         return current
 
@@ -1422,8 +1435,10 @@ def _validate_published_request_binding(root, request, records, provenance):
 
 def copy_resume_request_as_new(
     inspection: ResumeInspection, output_dir, *, proposed_relocations=None,
+    cancel_event: threading.Event | None = None, progress=None,
 ) -> dict[str, object]:
     """Explicit copy action, never part of inspection; source files stay immutable."""
+    _check_preparation_cancel(cancel_event)
     if inspection.request is None or inspection.status not in {
         ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE,
         ResumeStatus.RESUMABLE_EXACT, ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
@@ -1433,7 +1448,10 @@ def copy_resume_request_as_new(
     source = Path(inspection.request["output_dir"]).resolve()
     if target == source or target.is_relative_to(source) or any(target.iterdir()):
         raise ValueError("复制为新分析必须选择不同的空输出目录")
-    current = inspect_resume(source, proposed_relocations=proposed_relocations)
+    _check_preparation_cancel(cancel_event)
+    current = inspect_resume(source, proposed_relocations=proposed_relocations,
+                             cancel_event=cancel_event, progress=progress)
+    _check_preparation_cancel(cancel_event)
     if (current.status not in {
         ResumeStatus.COMPLETED, ResumeStatus.PUBLISHED_RESULTS_AVAILABLE, ResumeStatus.RESUMABLE_EXACT,
         ResumeStatus.RESUMABLE_RELOCATED_INPUTS,
@@ -1483,7 +1501,9 @@ def copy_resume_request_as_new(
                 if value and Path(value).is_relative_to(source):
                     auxiliary[field] = str(target / Path(value).relative_to(source))
     request["request_digest"] = canonical_request_digest(request)
+    _check_preparation_cancel(cancel_event)
     with acquire_output_lease(target, None) as lease:
+        _check_preparation_cancel(cancel_event)
         # A writer can win between the empty-directory check and acquisition.
         # Only this fresh lease's own metadata may exist; never remove collisions.
         allowed = {
@@ -1492,14 +1512,21 @@ def copy_resume_request_as_new(
             target / ".analysis_cache" / "resume" / "owner.json",
         }
         for path in target.rglob("*"):
+            _check_preparation_cancel(cancel_event)
             _no_links(path)
             if path not in allowed:
                 raise ValueError("Copy target changed during initialization")
         lease.bind_request_digest(request["request_digest"])
+        _check_preparation_cancel(cancel_event)
+        # Do not interrupt the request/created-state pair midway. Cancellation
+        # after publication retains the matching pair; write errors retain all
+        # partial evidence and propagate rather than claiming rollback.
         write_frozen_request(target, request)
         write_resume_state(target, initial_resume_state(request), lease=lease)
+        _check_preparation_cancel(cancel_event)
         persisted = read_frozen_request(target)
         read_resume_state(target)
+        _check_preparation_cancel(cancel_event)
     return persisted
 
 
@@ -1622,6 +1649,7 @@ def decode_selected_residue_request(value, *, verified_topology: Path,
     )
     from analysis.residue_selection import build_residue_catalog
     from analysis.residue_workflow import SelectedResidueWorkflowRequest
+    from workflow.file_identity import _validation_checkpoint
     raw = _exact_json_object(value, _RESIDUE_REQUEST_KEYS, "selected-residue request")
     fingerprint = raw["topology_fingerprint"]
     if (not isinstance(fingerprint, list) or len(fingerprint) != 3
@@ -1633,7 +1661,9 @@ def decode_selected_residue_request(value, *, verified_topology: Path,
     actual_fingerprint = (before.resolved_path, before.size_bytes, before.sha256)
     if tuple(fingerprint) != actual_fingerprint:
         raise ValueError("verified topology does not match frozen selected-residue fingerprint")
+    _validation_checkpoint(topology)
     catalog = build_residue_catalog(topology)
+    _validation_checkpoint(topology)
     if catalog.warning or not catalog.entries:
         raise ValueError("verified topology cannot reconstruct a trusted residue catalog")
     keys = raw["selected_keys"]
