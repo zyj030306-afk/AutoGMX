@@ -7,6 +7,7 @@ import time
 import pytest
 
 import analysis.resume as resume
+from test_analysis_preparation_worker import until
 from workflow.control import request_stop, stop_request_path, stop_requested
 
 
@@ -349,11 +350,12 @@ def test_two_real_confirmed_resume_cycles_and_production_order(monkeypatch, tmp_
 
     monkeypatch.setattr(gui, "StandaloneAnalysisWorker",
                         lambda *args, **kwargs: FakeWorker(args[1]))
-    original_lease = gui.acquire_output_lease
-    original_revalidate = gui.revalidate_confirmed_resume
-    original_persist = gui.persist_confirmed_resume
-    original_clear = gui.clear_stop_request
-    original_confirm = gui.confirm_resume_state
+    from app.gui import analysis_preparation as preparation
+    original_lease = resume.acquire_output_lease
+    original_revalidate = resume.revalidate_confirmed_resume
+    original_persist = resume.persist_confirmed_resume
+    original_clear = preparation.clear_stop_request
+    original_confirm = resume.confirm_resume_state
 
     def lease(*args, **kwargs):
         result = original_lease(*args, **kwargs)
@@ -381,11 +383,11 @@ def test_two_real_confirmed_resume_cycles_and_production_order(monkeypatch, tmp_
         events.append("state_running")
         return result
 
-    monkeypatch.setattr(gui, "acquire_output_lease", lease)
-    monkeypatch.setattr(gui, "revalidate_confirmed_resume", revalidate)
-    monkeypatch.setattr(gui, "persist_confirmed_resume", persist)
-    monkeypatch.setattr(gui, "clear_stop_request", clear)
-    monkeypatch.setattr(gui, "confirm_resume_state", confirm)
+    monkeypatch.setattr(resume, "acquire_output_lease", lease)
+    monkeypatch.setattr(resume, "revalidate_confirmed_resume", revalidate)
+    monkeypatch.setattr(resume, "persist_confirmed_resume", persist)
+    monkeypatch.setattr(preparation, "clear_stop_request", clear)
+    monkeypatch.setattr(resume, "confirm_resume_state", confirm)
     try:
         for cycle in range(2):
             request_stop(root, scope="analysis", reason="prior stop")
@@ -397,8 +399,9 @@ def test_two_real_confirmed_resume_cycles_and_production_order(monkeypatch, tmp_
             ))
             dialog.confirm_button.click()
             _wait_for_qt(keep_qapplication_alive, lambda: events.count("existing_worker_started") == cycle + 1)
-            assert events[-8:] == [
+            assert events[-10:] == [
                 "confirmed", "lease_acquired", "request_revalidated", "inputs_revalidated",
+                "request_revalidated", "inputs_revalidated",
                 "relocations_persisted", "stop_cleared", "state_running", "existing_worker_started",
             ]
             page._stop_analysis()
@@ -479,6 +482,7 @@ def test_relocated_selected_residue_confirmation_shares_verified_request_with_gu
         assert captured["gui"] is captured["worker"]
         assert captured["worker"].topology == moved.resolve()
         assert captured["worker"].catalog is captured["gui"].catalog
+        until(lambda: page._preparation_job is None and page._analysis_output_lease is None)
     finally:
         if page._analysis_output_lease is not None: page._analysis_output_lease.close()
         page.deleteLater()
@@ -507,6 +511,7 @@ def test_restore_failure_preserves_running_boundary_and_stop_marker(monkeypatch,
     monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
     try:
         page._on_resume_preview_action("resume", resume.inspect_resume(other), {})
+        until(lambda: page._preparation_job is None)
         assert warnings and "report_language" in warnings[0]
         assert (other / "state.json").read_bytes() == before_state
         assert marker.read_bytes() == before_marker
@@ -538,15 +543,17 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(
 
     if backlog:
         from test_analysis_command_log_v0634 import record_bytes
-        original_prepare = page._prepare_analysis_session_log
+        from app.gui import analysis_preparation as preparation
+        original_prepare = preparation.prepare_resume_session_log
 
         def prepare_with_backlog(*args, **kwargs):
-            original_prepare(*args, **kwargs)
+            result = original_prepare(*args, **kwargs)
             (root / "logs" / "commands.log").write_bytes(
                 b"".join(record_bytes(command=["gmx", str(i)]) for i in range(80))
             )
+            return result
 
-        monkeypatch.setattr(page, "_prepare_analysis_session_log", prepare_with_backlog)
+        monkeypatch.setattr(preparation, "prepare_resume_session_log", prepare_with_backlog)
 
     def fail(*args, **kwargs):
         raise RuntimeError(f"injected {failure} failure")
@@ -566,7 +573,12 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(
         monkeypatch.setattr(gui, "QThread", UnstartedThread)
     try:
         page._on_resume_preview_action("resume", resume.inspect_resume(root), {})
-        assert warnings
+        until(lambda: page._preparation_job is None)
+        if backlog:
+            until(lambda: page._analysis_log_run.launch_recovery is not None
+                  and not page._analysis_log_run.terminal_pending)
+        else:
+            until(lambda: bool(warnings))
         assert stop_requested(marker), "resume setup must never consume the user's safe stop"
         assert resume.read_resume_state(root)["state"] == "cancelled"
         assert resume.inspect_resume(root).status is resume.ResumeStatus.RESUMABLE_EXACT
@@ -593,6 +605,7 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(
                 "命令完成（退出码 0）"
             ) == 80
         assert page._analysis_output_lease is None
+        until(lambda: bool(warnings))
         assert not getattr(page, "_resume_scientific_controls_locked", False)
         assert page.run_button.isEnabled()
         with resume.acquire_output_lease(root, request["request_digest"]):

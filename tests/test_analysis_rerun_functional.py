@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import pytest
+from test_analysis_preparation_worker import until
 
 import analysis.resume as resume
 from test_analysis_resume_gui_v0627 import frozen, snapshot, trusted_frozen
@@ -60,6 +61,7 @@ def test_dialog_rerun_uses_new_durable_request(monkeypatch, tmp_path, source):
     monkeypatch.setattr(page, "_launch_prepared_single_analysis", lambda prepared: launched.append(prepared))
     try:
         dialog.rerun_button.click()
+        until(lambda: bool(launched or warnings))
         assert len(launched) == 1, warnings
         assert resume.read_resume_state(target)["state"] == "running"
         copied = resume.read_frozen_request(target)
@@ -122,6 +124,7 @@ def test_failed_rerun_releases_ownership_and_retries(monkeypatch, tmp_path, fail
     launched = []
     try:
         dialog.rerun_button.click()
+        until(lambda: bool(warnings))
         assert warnings and "injected" in warnings[-1]
         assert dialog.isVisible() and dialog.rerun_button.isEnabled()
         assert page._analysis_output_lease is None
@@ -132,6 +135,7 @@ def test_failed_rerun_releases_ownership_and_retries(monkeypatch, tmp_path, fail
         monkeypatch.setattr(gui, "StandaloneAnalysisWorker", original_worker)
         monkeypatch.setattr(page, "_launch_prepared_single_analysis", lambda prepared: launched.append(prepared))
         dialog.rerun_button.click()
+        until(lambda: bool(launched))
         assert len(launched) == 1
         assert resume.read_resume_state(targets[1])["state"] == "running"
         assert not dialog.isVisible()
@@ -177,6 +181,7 @@ def test_rerun_rejection_retains_preview_and_retry(monkeypatch, tmp_path, case):
     monkeypatch.setattr(gui.QMessageBox, "information", lambda *a: messages.append(a[-1]))
     try:
         dialog.rerun_button.click()
+        until(lambda: page._preparation_job is None)
         assert dialog.rerun_button.isEnabled()
         assert dialog.isVisible()
         assert not getattr(page, "_frozen_rerun_starting", False)

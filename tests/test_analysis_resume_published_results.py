@@ -134,6 +134,8 @@ def test_dialog_copy_forwards_verified_relocated_inputs(app, tmp_path, monkeypat
     monkeypatch.setattr(ui.QMessageBox, "information", lambda *args: None)
     monkeypatch.setattr(ui.QMessageBox, "warning", lambda *args: pytest.fail(str(args)))
     dialog._copy_as_new()
+    from test_analysis_preparation_worker import until
+    until(lambda: dialog._preparation_job is None)
     assert resume.inspect_resume(target).status is resume.ResumeStatus.RESUMABLE_EXACT
     copied = resume.read_frozen_request(target)
     assert next(item for item in copied["inputs"] if item["role"] == "topology")["original_path"] == str(moved.resolve())

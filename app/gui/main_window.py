@@ -49,6 +49,10 @@ from .analysis_completion_validation import (
 )
 from .analysis_command_log import CommandLogTail, LogFragment
 from .analysis_resume_dialog import AnalysisResumeDialog
+from .analysis_preparation import (
+    AnalysisPreparationJob, AnalysisLaunchRecovery, PreparationContext,
+    PreparationReady, PreparationOutcome, PreparationProgress,
+)
 from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
 from .residue_focus import (
     ResidueFocusDraft,
@@ -7892,12 +7896,23 @@ class AnalysisLogRun:
     terminal_state: str | None = None
     completion_job: object | None = None
     cleanup_error: str | None = None
+    launch_recovery: object | None = None
+    prepared_pair: object | None = None
 
 
 def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
     """Release only a finished worker's lease without touching destroyed widgets."""
     if run is None:
         return
+    if run.launch_recovery is not None:
+        run.launch_recovery.detach()
+        return
+    if run.prepared_pair is not None:
+        worker, thread = run.prepared_pair
+        if not (thread.isRunning() or thread.isFinished()):
+            from shiboken6 import delete
+            delete(worker)
+        run.prepared_pair = None
     if run.completion_job is not None:
         run.completion_job.detach()
     if run.tail is not None:
@@ -7928,6 +7943,15 @@ class AnalysisPage(QWidget):
         self._analysis_worker: StandaloneAnalysisWorker | None = None
         self._completion_validation_job = None
         self._analysis_resume_io_thread: QThread | None = None
+        self._preparation_job = None
+        self._preparation_ready = None
+        self._preparation_outcome = None
+        self._preparation_exited = False
+        self._preparation_pair = None
+        self._preparation_dialog = None
+        self._preparation_error = None
+        self._preparation_controls = None
+        self._copy_preparation_jobs = set()
         self._analysis_resume_io_worker: AnalysisResumeIOWorker | None = None
         self._analysis_resume_cancel_event = None
         self._analysis_output_lease = None
@@ -11771,6 +11795,8 @@ class AnalysisPage(QWidget):
         comparison_request=None,
         comparison_configuration_error: str | None = None,
     ) -> None:
+        if self._preparation_active():
+            return
         if not plan:
             raise ValueError("批量计划不能为空。")
         self._batch_jobs = tuple(plan)
@@ -12692,7 +12718,7 @@ class AnalysisPage(QWidget):
             QMessageBox.information(self, "分析进行中", "请等待当前分析完成或安全停止后再检查。")
             return
         directory = QFileDialog.getExistingDirectory(self, "选择分析输出目录或批量分析根目录")
-        if not directory:
+        if not directory or self.has_active_work() or self._batch_active:
             return
         dialog = AnalysisResumeDialog(Path(directory), self)
         self._analysis_identity_registry = dialog.identity_registry
@@ -12712,10 +12738,7 @@ class AnalysisPage(QWidget):
             return
         if action != "resume" or inspection is None:
             return
-        if self._completion_validation_job is not None or self._thread is not None or self._analysis_resume_io_thread is not None or (
-            self._analysis_log_run is not None and self._analysis_log_run.finish_requested
-            and not self._analysis_log_run.cleanup_started
-        ):
+        if self.has_active_work() or self._batch_active:
             return
         is_legacy = getattr(inspection, "status", None).value == "legacy_recovery_possible"
         request = inspection.request or {}
@@ -12731,116 +12754,273 @@ class AnalysisPage(QWidget):
         if not output_dir.is_absolute() or (not is_legacy and not isinstance(digest, str)):
             QMessageBox.warning(self, "无法继续分析", "恢复请求缺少可信的输出绑定或摘要。")
             return
-        token = self._begin_analysis_log_run(output_dir)
-        lease = None
-        prepared = None
-        stop_boundary_started = False
+        dialog = self.sender()
+        return self._begin_resume_preparation('resume', inspection, relocations, output_dir,
+            dialog if isinstance(dialog, AnalysisResumeDialog) else None)
+
+    def _begin_resume_preparation(self, action, inspection, relocations, target, dialog=None):
+        if self.has_active_work() or self._batch_active:
+            return False
+        request = inspection.request or {}
+        source = Path(request.get('output_dir', getattr(self, '_resume_preview_output_dir', target)))
+        token = self._begin_analysis_log_run(target)
+        run = self._analysis_log_run
+        run.terminal_pending = True
+        self._analysis_cancel_requested = False
+        self._preparation_controls = self._capture_preparation_controls()
+        self._preparation_ready = self._preparation_outcome = self._preparation_pair = None
+        self._preparation_error = None
+        self._preparation_exited = False
+        self._preparation_dialog = dialog
+        self.run_button.setEnabled(False)
+        self.stop_analysis_button.setEnabled(True)
+        self.resume_analysis_button.setEnabled(False)
+        self._set_resume_scientific_controls_locked(True)
+        self.stage_label.setText('正在准备重新运行…' if action == 'rerun' else '正在验证恢复请求…')
+        context = PreparationContext(token, action, source, Path(target), request.get('request_digest'))
         try:
-            lease = acquire_output_lease(output_dir, digest)
-            self._analysis_output_lease = lease
-            self._analysis_log_run.owned_lease = lease
-            self._prepare_analysis_session_log(output_dir, [], append=True)
-            self._append_analysis_log("[ANALYSIS-RESUME] confirmed")
-            self._append_analysis_log("[ANALYSIS-RESUME] lease acquired")
-            if is_legacy:
-                # Task 11 must supply a complete request with resolved inputs.
-                # Do not adopt anything if its execution still needs inference.
-                if relocations:
-                    raise ValueError("legacy input relocations must be resolved by the complete evidence builder before adoption")
-
-                def prepare_legacy_request(frozen):
-                    nonlocal prepared
-                    self._restore_frozen_request_controls(frozen)
-                    prepared = self._prepare_frozen_single_analysis(frozen, {})
-
-                request = adopt_legacy_resume_under_lease(
-                    output_dir, inspection, lease=lease,
-                    prepare_request=prepare_legacy_request,
-                )
-                transition_resume_state(
-                    output_dir, "preparing_environment",
-                    request_digest=request["request_digest"], lease=lease,
-                )
-                current = revalidate_confirmed_resume(
-                    output_dir, inspect_resume(output_dir),
-                    proposed_relocations=relocations, lease=lease,
-                )
-                digest = request["request_digest"]
-            else:
-                current = revalidate_confirmed_resume(
-                    output_dir, inspection, proposed_relocations=relocations, lease=lease,
-                )
-            self._append_analysis_log("[ANALYSIS-RESUME] schema/digest load; request revalidated")
-            self._append_analysis_log(f"[ANALYSIS-RESUME] input verification: {len(current.input_checks)} inputs")
-            if not is_legacy:
-                approved = confirmed_resume_relocations(
-                    current, proposed_relocations=relocations,
-                )
-                prepared = self._prepare_frozen_single_analysis(current.request, approved)
-                self._restore_frozen_request_controls(
-                    current.request,
-                    verified_residue=getattr(self, "_prepared_resume_residue_request", None),
-                )
-            # All fallible decoding, relocation and QObject wiring precedes the
-            # durable continuation boundary. Launch uses these exact objects.
-            self._analysis_output_lease = lease
-            self._frozen_single_request = current.request
-            self._output_dir = output_dir
-            self._analysis_cancel_requested = False
-            self._stage_prepared_single_analysis(prepared)
-            self.run_button.setText("继续分析")
-            self.run_button.setEnabled(False)
-            self.stop_analysis_button.setEnabled(True)
-            self._set_resume_scientific_controls_locked(True)
-            persist_confirmed_resume(
-                output_dir, current, proposed_relocations=relocations, lease=lease,
-            )
-            self._append_analysis_log(
-                f"[ANALYSIS-RESUME] reusable checkpoint count: {len(current.checkpoint_evidence)}; "
-                f"pending operation count: {len(current.pending_work)}"
-            )
-            stop_boundary_started = True
-            clear_stop_request(output_dir, "analysis")
-            self._append_analysis_log("[ANALYSIS-RESUME] stop cleared")
-            confirm_resume_state(
-                output_dir, request_digest=digest, lease=lease, proof=current,
-            )
-            self._append_analysis_log("[ANALYSIS-RESUME] state=running; continuation")
-            self._launch_prepared_single_analysis(prepared)
-            self._arm_analysis_log_timer(token, 1000)
-            return True
+            job = AnalysisPreparationJob(context, inspection, relocations,
+                identity_registry=getattr(self, '_analysis_identity_registry', None), prepare_session_log=True)
+            self._preparation_job = job
+            self.destroyed.connect(job.detach)
+            if dialog is not None:
+                dialog.bind_preparation(job)
+            job.ready.connect(self._on_preparation_ready)
+            job.progress.connect(self._on_preparation_progress)
+            job.outcomeReady.connect(self._on_preparation_outcome)
+            job.exited.connect(self._on_preparation_exited)
+            job.start()
         except Exception as exc:
-            started = prepared is not None and self._prepared_single_thread_started(prepared)
-            recovery_errors = []
-            if stop_boundary_started:
-                # A launch attempt is not a scientific failure. Recreate the
-                # cooperative stop before publishing cancellation. If start()
-                # raised after spawning, keep ownership until the real exit.
-                self._analysis_cancel_requested = True
-                try:
-                    legacy_request_stop(output_dir, scope="analysis", reason=f"Resume launch did not complete: {exc}")
-                except Exception as recovery_exc:
-                    recovery_errors.append(f"could not restore stop request: {recovery_exc}")
-                if not started:
-                    try:
-                        state = read_resume_state(output_dir)
-                        if state["state"] in {"preparing_environment", "running"}:
-                            transition_resume_state(
-                                output_dir, "cancelled", request_digest=digest, lease=lease,
-                            )
-                    except Exception as recovery_exc:
-                        recovery_errors.append(f"could not restore resumable state: {recovery_exc}")
-            if started:
-                # Existing worker callbacks own terminal state and lease release.
-                QMessageBox.warning(self, "无法继续分析", f"{exc}\n已请求安全停止，正在等待工作线程退出。" + "\n".join(recovery_errors))
-                return
-            if prepared is not None:
-                self._discard_prepared_single_analysis(prepared)
-            if self._analysis_log_run.owned_lease is lease and lease is not None:
+            self._preparation_error = str(exc)
+            if self._preparation_job is None:
+                run.terminal_pending = False
                 self._analysis_finished(token)
-            elif lease is not None:
-                lease.close()
-            QMessageBox.warning(self, "无法继续分析", str(exc) + ("\n" + "\n".join(recovery_errors) if recovery_errors else ""))
+                self._finish_preparation_dialog(False)
+                QMessageBox.warning(self, '无法准备分析', str(exc))
+            else:
+                self._preparation_job.cancel()
+                self._advance_preparation()
+        return True  # admitted, never a claim of launch success
+
+    def _matches_preparation_context(self, context):
+        job, run = self._preparation_job, self._analysis_log_run
+        return bool(job is not None and run is not None and context == job.context
+                    and context.token == run.token and context.target_dir == run.root
+                    and not run.cleanup_started and run.terminal_state is None)
+
+    def _matches_preparation_ready(self, payload):
+        return bool(isinstance(payload, PreparationReady)
+            and self._matches_preparation_context(payload.context)
+            and not self._analysis_cancel_requested and not self._preparation_job.cancel_event.is_set()
+            and self._preparation_ready is None
+            and payload.request_digest == payload.request.get('request_digest')
+            and Path(payload.request.get('output_dir', '')) == payload.context.target_dir
+            and (payload.context.action != 'resume' or payload.context.preview_digest is None
+                 or payload.request_digest == payload.context.preview_digest))
+
+    @Slot(object)
+    def _on_preparation_ready(self, payload):
+        if not self._matches_preparation_ready(payload):
+            return
+        self._preparation_ready = payload
+        try:
+            self._preparation_pair = self._construct_prepared_single_analysis(payload.request, payload.execution)
+            self._analysis_log_run.prepared_pair = self._preparation_pair
+            # The supplied validated residue is mandatory on this path; never
+            # enter the old decoder fallback while restoring presentation.
+            residue = payload.execution.decoded['residue_request']
+            if payload.request.get('request', {}).get('residue_request') is not None and residue is None:
+                raise ValueError('Prepared residue data is missing')
+            self._restore_frozen_request_controls(payload.request, verified_residue=residue)
+            self._stage_prepared_single_analysis(self._preparation_pair)
+            if not self._preparation_job.commit(payload.context, payload.request_digest):
+                raise ValueError('Preparation commit was cancelled or rejected')
+        except Exception as exc:
+            self._preparation_error = str(exc)
+            self._preparation_job.cancel()
+
+    @Slot(object)
+    def _on_preparation_progress(self, payload):
+        if isinstance(payload, PreparationProgress) and self._matches_preparation_context(payload.context) and not self._analysis_cancel_requested:
+            self.stage_label.setText(payload.message)
+
+    @Slot(object)
+    def _on_preparation_outcome(self, outcome):
+        if not isinstance(outcome, PreparationOutcome) or not self._matches_preparation_context(outcome.context):
+            return
+        ready = self._preparation_ready
+        if outcome.status == 'committed' and (ready is None or outcome.request_digest != ready.request_digest):
+            self._preparation_job.cancel()
+            return
+        self._preparation_outcome = outcome
+        self._advance_preparation()
+
+    @Slot(object)
+    def _on_preparation_exited(self, context):
+        if self._matches_preparation_context(context):
+            self._preparation_exited = True
+            self._advance_preparation()
+
+    def _advance_preparation(self):
+        job, outcome = self._preparation_job, self._preparation_outcome
+        if job is None or job.active or not self._preparation_exited or outcome is None:
+            return
+        run = self._analysis_log_run
+        if outcome.status == 'committed':
+            if self._analysis_cancel_requested or job.cancel_event.is_set():
+                job.cancel()
+                return
+            ready = self._preparation_ready
+            lease = job.take_lease(ready.context, ready.request_digest)
+            if lease is None:
+                return
+            run.owned_lease = self._analysis_output_lease = lease
+            self._frozen_single_request = ready.request
+            self._output_dir = ready.context.target_dir
+            prepared = self._preparation_pair
+            try:
+                if (self._analysis_cancel_requested or job.cancel_event.is_set()
+                        or not self._matches_preparation_context(ready.context)):
+                    raise RuntimeError('Analysis cancelled before scientific start')
+                # Presentation I/O starts only under the run's own lease.
+                # Before handoff the job can abort and release its lease
+                # independently, so attaching a live path/tail at ready is unsafe.
+                if ready.session_log is not None:
+                    live, commands, offset, identity = ready.session_log
+                    run.live_path = self._analysis_session_log = live
+                    run.tail = CommandLogTail(commands, start_offset=offset, initial_identity=identity)
+                    self.analysis_log_path_label.setText(f'实时日志：{live}')
+                    self.analysis_log_path_label.setVisible(True)
+                    self.open_analysis_runtime_log_button.setVisible(True)
+                    self.copy_analysis_runtime_log_button.setVisible(True)
+                self._launch_prepared_single_analysis(prepared)
+            except Exception as exc:
+                self._start_launch_recovery(ready, prepared, str(exc))
+                return
+            self._preparation_job = self._preparation_pair = None
+            run.prepared_pair = None
+            self.run_button.setText('继续分析')
+            self._arm_analysis_log_timer(run.token, 1000)
+            QTimer.singleShot(5000, self._verify_analysis_worker_started)
+            self._preparation_controls = None
+            self._finish_preparation_dialog(True)
+            return
+        if job.has_pending_ownership:
+            self.stage_label.setText('准备清理失败；保留输出占用：' + outcome.message)
+            self.stop_analysis_button.setEnabled(False)
+            return
+        if self._preparation_pair is not None:
+            self._discard_prepared_single_analysis(self._preparation_pair)
+        run.prepared_pair = None
+        self._preparation_job = self._preparation_pair = None
+        run.terminal_pending = False
+        self._analysis_finished(run.token)
+        self._rollback_preparation_controls()
+        self._finish_preparation_dialog(False)
+        self.stage_label.setText('准备已停止' if outcome.status == 'cancelled' else '准备失败')
+        if self._preparation_error or outcome.status == 'failed':
+            QMessageBox.warning(self, '无法准备分析', self._preparation_error or outcome.message)
+
+    def _finish_preparation_dialog(self, launched):
+        dialog, self._preparation_dialog = self._preparation_dialog, None
+        if dialog is not None:
+            from shiboken6 import isValid
+            if isValid(dialog):
+                dialog.finish_preparation(launched)
+
+    def _capture_preparation_controls(self):
+        names = ('start_ns', 'end_ns', 'use_end', 'max_analysis_frames',
+                 'analysis_cpu_threads', 'generate_complex_only', 'animation_max_frames',
+                 'animation_fps', 'multimer_mode', 'report_language', 'rmsd_reference_mode')
+        widgets = []
+        for name in names:
+            widget = getattr(self, name)
+            getter, setter = (('currentIndex', 'setCurrentIndex') if hasattr(widget, 'currentIndex')
+                              else ('isChecked', 'setChecked') if hasattr(widget, 'isChecked')
+                              else ('value', 'setValue'))
+            widgets.append((widget, setter, getattr(widget, getter)()))
+        return (widgets, self.residue_focus_panel.export_draft(), self.residue_focus_panel.catalog,
+                self._residue_catalog, self._residue_catalog_fingerprint,
+                self._residue_catalog_topology, self.run_button.text())
+
+    def _rollback_preparation_controls(self):
+        saved, self._preparation_controls = self._preparation_controls, None
+        if saved is None:
+            return
+        widgets, draft, catalog, page_catalog, fingerprint, topology, label = saved
+        from PySide6.QtCore import QSignalBlocker
+        for widget, setter, value in widgets:
+            with QSignalBlocker(widget):
+                getattr(widget, setter)(value)
+        if catalog is not None:
+            self.residue_focus_panel.set_catalog(catalog)
+            self.residue_focus_panel.restore_draft(draft)
+        else:
+            self.residue_focus_panel.clear_catalog()
+        self._residue_catalog, self._residue_catalog_fingerprint = page_catalog, fingerprint
+        self._residue_catalog_topology = topology
+        self.run_button.setText(label)
+
+    def _start_launch_recovery(self, ready, prepared, message):
+        run = self._analysis_log_run
+        run.prepared_pair = None
+        self._analysis_cancel_requested = True
+        # Reserve terminal disposition before queued science callbacks arrive.
+        run.terminal_state = 'cancelled'
+        science_finished = prepared[1]._autogmx_exit_event
+        if not self._prepared_single_thread_started(prepared):
+            self._discard_prepared_single_analysis(prepared)
+            science_finished.set()
+        else:
+            prepared[1].setParent(None)
+        run.terminal_pending = True
+        recovery = AnalysisLaunchRecovery(ready.context, ready.request_digest, run, science_finished, message)
+        if self._prepared_single_thread_started(prepared):
+            recovery.producer_pair = prepared
+        run.launch_recovery = recovery
+        self.destroyed.connect(recovery.detach)
+        recovery.stateRestored.connect(self._on_launch_state_restored)
+        recovery.exited.connect(self._on_launch_recovery_exited)
+        self._preparation_job = self._preparation_pair = None
+        self._preparation_error = message
+        self.stage_label.setText('正在安全停止启动…')
+        recovery.start()
+
+    @Slot()
+    def _on_launch_state_restored(self):
+        run = self._analysis_log_run
+        if run is None or self.sender() is not run.launch_recovery:
+            return
+        recovery = run.launch_recovery
+        pair = getattr(recovery, 'producer_pair', None)
+        if pair is not None and recovery.science_finished.is_set():
+            # The direct finished event is authoritative even if the queued
+            # GUI finished slot arrives after QThread's deleteLater and loses
+            # its sender. Reconcile only this recovery's captured producer;
+            # never inspect a potentially deleted QObject or clear other work.
+            run.producer_threads.discard(pair[1])
+            run.worker_finished = not run.producer_threads
+        run.terminal_pending = False
+        self._analysis_finished(run.token)
+        self._finalize_analysis_log_run(run.token)
+
+    @Slot(object)
+    def _on_launch_recovery_exited(self, context):
+        run = self._analysis_log_run
+        if run is None or run.launch_recovery is None or context != run.launch_recovery.context:
+            return
+        recovery = run.launch_recovery
+        if recovery.error or not recovery.released:
+            self.stage_label.setText('启动恢复失败；保留输出占用：' + str(recovery.error))
+            self.stop_analysis_button.setEnabled(False)
+            return
+        self._analysis_output_lease = None
+        self._frozen_single_request = None
+        run.launch_recovery = None
+        self._finalize_analysis_log_run(run.token)
+        self._rollback_preparation_controls()
+        self._finish_preparation_dialog(False)
+        QMessageBox.warning(self, '无法继续分析', self._preparation_error)
 
     def _rerun_frozen_preview(self, inspection, relocations) -> None:
         """Copy a freshly verified request, then use the confirmed launch boundary."""
@@ -12861,13 +13041,7 @@ class AnalysisPage(QWidget):
             # The modal picker runs a nested event loop: work may have started.
             if self.has_active_work() or self._batch_active:
                 raise ValueError("当前已有分析工作，无法重新运行。")
-            copied = copy_resume_request_as_new(
-                inspection, Path(target), proposed_relocations=relocations,
-            )
-            current = inspect_resume(Path(copied["output_dir"]))
-            launched = bool(self._confirm_resume_preview_action("resume", current, {}))
-            if launched and dialog is not None:
-                dialog.accept()
+            launched = self._begin_resume_preparation('rerun', inspection, relocations, Path(target), dialog)
         except Exception as exc:
             QMessageBox.warning(self, "无法重新运行", str(exc))
         finally:
@@ -12876,6 +13050,8 @@ class AnalysisPage(QWidget):
                 dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
+        if self._preparation_active():
+            return
         if self._completion_validation_job is not None:
             return
         if self._analysis_log_run is not None and self._analysis_log_run.finish_requested and not self._analysis_log_run.cleanup_started:
@@ -13245,6 +13421,8 @@ class AnalysisPage(QWidget):
             worker.identity_registry = getattr(self, "_analysis_identity_registry", None)
             worker.frozen_input_records = deepcopy(list(execution.frozen_input_records))
             thread = QThread(self)
+            thread._autogmx_exit_event = threading.Event()
+            thread.finished.connect(thread._autogmx_exit_event.set, Qt.DirectConnection)
             if self._analysis_log_run is not None:
                 thread.setProperty("autogmxAnalysisLogToken", self._analysis_log_run.token)
                 worker.setProperty("autogmxAnalysisLogToken", self._analysis_log_run.token)
@@ -13322,6 +13500,21 @@ class AnalysisPage(QWidget):
             raise RuntimeError("analysis thread did not start; the saved analysis remains resumable")
 
     def _stop_analysis(self) -> None:
+        job = self._preparation_job
+        if job is not None:
+            self._analysis_cancel_requested = True
+            job.cancel()
+            self.stop_analysis_button.setEnabled(False)
+            self.stage_label.setText('正在安全停止准备…')
+            return
+        if self._analysis_log_run is not None and self._analysis_log_run.launch_recovery is not None:
+            return
+        copies = [job for job in self._copy_preparation_jobs if job.active or job.has_pending_ownership]
+        if copies:
+            for job in copies:
+                job.cancel()
+            self.stage_label.setText('正在安全停止复制…')
+            return
         run = self._analysis_log_run
         if run is not None and run.cleanup_error is not None:
             self._finalize_analysis_log_run(run.token)
@@ -13445,13 +13638,13 @@ class AnalysisPage(QWidget):
 
     @Slot()
     def _on_analysis_worker_started(self) -> None:
-        if self._thread is None:
+        if self._thread is None or (self._analysis_log_run is not None and self._analysis_log_run.launch_recovery is not None):
             return
         self._analysis_worker_has_started = True
         self._on_progress("分析工作线程已启动，正在准备输入文件", 0.5)
 
     def _verify_analysis_worker_started(self) -> None:
-        if self._thread is None or self._analysis_worker_has_started:
+        if self._preparation_active() or self._thread is None or self._analysis_worker_has_started:
             return
         message = (
             "分析工作线程在 5 秒内没有启动。AutoGMX 已停止空转，"
@@ -14078,6 +14271,21 @@ class AnalysisPage(QWidget):
         run = self._analysis_log_run
         if run is None or run.token != token or run.cleanup_started:
             return
+        if run.launch_recovery is not None:
+            if run.finish_requested and run.presentation_finished and run.worker_finished and not run.terminal_pending:
+                recovery = run.launch_recovery
+                if not recovery.logs_finished.is_set():
+                    if run.tail is not None:
+                        run.tail.close()
+                        run.tail = None
+                    self._append_analysis_log('分析启动恢复的日志收尾已完成。')
+                    # No later GUI finalization may append under a lease the
+                    # background recovery is now allowed to release.
+                    run.live_path = None
+                    recovery.logs_finished.set()
+            return
+        if self._preparation_job is not None:
+            return
         if not (run.finish_requested and run.presentation_finished and run.worker_finished) or run.terminal_pending:
             return
         run.cleanup_started = True
@@ -14126,6 +14334,7 @@ class AnalysisPage(QWidget):
             QTimer.singleShot(0, self._start_next_batch_job)
             return
         self.run_button.setEnabled(True)
+        self.resume_analysis_button.setEnabled(True)
         self.stop_analysis_button.setEnabled(False)
         if self._analysis_cancel_requested:
             self.run_button.setText("从断点继续分析")
@@ -14140,6 +14349,7 @@ class AnalysisPage(QWidget):
             "analysis_cpu_threads", "generate_complex_only", "animation_max_frames",
             "animation_fps", "multimer_mode", "report_language",
             "rmsd_reference_mode", "residue_focus_panel",
+            "analysis_checks_group", "output", "dataset_panel", "clear_files_button",
         )
         for name in names:
             control = getattr(self, name, None)
@@ -14457,6 +14667,7 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or self._preparation_active()
             or self._completion_validation_job is not None
             or (self._analysis_log_run is not None and self._analysis_log_run.finish_requested
                 and not self._analysis_log_run.cleanup_started)
@@ -14468,6 +14679,22 @@ class AnalysisPage(QWidget):
             or self._residue_dynamics_thread is not None
             or self._comparison_thread is not None
         )
+
+    def _preparation_active(self):
+        job = self._preparation_job
+        return bool((job is not None and (job.active or job.has_pending_ownership))
+            or any(item.active or item.has_pending_ownership for item in self._copy_preparation_jobs)
+            or (self._analysis_log_run is not None and self._analysis_log_run.launch_recovery is not None))
+
+    def _register_copy_preparation(self, job):
+        self._copy_preparation_jobs.add(job)
+        self.destroyed.connect(job.detach)
+        job.exited.connect(self._on_copy_preparation_exited)
+
+    @Slot(object)
+    def _on_copy_preparation_exited(self, context):
+        self._copy_preparation_jobs = {job for job in self._copy_preparation_jobs
+            if job.context != context or job.active or job.has_pending_ownership}
 
 
 def _load_wsl_settings():

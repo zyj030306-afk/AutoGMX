@@ -59,9 +59,13 @@ def normalized_returncode(value: object) -> int | None:
     raise ValueError("invalid returncode")
 
 
+_UNREAD_IDENTITY = object()
+
+
 class CommandLogTail:
     def __init__(
-        self, path: Path, *, start_offset: int = 0, limits: LogLimits = LogLimits()
+        self, path: Path, *, start_offset: int = 0, limits: LogLimits = LogLimits(),
+        initial_identity=_UNREAD_IDENTITY,
     ) -> None:
         if start_offset < 0:
             raise ValueError("start_offset must be nonnegative")
@@ -84,6 +88,11 @@ class CommandLogTail:
         self._io_attempts = 0
         self._retry_at = 0.0
         self._terminal = False
+        if initial_identity is not _UNREAD_IDENTITY:
+            # Recovery preparation already sampled this metadata off-thread.
+            # The normal bounded read path still detects replacement/truncation.
+            self._identity = initial_identity
+            return
         try:
             stat = self.path.stat()
             self._identity = (stat.st_dev, stat.st_ino)

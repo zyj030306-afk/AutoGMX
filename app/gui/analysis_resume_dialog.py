@@ -10,8 +10,9 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QVBoxLayout,
 )
 
-from analysis.resume import InputIdentity, ResumeInspection, ResumeStatus, copy_resume_request_as_new, input_relocation_key
+from analysis.resume import InputIdentity, ResumeInspection, ResumeStatus, input_relocation_key
 from .analysis_resume_worker import AnalysisResumeIOWorker
+from .analysis_preparation import AnalysisPreparationJob, PreparationContext
 from .safe_inputs import WheelSafeComboBox
 from workflow.file_identity import StrongFileIdentityRegistry
 
@@ -52,6 +53,11 @@ class AnalysisResumeDialog(QDialog):
         self._worker = None
         self._cancel_event = None
         self._dismiss_pending = False
+        self._preparation_job = None
+        self._copy_outcome = None
+        self._copy_exited = False
+        self._copy_token = 0
+        self._picking_target = False
         self.setWindowTitle("续分析预览（只读）")
         self.resize(820, 620)
         layout = QVBoxLayout(self)
@@ -95,7 +101,7 @@ class AnalysisResumeDialog(QDialog):
             self.progress.setRange(0, 0)
 
     def start_inspection(self):
-        if self._thread is not None:
+        if self._thread is not None or self._preparation_busy():
             return
         self.inspection = None
         self._set_busy(True)
@@ -182,13 +188,13 @@ class AnalysisResumeDialog(QDialog):
             self.propose_relocation(role, Path(path))
 
     def propose_relocation(self, role, path):
-        if self._thread is not None:
+        if self._thread is not None or self._preparation_busy():
             return
         self.proposed_relocations[str(role)] = Path(path)
         self.start_inspection()
 
     def _propose_action(self, action):
-        if self.inspection is None or self._thread is not None:
+        if self.inspection is None or self._thread is not None or self._preparation_busy():
             return
         if action == "resume" and not self.confirm_button.isEnabled():
             return
@@ -207,19 +213,104 @@ class AnalysisResumeDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir)))
 
     def _copy_as_new(self):
-        target = QFileDialog.getExistingDirectory(self, "选择不同的空输出目录")
-        if not target:
+        if self.inspection is None or self._thread is not None or self._preparation_busy() or self._picking_target:
             return
+        owner = self.parent()
         try:
-            request = copy_resume_request_as_new(
-                self.inspection, Path(target), proposed_relocations=dict(self.proposed_relocations),
-            )
-        except (OSError, TypeError, ValueError) as exc:
+            if hasattr(owner, 'has_active_work') and (owner.has_active_work() or owner._batch_active):
+                raise ValueError('请等待当前分析工作完成后再复制。')
+            self._picking_target = True
+            target = QFileDialog.getExistingDirectory(self, "选择不同的空输出目录")
+            if not target:
+                return
+            if self._preparation_busy() or (hasattr(owner, 'has_active_work')
+                    and (owner.has_active_work() or owner._batch_active)):
+                raise ValueError('当前已有分析工作，无法复制。')
+            self._copy_token += 1
+            context = PreparationContext(self._copy_token, 'copy', self.output_dir, Path(target),
+                                         self.inspection.request.get('request_digest'))
+            job = AnalysisPreparationJob(context, self.inspection, dict(self.proposed_relocations),
+                                         identity_registry=self.identity_registry)
+            self.bind_preparation(job)
+            self._copy_outcome, self._copy_exited = None, False
+            if hasattr(owner, '_register_copy_preparation'):
+                owner._register_copy_preparation(job)
+            job.outcomeReady.connect(self._on_copy_outcome)
+            job.exited.connect(self._on_copy_exited)
+            job.start()
+        except Exception as exc:
+            job = self._preparation_job
+            if job is not None and (job.active or job.has_pending_ownership):
+                job.cancel()
+            else:
+                self.finish_preparation(False)
             QMessageBox.warning(self, "无法复制", str(exc))
+        finally:
+            self._picking_target = False
+
+    def _preparation_busy(self):
+        job = self._preparation_job
+        return job is not None and (job.active or job.has_pending_ownership)
+
+    def bind_preparation(self, job):
+        self._preparation_job = job
+        self.destroyed.connect(job.detach)
+        job.progress.connect(self._on_preparation_progress)
+        self._set_busy(True)
+        self.status_label.setText('正在复制分析请求…' if job.context.action == 'copy' else '正在准备分析…')
+
+    @Slot(object)
+    def _on_preparation_progress(self, progress):
+        job = self._preparation_job
+        if job is not None and progress.context == job.context and not job.cancel_event.is_set():
+            self._on_progress(progress.message, progress.percent)
+
+    def finish_preparation(self, launched):
+        job = self._preparation_job
+        if job is not None and (job.active or job.has_pending_ownership):
             return
-        QMessageBox.information(self, "已复制请求", f"已创建新的不可变请求，未启动分析。\n{request['output_dir']}")
+        self._preparation_job = None
+        if launched:
+            self.accept()
+        elif self._dismiss_pending:
+            super().reject()
+        elif self.inspection is not None:
+            self.render_inspection(self.inspection)
+            if job is not None and job.context.action == 'rerun':
+                self.rerun_button.setEnabled(True)
+
+    @Slot(object)
+    def _on_copy_outcome(self, outcome):
+        if self._preparation_job is not None and outcome.context == self._preparation_job.context:
+            self._copy_outcome = outcome
+            self._finish_copy()
+
+    @Slot(object)
+    def _on_copy_exited(self, context):
+        if self._preparation_job is not None and context == self._preparation_job.context:
+            self._copy_exited = True
+            self._finish_copy()
+
+    def _finish_copy(self):
+        outcome, job = self._copy_outcome, self._preparation_job
+        if outcome is None or not self._copy_exited or job is None or job.active:
+            return
+        if job.has_pending_ownership:
+            self.status_label.setText('复制清理失败；保留输出占用：' + outcome.message)
+            return
+        success = outcome.status == 'copied' and not job.cancel_event.is_set() and not self._dismiss_pending
+        self.finish_preparation(False)
+        if success:
+            QMessageBox.information(self, '已复制请求', f'已创建新的不可变请求，未启动分析。\n{outcome.context.target_dir}')
+        elif outcome.status == 'failed':
+            QMessageBox.warning(self, '无法复制', outcome.message)
 
     def reject(self):
+        if self._preparation_job is not None:
+            self._dismiss_pending = True
+            self._preparation_job.cancel()
+            self.status_label.setText('正在安全停止准备…')
+            return
         if self._thread is not None:
             self._dismiss_pending = True
             self._cancel_event.set()
@@ -228,7 +319,7 @@ class AnalysisResumeDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event):
-        if self._thread is not None:
+        if self._thread is not None or self._preparation_job is not None:
             event.ignore()
             self.reject()
         else:

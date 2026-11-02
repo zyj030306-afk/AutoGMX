@@ -2,6 +2,18 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-11-02 恢复／重跑／复制后台准备（未发行，Task 3 源码完成、待独立复审）
+
+[批准设计](2026-11-02-analysis-resume-preparation-design.md) · [实施计划与恢复检查点](2026-11-02-analysis-resume-preparation-plan.md) · [Task 3 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/task-3-report.md)。Task 1/2 已独立审查通过；本条记录不预先声明 Task 3 或最终整合审查通过。恢复、原参数新目录重跑及独立复制对话框使用后台准备；真实 Qt 350ms 事件屏障分别覆盖重新验证、严格残基目录解码、重跑源验证和复制，断言非 GUI 线程及至少五次心跳，不宣称真实大型轨迹性能基准。
+
+顺序为后台持租约完整验证／解码 → GUI 用同一验证数据装配原科学对象和冻结控件 → 后台再次验证、持久化确认、清除 stop、提交 running → 当前结果和准备生产者退出均到达 → 一次性租约交接 → 挂接日志并启动同一对象。准备前段取消保留原 stop；清除 stop 后、confirm 前取消保留 created 与已写入 resume_count，不能抹除历史或制造非法 created→cancelled；已提交后取消恢复 stop 和合法 cancelled。关闭对话框等待准备收尾，复制成功等待生产者退出及租约释放，不启动科学命令。
+
+唯一计划覆盖 `resume-preparation-covering-20261102-01` 为 **267 passed / 2 warnings / 283.74s / exit 0**（JUnit 283.730s），早于最终关闭／日志交接和恢复屏障修正，不是最终代码上的重复全覆盖。两条 pytest warning 为合成 XTCReader 析构缺 `_xdr`；原日志另有 64 条无效合成 TPR CRITICAL、1 条 netCDF4 WARNING，均保留。最终直接受影响六组节点 `resume-preparation-gui-finish-20261102-02` 为 **17 passed / 18.50s / native exit 0**（JUnit 18.042s），0 failures/errors/skips，无 pytest warning 汇总或日志 WARNING/TPR CRITICAL。
+
+失败不改写：此前 copy GREEN01 在进入 GUI 复制前写夹具 `analysis_sampling.json` 遇 PermissionError；缓冲 handshake 批次无最终结果，不计通过；旧 native-start-after 超时随后定向及覆盖通过，未追溯诊断为已知根因。新 finish-01 为 **15 passed / 1 failed / 33.70s**，native `-1073740791`、wrapper shell `1`；退出 Event 已置位但 GUI producer 标记未完成，日志屏障未释放，finally 再次超时。该新证据促成精确生产者核对：后台恢复确认真实退出后，仅移除其捕获的生产者，再完成日志关闭／最终写入后允许释放租约。新增 `after_delayed_gui_exit` 确定性测试不执行普通 GUI producer 完成处理，验证同一恢复路径仍安全收尾。保留低层 Qt/native 退出原因不明的限制；没有捕获额外 Qt fatal/QThread 析构诊断，不能仅凭 native code 指定原因。
+
+所有新产物位于 `D:/autogmx`，原四项未跟踪内容及全部失败现场保持。没有权限绕过、删除、版本变更、打包、推送、真实 MD/远端/Linux/HPC 或原生稳定性验收；首次新分析准备、批量恢复和缺完整 legacy builder 的迁移不在本轮闭合范围。历史 dated 记录按各自当时状态保留。
+
 ## 2026-10-28 分析完成阶段后台可信校验（未发行，源码修复与独立审查通过）
 
 [批准设计](2026-10-28-analysis-completion-validation-design.md) · [实施计划](2026-10-28-analysis-completion-validation-plan.md) · [Task 2 完整本机记录](D:/autogmx/tmp/sdd/2026-10-28-analysis-completion-validation/task-2-report.md) · [阶段报告](D:/autogmx/reports/AutoGMX-analysis-completion-validation-20261028.md) · [最终独立整合审查](D:/autogmx/tmp/sdd/2026-10-28-analysis-completion-validation/final-integration-review.md)。两项任务及最终整合审查均为规格 PASS / 质量 APPROVED，最终无可操作发现；审查代码范围 `66aff58..f0db33a`，之后仅文档收尾。完整可信加载、SHA256 与科学状态规则保持，完成校验移至后台；取消、任务身份、科学/校验线程退出及日志结束共同约束租约释放。校验进度最多每秒通知 10 次，原哈希/取消检查点及初始通知保持。

@@ -7,6 +7,7 @@ Connect an owner's destroyed signal to detach; the job itself has no parent.
 """
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -36,6 +37,7 @@ class PreparationReady:
     request_digest: str
     request: dict
     execution: DecodedFrozenExecution
+    session_log: tuple[Path, Path, int, tuple[int, int] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -59,7 +61,8 @@ class AnalysisPreparationWorker(QObject):
     progress = Signal(object)
     finished = Signal()
 
-    def __init__(self, context, inspection, relocations, *, cancel_event, identity_registry):
+    def __init__(self, context, inspection, relocations, *, cancel_event, identity_registry,
+                 prepare_session_log=False):
         super().__init__()
         self.context = context
         # Explicit reconstruction drops any capability: never deepcopy a proof.
@@ -78,6 +81,7 @@ class AnalysisPreparationWorker(QObject):
         self.outcome = None
         self.diagnostics = []
         self._last_progress_at = None
+        self.prepare_session_log = prepare_session_log
 
     def _check_cancel(self):
         if self.cancel_event.is_set():
@@ -175,7 +179,10 @@ class AnalysisPreparationWorker(QObject):
         self.digest = self.proof.request['request_digest']
         approved = resume.confirmed_resume_relocations(self.proof, proposed_relocations=self.relocations)
         execution = self._decode(self.proof.request, approved)
-        self.snapshot = PreparationReady(context, self.digest, deepcopy(self.proof.request), execution)
+        session_log = None
+        if self.prepare_session_log:
+            session_log = prepare_resume_session_log(context.target_dir, execution.decoded['selection'])
+        self.snapshot = PreparationReady(context, self.digest, deepcopy(self.proof.request), execution, session_log)
         # The GUI may mutate domain data while assembling; compare against the
         # private detached baseline before spending the original capability.
         self.payload = deepcopy(self.snapshot)
@@ -262,14 +269,16 @@ class AnalysisPreparationJob(QObject):
     _commitRequested = Signal(object, str)
     _abortRequested = Signal()
 
-    def __init__(self, context, inspection, proposed_relocations, *, identity_registry=None):
+    def __init__(self, context, inspection, proposed_relocations, *, identity_registry=None,
+                 prepare_session_log=False):
         super().__init__()
         self.context = context
         self.cancel_event = Event()
         self.thread = QThread()
         self.worker = AnalysisPreparationWorker(
             context, inspection, proposed_relocations, cancel_event=self.cancel_event,
-            identity_registry=identity_registry if identity_registry is not None else StrongFileIdentityRegistry())
+            identity_registry=identity_registry if identity_registry is not None else StrongFileIdentityRegistry(),
+            prepare_session_log=prepare_session_log)
         self._started = False
         self._active = False
         self._detached = False
@@ -474,3 +483,94 @@ class AnalysisPreparationJob(QObject):
         # Both producers have exited; deletion cannot race worker callbacks.
         from shiboken6 import delete
         delete(self.worker)
+
+
+def prepare_resume_session_log(root, selection):
+    """Prepare only presentation metadata, under the preparation lease/thread."""
+    directory = root / 'logs'
+    directory.mkdir(parents=True, exist_ok=True)
+    live, commands = directory / 'analysis_live.log', directory / 'commands.log'
+    try:
+        stat = commands.stat()
+        offset, identity = stat.st_size, (stat.st_dev, stat.st_ino)
+    except FileNotFoundError:
+        offset, identity = 0, None
+    with live.open('a', encoding='utf-8') as handle:
+        handle.write('\nAutoGMX 独立分析实时日志\n' + '=' * 72 + '\n'
+                     + f'开始时间：{datetime.now().astimezone().isoformat()}\n'
+                     + f'输出目录：{root}\n所选分析：' + ', '.join(selection) + '\n')
+    return live, commands, offset, identity
+
+
+_launch_recoveries = set()
+
+
+class AnalysisLaunchRecovery(QThread):
+    """Post-handoff rollback, owned by the science/log run, never its QWidget.
+
+    Stop is restored immediately. State waits actual scientific producer exit;
+    lease release additionally waits presentation drain. No GUI lease locks or
+    filesystem recovery calls, including native start-before/after exceptions.
+    """
+    stateRestored = Signal()
+    exited = Signal(object)
+
+    def __init__(self, context, digest, run_record, science_finished, message):
+        super().__init__()
+        self.context, self.digest = context, digest
+        self.run_record = run_record
+        self.science_finished = science_finished
+        self.logs_finished = Event()
+        self.message = message
+        self.error = None
+        self.released = False
+        self.active = False
+        self._detached = False
+        self._native_started = Event()
+        self.started.connect(self._native_started.set, Qt.DirectConnection)
+        self.finished.connect(self._finished)
+
+    def start(self):
+        _launch_recoveries.add(self)
+        self.active = True
+        try:
+            super().start()
+            if not (self.isRunning() or self._native_started.is_set()):
+                raise RuntimeError('Launch recovery thread did not start')
+        except Exception as exc:
+            self.error = str(exc)
+            if not (self.isRunning() or self._native_started.is_set()):
+                self.active = False
+                self.exited.emit(self.context)
+
+    def run(self):
+        try:
+            request_stop(self.context.target_dir, scope='analysis', reason=self.message)
+            self.science_finished.wait()
+            state = resume.read_resume_state(self.context.target_dir)
+            if state['state'] in {'running', 'preparing_environment'}:
+                resume.transition_resume_state(self.context.target_dir, 'cancelled',
+                    request_digest=self.digest, lease=self.run_record.owned_lease)
+            self.stateRestored.emit()
+            self.logs_finished.wait()
+            self.run_record.owned_lease.close()
+            self.released = True
+        except Exception as exc:
+            self.error = str(exc)
+
+    @Slot()
+    def detach(self):
+        self._detached = True
+        # No widget remains to present a tail. Science barrier still applies.
+        self.logs_finished.set()
+
+    @Slot()
+    def _finished(self):
+        self.active = False
+        if self.released:
+            self.run_record.owned_lease = None
+            _launch_recoveries.discard(self)
+        else:
+            self.run_record.cleanup_error = self.error
+        if not self._detached:
+            self.exited.emit(self.context)
