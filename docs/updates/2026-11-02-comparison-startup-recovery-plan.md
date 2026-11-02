@@ -40,19 +40,48 @@
 - [ ] Add failing maintained tests before production edits. Existing D probe demonstrates three original defects; import/adapt its contracts, do not repeat it merely to recover evidence. Use controlled runnable trust seam only for lifetime tests and label this boundary. Preserve separate real trust integration tests.
 
 ```python
+from types import SimpleNamespace
+import pytest
+from shiboken6 import delete
+from analysis.comparison import ComparisonRequest
+from app.gui import main_window as gui
+
 @pytest.mark.parametrize('kind', ['comparison', 'color'])
-@pytest.mark.parametrize('failure', ['constructor', 'move_false', 'move_raise', 'start_before', 'start_noop'])
-def test_failed_start_finishes_once_and_can_retry(...):
-    # Set a real page, frozen ComparisonRequest and immutable completed color
-    # report/results snapshot. Inject only the listed QObject/QThread boundary.
-    invoke_existing_entry(kind)
-    assert startup_exception_did_not_escape
-    assert not page.has_active_work()
-    assert page._comparison_thread is None
-    assert page.run_button.isEnabled()
-    assert page._comparison_status == ('failed' if kind == 'comparison' else 'succeeded')
-    assert source_and_existing_report_bytes == before
-    # A new explicit call after disposal starts exactly one current producer.
+def test_constructor_failure_returns_retryable_ui(tmp_path, monkeypatch, keep_qapplication_alive, kind):
+    monkeypatch.setattr(gui.QTimer, 'singleShot', lambda *_args: None)
+    monkeypatch.setattr(gui, 'restore_comparison_request',
+        lambda *_a, **_k: SimpleNamespace(state='runnable', message=''))
+    page = gui.AnalysisPage()
+    request = ComparisonRequest('ref', ('cmp',), ('rmsd',), tmp_path / 'comparison')
+    report = tmp_path / 'previous-report.md'
+    before = b'original completed report'
+    report.write_bytes(before)
+    def fail(*_args, **_kwargs):
+        raise RuntimeError('injected constructor failure')
+    try:
+        if kind == 'color':
+            page._completed_comparison_results = (object(),)
+            page._completed_comparison_root = request.output_root
+            page._completed_comparison_report = report
+            page._pending_comparison_request = request
+            page._comparison_status = 'succeeded'
+            monkeypatch.setattr(gui, 'ComparisonColorRerenderWorker', fail)
+            page._start_comparison_color_rerender({'ref': '#123456', 'cmp': '#ABCDEF'})
+        else:
+            monkeypatch.setattr(gui, 'ComparisonWorker', fail)
+            page._start_comparison(request, {'ref': object(), 'cmp': object()})
+        assert not page.has_active_work()
+        assert page._comparison_thread is None
+        assert page.run_button.isEnabled()
+        assert not page.stop_analysis_button.isEnabled()
+        assert page._comparison_status == ('failed' if kind == 'comparison' else 'succeeded')
+        assert report.read_bytes() == before
+        if kind == 'color':
+            assert page._pending_comparison_request is request
+            assert page._completed_comparison_report == report
+    finally:
+        page._analysis_eta_timer.stop()
+        delete(page)
 ```
 
 Also test QThread constructor/wiring exceptions, malformed/late/double callback identity, native-start-after error and terminal/exit ordering. Use a real worker loop waiting on a bounded Event: start the real QThread then raise from its Python start wrapper; wait for actual worker entry and hold it so activity/button/close/new-run guards can be asserted. After setting cancellation, late worker success must not publish success or commit rerender colors. Release event and await actual exit, then assert final status/report and one explicit retry. Native producer finish may be delivered before the queued terminal; cover no terminal and out-of-order delivery with event synchronization, never arbitrary long sleeps. Cleanup every test's live native thread in finally without destroying it early.
