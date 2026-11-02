@@ -1,0 +1,99 @@
+# Comparison Startup Recovery Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development, one bounded implementation deliverable, independent spec/quality task review, then final whole-phase review. User already chose this workflow and approved this design; do not ask again.
+
+**Goal:** Comparison and color rerender startup failures leave a visible, retryable state only after actual producer cleanup, preserving existing reports and scientific identity.
+
+**Architecture:** Give both existing launch entry points a shared, comparison-specific startup/disposition boundary inside AnalysisPage. Track generation, kind and concrete objects; distinguish proven-never-started disposal from retained, cancelled running producers. Preserve existing terminal relays, trusted loader, comparison engine and rerender worker; use actual thread exit to complete recovery and release admission.
+
+**Tech Stack:** Python, PySide6 QObject/QThread/signals, threading.Event, pytest, existing trusted comparison/publication interfaces.
+
+**Spec:** `docs/updates/2026-11-02-comparison-startup-recovery-design.md`, explicitly approved by user 2026-11-02. Previous background resume phase is complete and must not be repeated.
+
+## Global Constraints
+
+- Ordinary comparison startup failure displays its reason and restores retry only after producer/object cleanup; no success, result creation or deletion is claimed.
+- Color startup failure preserves the original completed report, results and committed color request. It shows update failure and restores the original report after cleanup; no scientific metric recomputation.
+- Match current generation and concrete objects; late started/progress/success cannot overwrite startup failure or dispose another task. Existing stale-thread scheduled retry remains one-shot, never a polling loop.
+- Cover constructor, thread constructor, wiring, moveToThread false/raise, start-before/after/noop failures. Only proven-never-started workers can be directly deleted; started/finished or uncertain threads remain retained until safe actual exit. Uncertainty stays visible/conservative.
+- After native start failure, set that task's cancellation event and retain activity protection until actual producer exit. No GUI wait, terminate or processEvents loop for production cleanup. A terminal signal is not proof of producer exit.
+- During cleanup block duplicate comparison/rerender and related new-analysis admission. Explicit retry after cleanup launches once. Preserve unrelated batch completion and previous resume/preparation behavior.
+- Preserve full trust/SHA256/evidence loaders, comparison algorithms, numerical results, source files, manifests and saved requests. Color rerender never invokes comparison engine/MD. No weakened checks or suppressed production diagnostics.
+- All generated scripts/evidence/logs/reports/cache/bytecode/test output under D:/autogmx. Use unique stock D:/autogmx/scripts/Run-AutoGMXTests.ps1 runs (exits caller). Tests sequential, no source edits during runs; no ACL/TEMP changes, historical cleanup, deletion or denied-path traversal.
+- Maintain source/test source/docs in current checkout; apply_patch source edits; explicit local Git staging. Preserve original None/ and three docs/superpowers/plans untracked entries. No version bump, push, release, package or actual MD/remote/Linux/HPC execution.
+- Current permissions are unrestricted with approval policy never: omit sandbox_permissions in every exec call. Do not copy earlier escalation parameters.
+- No implementer/reviewer subagents. Controller delegates reviews. Exclude initial-new-analysis async conversion, comparison trust-loader performance/reuse redesign, generic destroyed-page task retention, old native/PermissionError root causes and production acceptance.
+
+## File map
+
+- `app/gui/main_window.py`: existing comparison admission, launch, terminals and thread cleanup; add only local startup/disposition state/helpers needed by these paths. Do not build a generic job framework.
+- `tests/test_analysis_comparison_startup_recovery.py` (new): maintained failure/cleanup/retry tests with real QObject/QThread events and immutable report snapshots.
+- `tests/test_analysis_comparison_lifecycle_v0613.py`, `tests/test_analysis_comparison_color_gui_v0614.py`: change only concrete affected assertions/fixtures while retaining stale generation and no-science checks.
+- This plan and `docs/updates/README.md`: exact implementation/test/review status, preserving historical evidence.
+
+### Task 1: Safe comparison and color startup failure recovery
+
+**Consumes:** Existing `_start_comparison(request, datasets=None)`, `_start_comparison_color_rerender(colors)`, generation-bound ComparisonTerminalRelay, `_on_comparison_thread_finished`, `restore_comparison_request`, `_run`, `has_active_work` and manual comparison availability.
+
+**Produces:** Same callable entry points with contained failures; ordinary failed or original color succeeded/retryable only after cleanup. Private helpers/fields are comparison-specific; report their names and disposition contract. No downstream task requires a new public API.
+
+- [ ] Add failing maintained tests before production edits. Existing D probe demonstrates three original defects; import/adapt its contracts, do not repeat it merely to recover evidence. Use controlled runnable trust seam only for lifetime tests and label this boundary. Preserve separate real trust integration tests.
+
+```python
+@pytest.mark.parametrize('kind', ['comparison', 'color'])
+@pytest.mark.parametrize('failure', ['constructor', 'move_false', 'move_raise', 'start_before', 'start_noop'])
+def test_failed_start_finishes_once_and_can_retry(...):
+    # Set a real page, frozen ComparisonRequest and immutable completed color
+    # report/results snapshot. Inject only the listed QObject/QThread boundary.
+    invoke_existing_entry(kind)
+    assert startup_exception_did_not_escape
+    assert not page.has_active_work()
+    assert page._comparison_thread is None
+    assert page.run_button.isEnabled()
+    assert page._comparison_status == ('failed' if kind == 'comparison' else 'succeeded')
+    assert source_and_existing_report_bytes == before
+    # A new explicit call after disposal starts exactly one current producer.
+```
+
+Also test QThread constructor/wiring exceptions, malformed/late/double callback identity, native-start-after error and terminal/exit ordering. Use a real worker loop waiting on a bounded Event: start the real QThread then raise from its Python start wrapper; wait for actual worker entry and hold it so activity/button/close/new-run guards can be asserted. After setting cancellation, late worker success must not publish success or commit rerender colors. Release event and await actual exit, then assert final status/report and one explicit retry. Native producer finish may be delivered before the queued terminal; cover no terminal and out-of-order delivery with event synchronization, never arbitrary long sleeps. Cleanup every test's live native thread in finally without destroying it early.
+
+- [ ] Run unique `comparison-startup-red-20261102-*` using stock wrapper on only new tests; record expected failing nodes. Do not modify source while running.
+- [ ] Implement shared startup/disposition in the existing page. Establish current task identity before wiring; retain references around start. Treat explicit move false as failure (old API None remains accepted). Detect silent native start no-op via available real QThread state; do not use fake-thread compatibility branches in production. Adapt test fakes to expose honest lifecycle observations if needed.
+
+```python
+# Required ordering, not a new framework:
+# capture kind/generation/prior color publication
+# construct -> bind disposal/exit observation -> move -> wire -> start
+# except before proven start: dispose exactly owned objects -> finalize failure
+# except after/uncertain start: latch failure -> cancel -> retain until actual exit
+# actual exit for same identity: finalize failure once -> restore retry/report
+```
+
+Keep a failed-start latch distinct from ordinary successful terminal state so stale signals cannot overwrite it. Do not automatically requeue a failed color request forever; retain original committed colors and allow deliberate later retry. Continue the existing single scheduled replacement behavior for a previously invalidated worker, without allowing old cleanup to alter a new run. Ensure `_run` and comparison entry guards prevent overlapping work during cleanup; terminal handlers must not make shared controls imply a disposed thread before actual exit.
+
+- [ ] Run focused GREEN of the new file; resolve concrete failures and retain all prior runs. Self-review original color bytes/results/request, thread ownership, started-versus-unstarted disposal, stale generation and cleanup admission. Do not expand to unrelated performance/reuse changes.
+- [ ] Once focused tests pass, run ONE covering batch with unique name (increment suffix if occupied):
+
+```powershell
+& 'D:\autogmx\scripts\Run-AutoGMXTests.ps1' -RunName 'comparison-startup-covering-20261102-01' -TestArguments @(
+ 'tests/test_analysis_comparison_startup_recovery.py',
+ 'tests/test_analysis_comparison_gui_v0613.py',
+ 'tests/test_analysis_comparison_lifecycle_v0613.py',
+ 'tests/test_analysis_comparison_color_gui_v0614.py',
+ 'tests/test_analysis_comparison_cross_tree.py',
+ 'tests/test_analysis_comparison_trust_v0614.py',
+ 'tests/test_analysis_preparation_gui.py::test_pending_ownership_blocks_admission_and_unstarted_science_timeout',
+ 'tests/test_analysis_preparation_gui.py::test_page_cancellation_at_every_handshake', '-q')
+```
+
+Subsequent testing only for concrete failures/amended nodes. Report exact warnings/native statuses, interrupted runs and fixture limitations. Do not run the earlier267-case resume covering again.
+
+- [ ] Update plan and docs/updates README with exact results and remaining review gates, inspect whitespace/diff, explicitly commit intended source/test/docs. Write full `task-1-report.md` under this plan's D: workspace with BASE/HEAD, file list, commands/results/diagnostics, self-review and remaining risks. Return only status, commits, one-line test summary and concerns; no nested agent review.
+
+## Review and closure
+
+Controller records BASE before dispatch, writes exact BASE..HEAD diff package to D:, dispatches independent task review (spec PASS and quality APPROVED both required), then strongest-available-model whole-phase integration review. Use skill fix-loop if findings occur, without pausing for approval already provided. Final report D:/autogmx/reports/AutoGMX-comparison-startup-recovery-20261102.md. Preserve D: ledger/workspace instead of deleting historical evidence. Reports are source verification, not native/scientific/remote acceptance; no release/version change.
+
+## Plan self-review
+
+One cohesive task implements both entries and their shared lifetime rules, so no artificial inter-task interface or duplicated implementation is required. All three observed failures and the approved started/uncertain/late-message/collision boundaries map to the new test deliverable. Existing real trust/no-science/stale-retry gates remain in the covering batch. No placeholder implementation or unrelated subsystem is requested; pseudocode records ordering while the existing concrete callbacks remain authoritative.
