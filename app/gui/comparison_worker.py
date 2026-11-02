@@ -59,11 +59,12 @@ class ComparisonWorker(QObject):
     failed = Signal(str)
     cancelled = Signal(str)
 
-    def __init__(self, request, datasets, cancel_event) -> None:
+    def __init__(self, request, datasets, cancel_event, *, startup_gate=None) -> None:
         super().__init__()
         self.request = request
         self.datasets = datasets
         self.cancel_event = cancel_event
+        self.startup_gate = startup_gate
 
     def _cancelled(self) -> bool:
         event = self.cancel_event
@@ -74,6 +75,11 @@ class ComparisonWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        if self.startup_gate is not None:
+            self.startup_gate.wait()
+            if self._cancelled():
+                self.cancelled.emit("comparison startup cancelled")
+                return
         self.started.emit()
         try:
             engine = ComparisonEngine(
@@ -101,12 +107,13 @@ class ComparisonColorRerenderWorker(QObject):
     failed = Signal(str)
     cancelled = Signal(str)
 
-    def __init__(self, results, output_root, system_colors, cancel_event) -> None:
+    def __init__(self, results, output_root, system_colors, cancel_event, *, startup_gate=None) -> None:
         super().__init__()
         self.results = tuple(results)
         self.output_root = output_root
         self.system_colors = dict(system_colors)
         self.cancel_event = cancel_event
+        self.startup_gate = startup_gate
 
     def _cancelled(self) -> bool:
         checker = getattr(self.cancel_event, "is_set", None)
@@ -114,6 +121,11 @@ class ComparisonColorRerenderWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        if self.startup_gate is not None:
+            self.startup_gate.wait()
+            if self._cancelled():
+                self.cancelled.emit("comparison color startup cancelled")
+                return
         self.started.emit()
         try:
             from analysis.comparison_plotting import rerender_pairwise_plots

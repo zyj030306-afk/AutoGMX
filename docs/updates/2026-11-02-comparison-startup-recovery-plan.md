@@ -27,6 +27,7 @@
 ## File map
 
 - `app/gui/main_window.py`: existing comparison admission, launch, terminals and thread cleanup; add only local startup/disposition state/helpers needed by these paths. Do not build a generic job framework.
+- `app/gui/comparison_worker.py`: if required to uphold the original-report contract, add an optional comparison-only execution admission gate. GUI opens it only after native start returns successfully and current lifecycle is confirmed; on startup failure it cancels and releases the gate so a live thread exits without executing the engine/rerender. Existing direct worker construction/run remains compatible. This scoped file extension was recorded as a controller ruling after self-review; no scientific or publication algorithm redesign.
 - `tests/test_analysis_comparison_startup_recovery.py` (new): maintained failure/cleanup/retry tests with real QObject/QThread events and immutable report snapshots.
 - `tests/test_analysis_comparison_lifecycle_v0613.py`, `tests/test_analysis_comparison_color_gui_v0614.py`: change only concrete affected assertions/fixtures while retaining stale generation and no-science checks.
 - This plan and `docs/updates/README.md`: exact implementation/test/review status, preserving historical evidence.
@@ -100,6 +101,8 @@ Also test QThread constructor/wiring exceptions, malformed/late/double callback 
 
 Keep a failed-start latch distinct from ordinary successful terminal state so stale signals cannot overwrite it. Do not automatically requeue a failed color request forever; retain original committed colors and allow deliberate later retry. Continue the existing single scheduled replacement behavior for a previously invalidated worker, without allowing old cleanup to alter a new run. Ensure `_run` and comparison entry guards prevent overlapping work during cleanup; terminal handlers must not make shared controls imply a disposed thread before actual exit.
 
+If native thread work could begin before `thread.start()` returns, gate entry to the existing worker's actual engine/rerender. A start-after error must cancel and release that wait without running science or touching prior publication; a successful start opens the gate exactly once. Test this with the real ComparisonWorker/ComparisonColorRerenderWorker and injected engine/rerender sentinels, preserving prior report bytes and committed request. Merely preserving GUI pointers does not prove prior files stayed intact. Add only directly affected tests after the initial covering run, accurately marking that batch as pre-gate evidence; do not repeat it.
+
 - [ ] Run focused GREEN of the new file; resolve concrete failures and retain all prior runs. Self-review original color bytes/results/request, thread ownership, started-versus-unstarted disposal, stale generation and cleanup admission. Do not expand to unrelated performance/reuse changes.
 - [ ] Once focused tests pass, run ONE covering batch with unique name (increment suffix if occupied):
 
@@ -120,6 +123,18 @@ Subsequent testing only for concrete failures/amended nodes. Report exact warnin
 - [ ] Update plan and docs/updates README with exact results and remaining review gates, inspect whitespace/diff, explicitly commit intended source/test/docs. Write full `task-1-report.md` under this plan's D: workspace with BASE/HEAD, file list, commands/results/diagnostics, self-review and remaining risks. Return only status, commits, one-line test summary and concerns; no nested agent review.
 
 ## Review and closure
+
+### Task 1 implementation checkpoint (2026-11-02)
+
+Implementation and implementer self-review complete; independent task spec/quality and whole-phase review remain pending. `ComparisonStartup`, the existing generation relay, `_launch_comparison_producer`, `_release_comparison_producer`, `_finish_comparison_startup_failure`, and `_comparison_terminal_controls` implement one comparison-specific ownership/disposition boundary. Execution-gate file-map extension above is implemented with default-None compatibility for direct workers. No scientific algorithms, loaders, hashes, manifests, saved requests or numerical calculations were changed.
+
+- Maintained tests were added before production edits. RED `comparison-startup-red-20261102-01`: **20 failed / 60.98s / exit1**. Fourteen cases prove missing startup recovery; six native cases had a local subclass Slot dispatch/entry timeout, so they do not establish native-after-start RED. That fixture was corrected to a module-level QObject slot after initial production edits; no retroactive RED/reversion claim.
+- Focused GREEN `comparison-startup-green-20261102-01`: **20 passed / 7.56s / exit0**. Expanded uncertainty/delayed-terminal/identity/stop cases: `comparison-startup-green-20261102-02`, **24 passed / 7.58s / exit0**.
+- ONE specified covering `comparison-startup-covering-20261102-01`: **79 passed / 149.78s / exit0**, before execution-gate strengthening. Kept native statuses, immutable bytes and exact commands in the D: report; no interrupted runs. Optional netCDF4 WARNING and five invalid synthetic TPR CRITICAL diagnostics remain in its pytest.log; no pytest warning summary or native crash.
+- Concrete post-covering race found in self-review: preserving publication pointers cannot prevent native work entering publication before a start-wrapper exception. Controller-authorized minimal gate now releases science only after confirmed successful start; failure cancels before opening it. Real production-worker Event entry tests prove zero engine/rerender/report calls on failed native start and exactly one admitted operation on success, preserving original report/source bytes and failed-color committed requests. Only amended startup tests plus existing direct-worker success/cancel/no-science nodes rerun: `comparison-startup-gate-20261102-01`, **31 passed / 14.08s / exit0**. Covering was not repeated.
+- Lifecycle/cross-tree fakes gained honest `isRunning`/`isFinished` observations; no production fake-thread branch or weakened trust assertions. Existing original four untracked entries and historical diagnostic evidence untouched. All generated output under D:/autogmx; no push, version, packaging, remote or real MD work.
+
+Full report: `D:/autogmx/tmp/sdd/2026-11-02-comparison-startup-recovery/task-1-report.md`. Checkboxes above remain the task contract; this checkpoint records implementation evidence, not independent review approval.
 
 Controller records BASE before dispatch, writes exact BASE..HEAD diff package to D:, dispatches independent task review (spec PASS and quality APPROVED both required), then strongest-available-model whole-phase integration review. Use skill fix-loop if findings occur, without pausing for approval already provided. Final report D:/autogmx/reports/AutoGMX-comparison-startup-recovery-20261102.md. Preserve D: ledger/workspace instead of deleting historical evidence. Reports are source verification, not native/scientific/remote acceptance; no release/version change.
 

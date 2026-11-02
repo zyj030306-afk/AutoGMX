@@ -7422,33 +7422,71 @@ class BatchTerminalRelay(QObject):
         )
 
 
+@dataclass
+class ComparisonStartup:
+    """Ownership and failed-start latch for one comparison producer only."""
+
+    generation: int
+    kind: str
+    cancel_event: threading.Event
+    thread: object = None
+    worker: object = None
+    relay: object = None
+    failure: str | None = None
+    prior_publication: tuple | None = None
+    execution_gate: threading.Event = field(default_factory=threading.Event)
+
+
 class ComparisonTerminalRelay(QObject):
     """Freeze comparison generation while delivering worker signals on GUI thread."""
 
-    def __init__(self, page, generation: int) -> None:
+    def __init__(self, page, generation: int, startup=None) -> None:
         super().__init__(page)
         self.page = page
         self.generation = int(generation)
+        self.startup = startup
+
+    def _accepts(self) -> bool:
+        task = self.startup
+        return task is None or (
+            self.page._comparison_startup is task
+            and self.page._comparison_thread is task.thread
+            and task.worker is (
+                self.page._comparison_color_worker if task.kind == "color"
+                else self.page._comparison_worker
+            )
+        )
+
+    @Slot()
+    def on_thread_finished(self) -> None:
+        task = self.startup
+        if task is not None:
+            self.page._on_comparison_thread_finished(task.thread, task)
 
     @Slot(object)
     def on_finished(self, payload: object) -> None:
-        self.page._on_comparison_finished(payload, self.generation)
+        if self._accepts():
+            self.page._on_comparison_finished(payload, self.generation)
 
     @Slot()
     def on_started(self) -> None:
-        self.page._on_comparison_started(self.generation)
+        if self._accepts():
+            self.page._on_comparison_started(self.generation)
 
     @Slot(str, float)
     def on_progress(self, message: str, percent: float) -> None:
-        self.page._on_comparison_progress(message, percent, self.generation)
+        if self._accepts():
+            self.page._on_comparison_progress(message, percent, self.generation)
 
     @Slot(str)
     def on_failed(self, message: str) -> None:
-        self.page._on_comparison_failed(message, self.generation)
+        if self._accepts():
+            self.page._on_comparison_failed(message, self.generation)
 
     @Slot(str)
     def on_cancelled(self, message: str) -> None:
-        self.page._on_comparison_cancelled(message, self.generation)
+        if self._accepts():
+            self.page._on_comparison_cancelled(message, self.generation)
 
 
 class VmdProbeWorker(QObject):
@@ -7998,6 +8036,7 @@ class AnalysisPage(QWidget):
         self._completed_comparison_results: tuple[object, ...] = ()
         self._comparison_status = "idle"
         self._comparison_terminal_seen = False
+        self._comparison_startup: ComparisonStartup | None = None
         self._comparison_schedule_token = 0
         self._scheduled_comparison = None
         self._comparison_retry_queued = False
@@ -12331,9 +12370,20 @@ class AnalysisPage(QWidget):
         self._start_comparison(request, datasets)
 
     def _start_comparison(self, request: ComparisonRequest, datasets=None) -> None:
-        if request is None:
+        if request is None or self._closing:
             return
         available_datasets = dict(datasets or self._comparison_datasets)
+        if self._comparison_thread is not None:
+            task = self._comparison_startup
+            # Only an invalidated old producer may queue a replacement. A
+            # failed-start cleanup is not an automatic retry request.
+            if (task is not None and task.failure is None
+                    and task.generation != self._comparison_generation):
+                self._scheduled_comparison = (
+                    request, available_datasets,
+                    self._batch_generation, self._comparison_schedule_token,
+                )
+            return
         decision = restore_comparison_request(
             comparison_request_json(request), available_datasets,
         )
@@ -12352,20 +12402,10 @@ class AnalysisPage(QWidget):
             self.stage_label.setText("比较已复用已验证的完整结果。")
             self._update_batch_report_buttons()
             return
-        if self._comparison_thread is not None:
-            # Do not discard a valid new request while an invalidated worker is
-            # still shutting down.  The thread-finished path performs one retry.
-            self._scheduled_comparison = (
-                request, available_datasets,
-                self._batch_generation, self._comparison_schedule_token,
-            )
-            return
         if self._comparison_cancel_event is not None:
             self._cancel_comparison("替换旧比较任务")
-        import threading
         self._comparison_cancel_event = threading.Event()
         self._comparison_generation += 1
-        generation = self._comparison_generation
         self._pending_comparison_request = request
         self._comparison_status = "running"
         self._update_manual_comparison_button()
@@ -12376,29 +12416,11 @@ class AnalysisPage(QWidget):
         self.run_button.setEnabled(False)
         self.stop_analysis_button.setEnabled(True)
         self.stage_label.setText("正在执行数据集比较…")
-        thread = QThread(self)
-        worker = ComparisonWorker(
-            request,
-            available_datasets,
-            self._comparison_cancel_event,
+        self._launch_comparison_producer(
+            "comparison", lambda: ComparisonWorker(
+                request, available_datasets, self._comparison_cancel_event,
+            ),
         )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        relay = ComparisonTerminalRelay(self, generation)
-        worker.started.connect(relay.on_started)
-        worker.progress.connect(relay.on_progress)
-        worker.finished.connect(relay.on_finished)
-        worker.failed.connect(relay.on_failed)
-        worker.cancelled.connect(relay.on_cancelled)
-        for signal in (worker.finished, worker.failed, worker.cancelled):
-            signal.connect(thread.quit)
-            signal.connect(worker.deleteLater)
-        thread.setProperty("autogmxComparisonGeneration", generation)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._on_comparison_thread_finished)
-        self._comparison_thread = thread
-        self._comparison_worker = worker
-        thread.start()
 
     def _start_comparison_color_rerender(self, colors: Mapping[str, str]) -> None:
         """Update completed comparison plots without starting analysis or MD."""
@@ -12418,38 +12440,122 @@ class AnalysisPage(QWidget):
             if dataset_id in colors
         )
         self._comparison_rerender_colors = frozen_colors
-        import threading
         self._comparison_cancel_event = threading.Event()
         self._comparison_generation += 1
-        generation = self._comparison_generation
         self._comparison_status = "running"
         self._comparison_terminal_seen = False
         self.stage_label.setText("正在仅更新比较图形颜色…")
-        thread = QThread(self)
-        worker = ComparisonColorRerenderWorker(
-            self._completed_comparison_results,
-            self._completed_comparison_root,
-            dict(frozen_colors),
-            self._comparison_cancel_event,
+        self.run_button.setEnabled(False)
+        self.stop_analysis_button.setEnabled(True)
+        self._update_manual_comparison_button()
+        self._update_batch_report_buttons()
+        self._launch_comparison_producer(
+            "color", lambda: ComparisonColorRerenderWorker(
+                self._completed_comparison_results,
+                self._completed_comparison_root,
+                dict(frozen_colors), self._comparison_cancel_event,
+            ),
         )
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        relay = ComparisonTerminalRelay(self, generation)
-        worker.started.connect(relay.on_started)
-        worker.progress.connect(relay.on_progress)
-        worker.finished.connect(relay.on_finished)
-        worker.failed.connect(relay.on_failed)
-        worker.cancelled.connect(relay.on_cancelled)
-        for signal in (worker.finished, worker.failed, worker.cancelled):
-            signal.connect(thread.quit)
-            signal.connect(worker.deleteLater)
-        thread.setProperty("autogmxComparisonGeneration", generation)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(self._on_comparison_thread_finished)
-        self._comparison_thread = thread
+
+    def _launch_comparison_producer(self, kind, make_worker) -> None:
+        """Contain construction through start, retaining any possible producer."""
+        task = ComparisonStartup(self._comparison_generation, kind, self._comparison_cancel_event)
+        if kind == "color":
+            task.prior_publication = (
+                self._pending_comparison_request, self._completed_comparison_results,
+                self._completed_comparison_root, self._completed_comparison_report,
+            )
+        self._comparison_startup = task
+        try:
+            task.worker = make_worker()
+            # Native start can succeed and its Python wrapper can still raise.
+            # Do not admit scientific/publication work until start is confirmed.
+            task.worker.startup_gate = task.execution_gate
+            if kind == "color":
+                self._comparison_color_worker = task.worker
+            else:
+                self._comparison_worker = task.worker
+            task.thread = QThread(self)
+            self._comparison_thread = task.thread
+            task.relay = ComparisonTerminalRelay(self, task.generation, task)
+            # Bind exit and worker disposal before moving or wiring execution.
+            task.thread.setProperty("autogmxComparisonGeneration", task.generation)
+            task.thread.finished.connect(task.relay.on_thread_finished)
+            task.thread.finished.connect(task.worker.deleteLater)
+            if task.worker.moveToThread(task.thread) is False:
+                raise RuntimeError("comparison worker moveToThread returned false")
+            task.thread.started.connect(task.worker.run)
+            task.worker.started.connect(task.relay.on_started)
+            task.worker.progress.connect(task.relay.on_progress)
+            task.worker.finished.connect(task.relay.on_finished)
+            task.worker.failed.connect(task.relay.on_failed)
+            task.worker.cancelled.connect(task.relay.on_cancelled)
+            for signal in (task.worker.finished, task.worker.failed, task.worker.cancelled):
+                signal.connect(task.thread.quit)
+            task.thread.start()
+            if not task.thread.isRunning() and not task.thread.isFinished():
+                raise RuntimeError("comparison thread start returned without starting")
+            task.execution_gate.set()
+        except Exception as exc:
+            task.failure = str(exc) or type(exc).__name__
+            task.cancel_event.set()
+            task.execution_gate.set()  # Wake only to observe cancellation.
+            self._comparison_terminal_seen = True
+            self._comparison_color_rerender_pending = False
+            self._comparison_status = "stopping"
+            self._show_comparison_startup_failure(task, cleaning=True)
+            # Both observations are required: a fast finished producer is NOT
+            # an unstarted thread. Unknown state stays retained and visible.
+            try:
+                never_started = task.thread is None or (
+                    not task.thread.isRunning() and not task.thread.isFinished()
+                )
+            except Exception:
+                never_started = False
+            if never_started:
+                from shiboken6 import delete
+                if task.worker is not None:
+                    delete(task.worker)
+                if task.thread is not None:
+                    delete(task.thread)
+                self._release_comparison_producer(task)
+                self._finish_comparison_startup_failure(task)
+            else:
+                # quit is cooperative and never waits for the worker's run().
+                # The pre-bound native finished observer owns final recovery.
+                try:
+                    task.thread.quit()
+                except Exception as cleanup_error:
+                    self._append_analysis_log(f"比较启动失败后停止请求失败：{cleanup_error}")
+
+    def _show_comparison_startup_failure(self, task, *, cleaning=False) -> None:
+        prefix = "比较图形颜色更新启动失败，原报告保持不变" if task.kind == "color" else "数据集比较启动失败"
+        suffix = "；正在等待比较线程安全退出。" if cleaning else ""
+        self.stage_label.setText(f"{prefix}：{task.failure}{suffix}")
+
+    def _finish_comparison_startup_failure(self, task) -> None:
+        if task.prior_publication is not None:
+            (self._pending_comparison_request, self._completed_comparison_results,
+             self._completed_comparison_root, self._completed_comparison_report) = task.prior_publication
+        self._comparison_status = "succeeded" if task.kind == "color" else "failed"
+        self._show_comparison_startup_failure(task)
+        self.run_button.setEnabled(True)
+        self.stop_analysis_button.setEnabled(False)
+        self._update_manual_comparison_button()
+        self._update_batch_report_buttons()
+
+    def _release_comparison_producer(self, task) -> None:
+        """Release only the concrete owned task, after proven disposal/exit."""
+        if self._comparison_startup is not task:
+            return
+        self._comparison_thread = None
         self._comparison_worker = None
-        self._comparison_color_worker = worker
-        thread.start()
+        self._comparison_color_worker = None
+        self._comparison_rerender_colors = ()
+        self._comparison_cancel_event = None
+        self._comparison_startup = None
+        if task.relay is not None:
+            task.relay.deleteLater()
 
     @Slot(object)
     def _on_comparison_colors_changed(self, colors: object) -> None:
@@ -12494,7 +12600,18 @@ class AnalysisPage(QWidget):
         self.progress.setFormat(f"比较 {max(0.0, min(1.0, float(percent))) * 100:.1f}%")
 
     def _comparison_accepts(self, generation: int | None) -> bool:
-        return generation is None or int(generation) == self._comparison_generation
+        task = self._comparison_startup
+        if task is not None and task.failure is not None:
+            return False
+        return generation is None or (
+            type(generation) is int and generation == self._comparison_generation
+        )
+
+    def _comparison_terminal_controls(self) -> None:
+        # A terminal payload is not evidence of native producer exit.
+        self.run_button.setEnabled(self._comparison_thread is None)
+        self.stop_analysis_button.setEnabled(self._comparison_thread is not None)
+        self._update_manual_comparison_button()
 
     @Slot(object)
     def _on_comparison_finished(self, payload, generation: int | None = None) -> None:
@@ -12528,8 +12645,7 @@ class AnalysisPage(QWidget):
             self._completed_comparison_report = None
             self._comparison_status = "failed"
             self.stage_label.setText("数据集比较报告不可用；未添加批量报告入口。")
-            self.run_button.setEnabled(True)
-            self.stop_analysis_button.setEnabled(False)
+            self._comparison_terminal_controls()
             self._update_batch_report_buttons()
             return
         if self._comparison_color_worker is not None and self._comparison_rerender_colors:
@@ -12545,22 +12661,19 @@ class AnalysisPage(QWidget):
                 self._completed_comparison_report = previous_report
                 self._comparison_status = "succeeded"
                 self.stage_label.setText("比较图形已更新，但批量报告入口刷新失败；原报告保持可用。")
-                self.run_button.setEnabled(True)
-                self.stop_analysis_button.setEnabled(False)
+                self._comparison_terminal_controls()
                 self._update_batch_report_buttons()
                 self._queue_latest_comparison_colors()
                 return
             self._completed_comparison_report = None
             self._comparison_status = "failed"
             self.stage_label.setText("数据集比较报告入口写入失败；未标记为成功。")
-            self.run_button.setEnabled(True)
-            self.stop_analysis_button.setEnabled(False)
+            self._comparison_terminal_controls()
             self._update_batch_report_buttons()
             return
         self._comparison_status = "succeeded"
         self.stage_label.setText("数据集比较完成。")
-        self.run_button.setEnabled(True)
-        self.stop_analysis_button.setEnabled(False)
+        self._comparison_terminal_controls()
         self._update_batch_report_buttons()
         self._queue_latest_comparison_colors()
 
@@ -12598,15 +12711,13 @@ class AnalysisPage(QWidget):
         if self._comparison_color_worker is not None:
             self._comparison_status = "succeeded"
             self.stage_label.setText(f"比较图形颜色更新失败，原报告保持可用：{message}")
-            self.run_button.setEnabled(True)
-            self.stop_analysis_button.setEnabled(False)
+            self._comparison_terminal_controls()
             self._update_batch_report_buttons()
-            self._queue_latest_comparison_colors()
+            self._comparison_color_rerender_pending = False
             return
         self._comparison_status = "failed"
         self.stage_label.setText(f"数据集比较失败：{message}")
-        self.run_button.setEnabled(True)
-        self.stop_analysis_button.setEnabled(False)
+        self._comparison_terminal_controls()
         self._update_batch_report_buttons()
 
     @Slot(str)
@@ -12617,35 +12728,35 @@ class AnalysisPage(QWidget):
         if self._comparison_color_worker is not None:
             self._comparison_status = "succeeded"
             self.stage_label.setText(f"比较图形颜色更新已取消，原报告保持可用：{message}")
-            self.run_button.setEnabled(True)
-            self.stop_analysis_button.setEnabled(False)
+            self._comparison_terminal_controls()
             self._update_batch_report_buttons()
-            self._queue_latest_comparison_colors()
+            self._comparison_color_rerender_pending = False
             return
         self._comparison_status = "cancelled"
         self.stage_label.setText(f"数据集比较已取消：{message}")
-        self.run_button.setEnabled(True)
-        self.stop_analysis_button.setEnabled(False)
+        self._comparison_terminal_controls()
         self._update_batch_report_buttons()
 
     @Slot()
-    def _on_comparison_thread_finished(self) -> None:
-        thread = self.sender()
-        if thread is None:
-            thread = self._comparison_thread
-        if thread is not self._comparison_thread:
+    def _on_comparison_thread_finished(self, thread=None, task=None) -> None:
+        thread = thread if thread is not None else self.sender()
+        if thread is None or thread is not self._comparison_thread:
+            return
+        owned = self._comparison_startup
+        if owned is None or (task is not None and task is not owned) or owned.thread is not thread:
             return
         try:
+            if not thread.isFinished() or thread.isRunning():
+                return
             frozen_generation = int(thread.property("autogmxComparisonGeneration"))
-        except (AttributeError, TypeError, ValueError):
-            frozen_generation = self._comparison_generation
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return
+        if frozen_generation != owned.generation:
+            return
+        thread.deleteLater()
         stale = frozen_generation != self._comparison_generation
         if stale:
-            self._comparison_thread = None
-            self._comparison_worker = None
-            self._comparison_color_worker = None
-            self._comparison_rerender_colors = ()
-            self._comparison_cancel_event = None
+            self._release_comparison_producer(owned)
             scheduled = self._scheduled_comparison
             if (
                 scheduled is not None
@@ -12658,6 +12769,10 @@ class AnalysisPage(QWidget):
                     self._launch_scheduled_comparison(*frozen),
                 )
             return
+        if owned.failure is not None:
+            self._release_comparison_producer(owned)
+            self._finish_comparison_startup_failure(owned)
+            return
         if self._comparison_status in {"running", "stopping"} and not self._comparison_terminal_seen:
             if self._comparison_status == "stopping" or (
                 self._comparison_cancel_event is not None
@@ -12666,14 +12781,15 @@ class AnalysisPage(QWidget):
                 self._comparison_status = "cancelled"
             else:
                 self._comparison_status = "failed"
+            if owned.kind == "color":
+                self._comparison_status = "succeeded"
             self._comparison_terminal_seen = True
             self.stage_label.setText(
-                "数据集比较已取消。" if self._comparison_status == "cancelled" else "数据集比较线程异常结束。"
+                "比较图形颜色更新失败：线程异常结束，原报告保持可用。" if owned.kind == "color"
+                else "数据集比较已取消。" if self._comparison_status == "cancelled"
+                else "数据集比较线程异常结束。"
             )
-        self._comparison_thread = None
-        self._comparison_worker = None
-        self._comparison_color_worker = None
-        self._comparison_rerender_colors = ()
+        self._release_comparison_producer(owned)
         rerender_pending = self._comparison_color_rerender_pending
         self._comparison_color_rerender_pending = False
         if rerender_pending and self._comparison_status == "succeeded":
@@ -12681,9 +12797,16 @@ class AnalysisPage(QWidget):
         self._comparison_cancel_event = None
         self.run_button.setEnabled(True)
         self.stop_analysis_button.setEnabled(False)
+        self._update_manual_comparison_button()
         self._update_batch_report_buttons()
 
     def _cancel_comparison(self, reason: str = "用户停止", *, invalidate: bool = False) -> None:
+        task = self._comparison_startup
+        if not invalidate and task is not None and task.failure is not None:
+            # Failed-start recovery already owns cancellation and its original
+            # request/publication. Stop must not erase that retry descriptor.
+            task.cancel_event.set()
+            return
         if invalidate:
             self._comparison_generation += 1
             self._comparison_schedule_token += 1
@@ -13050,6 +13173,8 @@ class AnalysisPage(QWidget):
                 dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
+        if self._comparison_thread is not None:
+            return
         if self._preparation_active():
             return
         if self._completion_validation_job is not None:

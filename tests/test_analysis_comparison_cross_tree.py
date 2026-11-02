@@ -92,6 +92,12 @@ class _ScheduledThread:
         self.started_count += 1
         self.started.emit()
 
+    def isRunning(self):
+        return self.started_count > 0
+
+    def isFinished(self):
+        return False
+
     def quit(self):
         pass
 

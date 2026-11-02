@@ -2,6 +2,12 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-11-02 Comparison 启动失败恢复（未发行，实施验证完成，独立审查待进行）
+
+[批准设计](2026-11-02-comparison-startup-recovery-design.md) · [实施计划](2026-11-02-comparison-startup-recovery-plan.md) · [Task 1 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-comparison-startup-recovery/task-1-report.md)。两个比较入口共用任务身份／启动失败锁存与实际线程退出收尾；未启动对象定向释放，已启动／状态不明的生产者保留活动保护。颜色更新失败保留原报告、结果及已提交请求，不自动循环重试；真实 worker 的可选后台执行门确保 `start` 成功返回前不进入比较引擎、重绘或报告发布。
+
+维护 RED：20 failed / 60.98s / exit1，其中14项有效启动恢复失败，另6项为原生测试夹具 Slot 分派超时（不作为 after-start 生产缺陷证据）；修正夹具后 focused GREEN 为20 passed / 7.56s，扩展不确定状态／逆序回调后24 passed / 7.58s。唯一指定覆盖 `comparison-startup-covering-20261102-01` 为79 passed / 149.78s / exit0（执行门补强之前）；补强执行门后仅运行受影响新文件及3个现有直接 worker／无科学重算节点，`comparison-startup-gate-20261102-01` 为31 passed / 14.08s / exit0。保留 netCDF4 可选依赖 WARNING 与5条合成 TPR 的 CRITICAL 原始日志；无原生崩溃或中断。独立任务规格／质量审查及最终整合审查仍待控制代理执行；不宣称真实 MD、权限根因、跨平台或生产接受，不重跑已完成恢复阶段。
+
 ## 2026-11-02 恢复／重跑／复制后台准备（未发行，源码及独立整合审查通过）
 
 [批准设计](2026-11-02-analysis-resume-preparation-design.md) · [实施计划与恢复检查点](2026-11-02-analysis-resume-preparation-plan.md) · [Task 3 完整本机记录](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/task-3-report.md) · [最终整合审查](D:/autogmx/tmp/sdd/2026-11-02-analysis-resume-preparation/phase-review.md) · [阶段总结](D:/autogmx/reports/AutoGMX-analysis-resume-preparation-20261102.md)。三项任务独立审查均为规格 PASS／质量 APPROVED；最终整合审查范围 `e74e655..ca15e2a` 为 APPROVE／规格 PASS／质量 APPROVED，无 Critical／Important，仅保留非阻断的合成夹具诊断噪声。此前审批服务会话错误导致的报告保存中断现已完成补存，逐字回读校验通过；本次未重跑测试。恢复、原参数新目录重跑及独立复制对话框使用后台准备；真实 Qt 350ms 事件屏障分别覆盖重新验证、严格残基目录解码、重跑源验证和复制，断言非 GUI 线程及至少五次心跳，不宣称真实大型轨迹性能基准。

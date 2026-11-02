@@ -28,9 +28,23 @@ class _FakeThread(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.start_count = 0
+        self._running = False
+        self._finished = False
+        self.finished.connect(self._mark_finished)
+
+    def _mark_finished(self):
+        self._running = False
+        self._finished = True
+
+    def isRunning(self):
+        return self._running
+
+    def isFinished(self):
+        return self._finished
 
     def start(self):
         self.start_count += 1
+        self._running = True
         self.started.emit()
 
     def quit(self):
