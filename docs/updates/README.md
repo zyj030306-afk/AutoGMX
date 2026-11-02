@@ -2,13 +2,15 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 2026-11-02 首次单分析日志归属／冻结启动（已实施，待独立审查）
+## 2026-11-02 首次单分析日志归属／冻结启动（未发行，源码及独立整合审查通过）
 
 [批准设计](2026-11-02-single-analysis-startup-ownership-design.md) · [实施计划](2026-11-02-single-analysis-startup-ownership-plan.md) · [Task 1 完整本机报告](D:/autogmx/tmp/sdd/2026-11-02-single-analysis-startup-ownership/task-1-report.md)。先取得输出租约再写日志，冻结启动使用具体任务身份、取消门和真实退出屏障，去除假线程绕过持久化分支。最终受影响范围 `single-startup-amended-20261102-01`：27 passed / 2 未抑制 XTCReader warnings / 24.81s，shell/native exit 0；唯一覆盖 `single-startup-covering-20261102-01` 保留为 25 failed / 34 passed / 2 warnings / 218.96s、shell/native 1。执行失误是未读 GREEN-06 失败即启动该覆盖；随后仅修复直接跨线程 sender 观察并定向复测，不能称全覆盖绿色。完整阶段证据、夹具纠正和真实锁断言见计划及报告。科学算法、状态格式及完整 SHA256 未改；独立任务与最终整合审查尚待执行，未做发行或真实科学验收。
 
 独立任务初审发现 I1：冻结成功后持续状态写入失败会被重复无保护保存再次抛出，跳过普通收尾。第1轮修正移除重复保存，并在 finally 请求既有日志／租约收尾；保留已提交 request/state 和可见保存错误。新回归 RED `single-startup-fix1-red-20261102-01`：1 failed /22.91s、shell/native1；受影响节点 GREEN `single-startup-fix1-green-20261102-01`：22 passed /2 warnings /41.19s、shell/native0。未重跑覆盖，I1 定向复审与最终整合审查待完成；M1 合成读取器／依赖诊断仍非阻断保留。
 
-历史审计：[本机诊断报告](D:/autogmx/reports/AutoGMX-single-startup-audit-20261102.md)。在 `f7433df` 上确认：竞争输出租约时先写日志，41字节旧日志被改写为1194字节；冻结thread／worker构造、start-before及静默未启动四种故障留下禁用按钮或锁占用。定向5 failed /13.27s，JUnit完整保存，wrapper shell exit1、实际原生退出 `-1073741819`，退出根因未确认，不称正常退出，也未重跑。全部为D盘隔离夹具，轨迹元数据替换为100帧，没有科学执行。当时应用尚未修改；现仅上述启动边界实施完成待审查，首次预检／严格解码主线程阻塞另列后续。
+最终闭合：[I1 定向复审](D:/autogmx/tmp/sdd/2026-11-02-single-analysis-startup-ownership/task-1-fix-1-review.md) 为 ADDRESSED／规格 PASS／质量 APPROVED；[最终整合审查](D:/autogmx/tmp/sdd/2026-11-02-single-analysis-startup-ownership/phase-review.md) 对 `f20f459..5887d21` 判定 **APPROVE／规格 PASS／质量 APPROVED**，无开放阻断问题，M1 继续非阻断保留。[阶段总结](D:/autogmx/reports/AutoGMX-single-startup-ownership-20261102.md) 已回读校验，包含全部失败历史、三项裁决与代价。上方“待审查”是实施及修正时的历史检查点，现由此结论取代；覆盖25失败／34通过、随后27项通过、I1修正后22项通过分别成立，不相加、不宣称最终全量全绿。最终审查未重跑测试，源码修复 `0465953`／`5887d21` 之后仅文档结项。
+
+历史审计：[本机诊断报告](D:/autogmx/reports/AutoGMX-single-startup-audit-20261102.md)。在 `f7433df` 上确认：竞争输出租约时先写日志，41字节旧日志被改写为1194字节；冻结thread／worker构造、start-before及静默未启动四种故障留下禁用按钮或锁占用。定向5 failed /13.27s，JUnit完整保存，wrapper shell exit1、实际原生退出 `-1073741819`，退出根因未确认，不称正常退出，也未重跑。全部为D盘隔离夹具，轨迹元数据替换为100帧，没有科学执行。当时应用尚未修改；现仅上述启动边界已修复并通过独立审查，首次预检／严格解码主线程阻塞另列后续。版本仍为0.6.34开发中，未做真实MD／UU／Linux/HPC、打包或发行验收。
 
 ## 2026-11-02 Comparison 启动失败恢复（未发行，源码及独立整合审查通过）
 
