@@ -2,6 +2,12 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-11-10 首次单分析后台准备（未发行，实施自审完成，独立审查待执行）
+
+[实施计划与验证结果](2026-11-10-single-analysis-background-preparation-plan.md) · [完整本机报告](D:/autogmx/tmp/single-background-preparation-20261110/implementation-report.md)。首次入口的轨迹元数据、所选残基目录指纹校验和冻结后严格解码复用原冻结线程；单帧确认留在 GUI，通过可取消事件回答。GUI 等实际生产者退出后接收带原请求的领域结果；环境准备之后仍校验磁盘请求身份，科学 worker 保留完整输入 preflight。拒绝／确认期间停止不写 request/state、不清除 stop；本任务持租约创建的日志保留。
+
+维护 RED `single-background-red-20261110-01`：4 failed / 19.47s、shell/native exit 1；定向 GREEN `single-background-green-20261110-01`：13 passed / 10.32s、shell/native exit 0；收集确认83项后，唯一覆盖 `single-background-covering-20261110-01`：83 passed / 2 warnings / 63.55s、shell/native exit 0。两条合成 XTCReader 析构 warning、日志中的可选 netCDF4 warning 和合成 TPR 诊断均保留。受控150ms阻塞与至少5次GUI心跳验证线程边界，不代表真实大型轨迹性能或MD／UU／Linux/HPC验收；未推送、打包、升级版本或修复历史原生退出根因。
+
 ## 2026-11-02 首次单分析日志归属／冻结启动（未发行，源码及独立整合审查通过）
 
 [批准设计](2026-11-02-single-analysis-startup-ownership-design.md) · [实施计划](2026-11-02-single-analysis-startup-ownership-plan.md) · [Task 1 完整本机报告](D:/autogmx/tmp/sdd/2026-11-02-single-analysis-startup-ownership/task-1-report.md)。先取得输出租约再写日志，冻结启动使用具体任务身份、取消门和真实退出屏障，去除假线程绕过持久化分支。最终受影响范围 `single-startup-amended-20261102-01`：27 passed / 2 未抑制 XTCReader warnings / 24.81s，shell/native exit 0；唯一覆盖 `single-startup-covering-20261102-01` 保留为 25 failed / 34 passed / 2 warnings / 218.96s、shell/native 1。执行失误是未读 GREEN-06 失败即启动该覆盖；随后仅修复直接跨线程 sender 观察并定向复测，不能称全覆盖绿色。完整阶段证据、夹具纠正和真实锁断言见计划及报告。科学算法、状态格式及完整 SHA256 未改；独立任务与最终整合审查尚待执行，未做发行或真实科学验收。

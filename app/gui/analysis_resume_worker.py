@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Mapping
 
 from PySide6.QtCore import QObject, Signal, Slot
-from workflow.file_identity import StrongFileIdentityRegistry, strong_file_identity_scope
+from workflow.file_identity import StrongFileIdentityRegistry, file_validation_scope, strong_file_identity_scope
 
 from analysis.resume import (
     AnalysisOutputLease,
@@ -22,8 +22,10 @@ from analysis.resume import (
     inspect_resume,
     write_frozen_request,
     write_resume_state,
+    transition_resume_state,
     decode_big_thesis_request,
     decode_selected_residue_request,
+    hash_input,
 )
 
 
@@ -32,6 +34,27 @@ class DecodedFrozenExecution:
     execution_request: dict
     decoded: dict
     frozen_input_records: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class PreparedSingleAnalysis:
+    request: dict
+    execution: DecodedFrozenExecution
+
+
+class SingleFrameDecision:
+    """One-shot answer shared with the GUI; waiting never holds a lock."""
+
+    def __init__(self):
+        self.ready = threading.Event()
+        self._lock = threading.Lock()
+        self.accepted = False
+
+    def answer(self, accepted):
+        with self._lock:
+            if not self.ready.is_set():
+                self.accepted = bool(accepted)
+                self.ready.set()
 
 
 def decode_verified_execution_request(request, approved) -> DecodedFrozenExecution:
@@ -180,6 +203,7 @@ class AnalysisResumeIOWorker(QObject):
     failed = Signal(str)
     cancelled = Signal(str)
     finished = Signal()
+    capability_question = Signal(object)
 
     def __init__(
         self,
@@ -191,6 +215,8 @@ class AnalysisResumeIOWorker(QObject):
         cancel_event: threading.Event | None = None,
         identity_registry: StrongFileIdentityRegistry | None = None,
         execution_gate: threading.Event | None = None,
+        prepare_single: bool = False,
+        single_frame_decision: SingleFrameDecision | None = None,
     ) -> None:
         super().__init__()
         if operation not in {"freeze", "inspect"}:
@@ -204,6 +230,53 @@ class AnalysisResumeIOWorker(QObject):
         self.cancel_event = cancel_event or threading.Event()
         self.identity_registry = identity_registry if identity_registry is not None else StrongFileIdentityRegistry()
         self.execution_gate = execution_gate
+        self.prepare_single = prepare_single
+        self.single_frame_decision = single_frame_decision
+
+    def _check_cancel(self):
+        if self.cancel_event.is_set():
+            raise ResumeCancelled("分析准备已取消")
+
+    def _single_preflight(self):
+        from analysis.standalone import choose_analysis_sampling
+        from analysis.trajectory_capability import build_trajectory_capability_profile
+
+        self._check_cancel()
+        values = self.request_snapshot["request"]
+        inputs = values["inputs_snapshot"]
+        residue = values.get("residue_request")
+        if residue is not None:
+            identity = hash_input("topology", Path(inputs["topology"]))
+            if tuple(residue["topology_fingerprint"]) != (
+                identity.resolved_path, identity.size_bytes, identity.sha256,
+            ):
+                raise ValueError("当前 TPR 内容与残基目录不一致；请刷新输入并重新选择残基。")
+        selection = values["selection"]
+        if selection and inputs.get("trajectory") is not None:
+            start_ps = float(values["start_ns"]) * 1000
+            end_ns = values.get("end_ns")
+            end_ps = None if end_ns is None else float(end_ns) * 1000
+            sampling = choose_analysis_sampling(
+                Path(inputs["topology"]), Path(inputs["trajectory"]), 0,
+                start_ps=start_ps, end_ps=end_ps, cache_identity=False,
+            )
+            self._check_cancel()
+            profile = build_trajectory_capability_profile(
+                sampling.get("selected_interval_frames"), selection,
+                reference_mode=values["rmsd_reference_mode"],
+                selected_start_ps=start_ps, selected_end_ps=end_ps,
+            )
+            if profile.is_single_frame:
+                decision = self.single_frame_decision
+                if decision is None:
+                    raise ValueError("single-frame preparation requires a GUI decision")
+                self.capability_question.emit(profile)
+                while not decision.ready.wait(.05):
+                    self._check_cancel()
+                self._check_cancel()
+                if not decision.accepted:
+                    raise ResumeCancelled("已取消单帧静态分析")
+        self._check_cancel()
 
     def report_progress(self, message: str, percent: float) -> None:
         self.progress.emit(str(message), float(percent))
@@ -281,7 +354,7 @@ class AnalysisResumeIOWorker(QObject):
                         raise ResumeCancelled("输入冻结在启动放行前已取消")
                 if self.cancel_event.is_set():
                     raise ResumeCancelled("输入冻结在启动放行前已取消")
-            with strong_file_identity_scope(self.identity_registry):
+            with strong_file_identity_scope(self.identity_registry), file_validation_scope(self._check_cancel):
                 if self.operation == "inspect":
                     result = inspect_resume(
                         self.output_dir,
@@ -290,7 +363,27 @@ class AnalysisResumeIOWorker(QObject):
                         cancel_event=self.cancel_event,
                     )
                 else:
+                    if self.prepare_single:
+                        self._single_preflight()
                     result = self._freeze()
+                    if self.prepare_single:
+                        try:
+                            self._check_cancel()
+                            execution = decode_verified_execution_request(result, {})
+                            self._check_cancel()
+                        except Exception:
+                            # The published request remains useful evidence even
+                            # when domain preparation fails before GUI handoff.
+                            transition_resume_state(
+                                self.output_dir, "preparing_environment",
+                                request_digest=result["request_digest"], lease=self.lease,
+                            )
+                            transition_resume_state(
+                                self.output_dir, "cancelled" if self.cancel_event.is_set() else "failed",
+                                request_digest=result["request_digest"], lease=self.lease,
+                            )
+                            raise
+                        result = PreparedSingleAnalysis(result, execution)
             self.succeeded.emit(result)
         except ResumeCancelled as exc:
             if self.operation == "inspect":

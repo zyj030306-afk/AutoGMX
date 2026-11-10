@@ -42,7 +42,10 @@ from .explicit_buffer_panel import ExplicitBufferPanel
 from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_comparison_panel import AnalysisComparisonPanel
 from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
-from .analysis_resume_worker import AnalysisResumeIOWorker, decode_verified_execution_request
+from .analysis_resume_worker import (
+    AnalysisResumeIOWorker, PreparedSingleAnalysis, SingleFrameDecision,
+    decode_verified_execution_request,
+)
 from .analysis_completion_validation import (
     AnalysisCompletionValidationJob, CompletionValidationContext,
     CompletionValidationOutcome, CompletionValidationProgress,
@@ -7988,6 +7991,8 @@ class SingleFreezeTask(QObject):
         self.admitted = False
         self.disposed = False
         self.continuation_taken = False
+        self.single_frame_decision = SingleFrameDecision()
+        self.prepared = None
 
     def current(self):
         page = self.page
@@ -8010,14 +8015,54 @@ class SingleFreezeTask(QObject):
             self.page._on_progress(message, percent)
 
     @Slot(object)
-    def succeeded(self, request):
+    def confirm_capability(self, profile):
+        if (not self.from_worker() or not self.admitted or self.failure is not None
+                or self.terminal_received or self.cancel_event.is_set()
+                or self.single_frame_decision.ready.is_set()):
+            return
+        static_names = [name for name, decision in profile.decisions.items() if decision.runnable]
+        blocked_names = [name for name, decision in profile.decisions.items() if not decision.runnable]
+        message = (
+            "当前分析区间仅包含 1 帧。动态统计分析不可用。\n\n"
+            + "可运行的静态项目：" + ("、".join(static_names) or "无") + "\n"
+            + "不适用的项目：" + ("、".join(blocked_names) or "无")
+            + "\n\n是否仅运行可用的静态分析？"
+        )
+        accepted = QMessageBox.question(
+            self.page, "轨迹能力检查：单帧静态结构", message,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+        # A modal dialog can dispatch stop/close events before returning.
+        if not self.current() or self.cancel_event.is_set():
+            self.single_frame_decision.answer(False)
+            return
+        if not accepted:
+            self.page._analysis_cancel_requested = True
+        self.single_frame_decision.answer(accepted)
+
+    @Slot(object)
+    def succeeded(self, prepared):
         if not self.from_worker() or not self.admitted or self.failure is not None or self.terminal_received:
             return
         self.terminal_received = True
-        if not isinstance(request, dict) or request.get("output_dir") != str(self.run.root) or not isinstance(request.get("request_digest"), str):
+        if not isinstance(prepared, PreparedSingleAnalysis):
+            self.page._fail_single_freeze(self, "冻结准备结果格式无效。")
+            return
+        request = prepared.request
+        from analysis.resume import canonical_request_digest
+        try:
+            valid = (isinstance(request, dict) and request.get("output_dir") == str(self.run.root)
+                     and isinstance(request.get("request_digest"), str)
+                     and request["request_digest"] == canonical_request_digest(request)
+                     and prepared.execution.execution_request == request
+                     and prepared.execution.frozen_input_records == tuple(request.get("inputs", ())))
+        except (AttributeError, TypeError, ValueError):
+            valid = False
+        if not valid:
             self.page._fail_single_freeze(self, "冻结请求格式或归属无效。")
             return
         self.result = request
+        self.prepared = prepared
 
     @Slot(str)
     def failed(self, message):
@@ -8060,6 +8105,7 @@ class AnalysisPage(QWidget):
         self._single_admission_pending = False
         self._single_control_states = None
         self._frozen_single_request: dict[str, object] | None = None
+        self._prepared_single_execution = None
         self._single_freeze_snapshot: dict[str, object] | None = None
         self._analysis_env_continuation_generation = 0
         self._batch_terminal_relay: BatchTerminalRelay | None = None
@@ -9471,6 +9517,7 @@ class AnalysisPage(QWidget):
         output_dir: Path,
         *,
         extra_metrics: tuple[str, ...] = (),
+        validate_topology: bool = True,
     ):
         """Freeze and validate the one selector snapshot used by the worker."""
 
@@ -9524,10 +9571,12 @@ class AnalysisPage(QWidget):
             raise ValueError(
                 "当前 TPR 与残基目录不一致；请等待目录读取完成或刷新输入。"
             )
-        try:
-            current_fingerprint = _topology_content_fingerprint(topology)
-        except OSError as exc:
-            raise ValueError(f"无法校验当前 TPR 残基目录：{exc}") from exc
+        current_fingerprint = self._residue_catalog_fingerprint
+        if validate_topology:
+            try:
+                current_fingerprint = _topology_content_fingerprint(topology)
+            except OSError as exc:
+                raise ValueError(f"无法校验当前 TPR 残基目录：{exc}") from exc
         if current_fingerprint != self._residue_catalog_fingerprint:
             raise ValueError(
                 "当前 TPR 内容与残基目录不一致；请刷新输入并重新选择残基。"
@@ -13338,6 +13387,7 @@ class AnalysisPage(QWidget):
                 checked_flags,
                 output_dir,
                 extra_metrics=residue_extra,
+                validate_topology=False,
             )
         except ValueError as exc:
             QMessageBox.warning(self, "分析无法启动", str(exc))
@@ -13361,45 +13411,6 @@ class AnalysisPage(QWidget):
         ):
             QMessageBox.warning(self, "未选择分析", "请至少勾选一个分析项目。")
             return
-
-        start_ns = float(self.start_ns.value())
-        end_ns = float(self.end_ns.value()) if self.use_end.isChecked() else None
-        # Preflight before freezing/launching the scientific worker.  Unknown
-        # metadata is left to the backend's realized gate, never guessed.
-        if selection and self._inputs.trajectory is not None:
-            try:
-                from analysis.standalone import choose_analysis_sampling
-                from analysis.trajectory_capability import build_trajectory_capability_profile
-
-                preview_sampling = choose_analysis_sampling(
-                    Path(self._inputs.topology), Path(self._inputs.trajectory),
-                    0, start_ps=start_ns * 1000,
-                    end_ps=None if end_ns is None else end_ns * 1000,
-                    cache_identity=False,
-                )
-                preview_profile = build_trajectory_capability_profile(
-                    preview_sampling.get("selected_interval_frames"), selection,
-                    reference_mode=rmsd_reference_mode,
-                    selected_start_ps=start_ns * 1000,
-                    selected_end_ps=None if end_ns is None else end_ns * 1000,
-                )
-            except ValueError as exc:
-                QMessageBox.warning(self, "轨迹能力检查", str(exc))
-                return
-            if preview_profile.is_single_frame:
-                static_names = [name for name, decision in preview_profile.decisions.items() if decision.runnable]
-                blocked_names = [name for name, decision in preview_profile.decisions.items() if not decision.runnable]
-                message = (
-                    "当前分析区间仅包含 1 帧。动态统计分析不可用。\n\n"
-                    + "可运行的静态项目：" + ("、".join(static_names) or "无") + "\n"
-                    + "不适用的项目：" + ("、".join(blocked_names) or "无")
-                    + "\n\n是否仅运行可用的静态分析？"
-                )
-                if QMessageBox.question(
-                    self, "轨迹能力检查：单帧静态结构", message,
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                ) != QMessageBox.Yes:
-                    return
 
         self._frozen_selection = tuple(selection)
         self._frozen_residue_request = residue_request
@@ -13478,6 +13489,7 @@ class AnalysisPage(QWidget):
         self._arm_analysis_log_timer(token, 1000)
 
         self._single_freeze_snapshot = snapshot
+        self._prepared_single_execution = None
         self._set_resume_scientific_controls_locked(True)
         self._analysis_env_continuation_generation += 1
         task = SingleFreezeTask(self, self._analysis_log_run)
@@ -13494,6 +13506,7 @@ class AnalysisPage(QWidget):
         worker = task.worker = AnalysisResumeIOWorker(
             "freeze", snapshot, output_dir, lease=self._analysis_output_lease,
             cancel_event=task.cancel_event, execution_gate=task.execution_gate,
+            prepare_single=True, single_frame_decision=task.single_frame_decision,
         )
         self._analysis_resume_io_worker = worker
         worker.setProperty("autogmxAnalysisLogToken", token)
@@ -13502,6 +13515,7 @@ class AnalysisPage(QWidget):
             raise RuntimeError("freeze worker could not move to its thread")
         thread.started.connect(worker.run)
         worker.progress.connect(task.progress)
+        worker.capability_question.connect(task.confirm_capability)
         worker.succeeded.connect(task.succeeded)
         worker.failed.connect(task.failed)
         # quit is thread safe; do not depend on GUI event dispatch for exit.
@@ -13577,6 +13591,7 @@ class AnalysisPage(QWidget):
             self._on_single_freeze_failed("冻结请求格式无效。")
             return
         self._frozen_single_request = request
+        self._prepared_single_execution = task.prepared
         output_dir = Path(request["output_dir"])
         if self._analysis_cancel_requested:
             self._single_state_terminal("cancelled")
@@ -13627,10 +13642,15 @@ class AnalysisPage(QWidget):
         output_dir = Path(request["output_dir"])
         prepared = None
         try:
+            bundle = self._prepared_single_execution
+            if (not isinstance(bundle, PreparedSingleAnalysis) or bundle.request is not request
+                    or bundle.execution.execution_request != request
+                    or read_frozen_request(output_dir) != request):
+                raise ValueError("冻结请求已改变或缺少后台准备结果，请重新检查后继续。")
             state = read_resume_state(output_dir)
-            prepared = self._prepare_frozen_single_analysis(
-                read_frozen_request(output_dir), state.get("approved_relocations", {}),
-            )
+            if state.get("approved_relocations"):
+                raise ValueError("首次分析准备不接受更改后的输入重定位。")
+            prepared = self._construct_prepared_single_analysis(request, bundle.execution)
             self._stage_prepared_single_analysis(prepared)
             if state["state"] != "running":
                 transition_resume_state(
@@ -14578,6 +14598,7 @@ class AnalysisPage(QWidget):
                 self._analysis_output_lease = None
             run.owned_lease = None
             self._frozen_single_request = None
+            self._prepared_single_execution = None
             self._single_freeze_snapshot = None
         if run.destroyed_callback is not None:
             self.destroyed.disconnect(run.destroyed_callback)

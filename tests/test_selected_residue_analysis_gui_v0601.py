@@ -1293,61 +1293,38 @@ def test_interaction_only_request_is_allowed(
 
 
 def test_main_run_splits_gui_only_flag_from_standard_worker_selection(
-    tmp_path: Path, monkeypatch, fake_thread_pages,
+    tmp_path: Path, monkeypatch, keep_qapplication_alive,
 ) -> None:
+    from analysis.standalone import AnalysisInputs
+    from test_analysis_persistent_resume_v0627 import _ScientificProbe
+    from test_analysis_single_startup_ownership import wait_until
+
     page = make_analysis_page(monkeypatch)
-    fake_thread_pages.append(page)
-    _configure_page_residue_request(page, tmp_path)
+    topology, trajectory = _configure_page_residue_request(page, tmp_path)
+    page._inputs = AnalysisInputs(topology=topology, trajectory=trajectory)
     page._analysis_env_ready = True
-    page._inputs.runnable = lambda: (True, [])
     page.output.setText(str(tmp_path / "analysis_standalone"))
     page._apply_preset(None)
     page._checks["selected_residue_rmsd"].setChecked(True)
-    captured = {}
-
-    class FakeSignal:
-        def __init__(self) -> None:
-            self.callbacks = []
-
-        def connect(self, callback) -> None:
-            self.callbacks.append(callback)
-
-    class FakeWorker:
-        def __init__(self, *args, **kwargs) -> None:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            self.started = FakeSignal()
-            self.progress = FakeSignal()
-            self.timing = FakeSignal()
-            self.finished = FakeSignal()
-            self.failed = FakeSignal()
-            self.cancelled = FakeSignal()
-
-        def moveToThread(self, thread) -> None:
-            captured["thread"] = thread
-
-        def run(self) -> None:
-            pass
-
-        def deleteLater(self) -> None:
-            pass
-
-    _FakeThread.instances = []
-    monkeypatch.setattr("app.gui.main_window.QThread", _FakeThread)
+    captured = []
+    monkeypatch.setattr("analysis.residue_selection.build_residue_catalog", lambda path: make_catalog())
     monkeypatch.setattr(
-        "app.gui.main_window.StandaloneAnalysisWorker", FakeWorker
+        "app.gui.main_window.StandaloneAnalysisWorker",
+        lambda *a, **k: _ScientificProbe(lambda: captured.append((a, k))),
     )
-
-    page._run()
-
-    assert captured["args"][2] == []
-    residue_request = captured["kwargs"]["residue_request"]
-    assert residue_request.metrics == ("rmsd",)
-    assert residue_request.selected_keys == ("residue:1",)
-    assert captured["thread"].was_started
-    page._analysis_log_timer.stop()
-    page._analysis_eta_timer.stop()
-    page.deleteLater()
+    try:
+        page._run()
+        wait_until(keep_qapplication_alive, lambda: bool(captured) and not page.has_active_work())
+        args, kwargs = captured[0]
+        assert args[2] == []
+        residue_request = kwargs["residue_request"]
+        assert residue_request.metrics == ("rmsd",)
+        assert residue_request.selected_keys == ("residue:1",)
+    finally:
+        page._analysis_log_timer.stop()
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+        keep_qapplication_alive.processEvents()
 
 
 def test_on_done_enables_and_opens_only_existing_selected_residue_plots(

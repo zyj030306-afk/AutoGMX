@@ -28,3 +28,17 @@
 所有新产物使用唯一 RunName 的 `D:/autogmx/scripts/Run-AutoGMXTests.ps1`，生成到 D:/autogmx；源码、测试源码、跟踪说明留在原检出。保留原四项未跟踪内容、历史失败及诊断。当前没有可用的 selected-environment skills，因此不引入新的技能审批步骤。
 
 完成后本地提交、独立审查，必要时修正并定向复审；阶段报告保存 `D:/autogmx/reports/AutoGMX-single-background-preparation-20261110.md`。不推送、打包或升级版本。真实大型轨迹、MD/UU/Linux/HPC 和历史原生退出原因不属于此次源码验证结论。
+
+## 2026-11-10 实施检查点
+
+实际实施基线：`b5e0b474bbcfbc926f0d1a64045fe7a1708718da`（包含本计划）。实施、自审已完成；提交身份与完整命令见 `D:/autogmx/tmp/single-background-preparation-20261110/implementation-report.md`；独立审查由控制代理接续，不将自审称为独立批准。
+
+- 首次入口只快照所选残基目录已有指纹；原同步私有构建器默认仍完整校验。后台执行同样的采样时窗、参考模式与 `cache_identity=False` 预检，校验捕获指纹后冻结输入。
+- 单帧问题以原 GUI 提示展示，事件握手不持跨等待锁、不访问 QWidget；取消／拒绝在请求发布前停止。已持有的本任务日志允许留下，竞争持有者文件不受修改。
+- `PreparedSingleAnalysis` 显式携带原冻结请求及 `DecodedFrozenExecution`；任务检查发送者、token、根目录、摘要及执行视图／输入记录一致性，原生退出后才装配 worker。GUI 不使用已销毁 worker 字段，也不回退严格解码。环境等待后比较当前磁盘请求与原请求，保留科学 worker 的完整输入验证。
+- 严格解码失败保留已发布 request/state，并按原状态图记录 failed/cancelled。原门控、失败锁存、退出屏障、日志尾读和租约释放路径继续使用。恢复／重跑／复制准备机制未修改。
+- 原跨线程预检测试改为 GUI QObject 的 queued Slot 调用 `_run`；残基首次运行测试改用真实 QThread 和 AnalysisInputs，保留原科学参数断言。磁盘重建测试显式提供已解码 bundle，仍检查所有有效字段。
+
+按序完成并读完结果：RED `single-background-red-20261110-01` 4 failed／19.47s／shell与native均1（两个GUI线程断言、两个租约前确认断言）；GREEN `single-background-green-20261110-01` 13 passed／10.32s／均0；收集 `single-background-collect-20261110-01` 83项／6.22s／均0；唯一覆盖 `single-background-covering-20261110-01` 83 passed／2 warnings／63.55s／均0。没有并行运行测试或测试中编辑，也没有重复覆盖。
+
+自审检查了默认直接 freeze/inspect 契约、取消握手、领域数据在 QObject 销毁后的存活、请求漂移拒绝、科学 preflight 和原生退出后释放。覆盖包含持续状态写入失败、启动前／后／静默失败、陈旧消息、锁竞争、两种参考模式及残基请求节点。保留两条既有合成 XTCReader `_xdr` 析构 warning，另有可选 netCDF4 warning 和合成 TPR 诊断日志。150ms有界阻塞只验证GUI事件循环继续运行；第三方读取／目录解析内部不能被强制抢占，取消在现有检查点收敛。原四项未跟踪内容与历史失败证据保留。

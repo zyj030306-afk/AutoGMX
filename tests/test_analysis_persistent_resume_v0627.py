@@ -266,14 +266,16 @@ def test_disk_only_reconstruction_preserves_every_effective_field(
         "sampling_mode": "balanced", "animation_enabled": True,
     }
     # A brand-new page has different controls and no original input objects.
-    # Its actual startup method must re-read the immutable disk request.
+    # Its startup consumes detached prepared data and checks disk identity.
     fresh = make_analysis_page(monkeypatch)
     fresh.start_ns.setValue(99.0)
     fresh.use_end.setChecked(not end_enabled)
     fresh.animation_fps.setValue(7)
     fresh.analysis_cpu_threads.setValue(1)
     fresh._inputs = None
-    fresh._frozen_single_request = {"output_dir": str(output), "request_digest": disk["request_digest"]}
+    from app.gui.analysis_resume_worker import PreparedSingleAnalysis, decode_verified_execution_request
+    fresh._frozen_single_request = disk
+    fresh._prepared_single_execution = PreparedSingleAnalysis(disk, decode_verified_execution_request(disk, {}))
     fresh._analysis_output_lease = acquire_output_lease(output, disk["request_digest"])
     fresh._output_dir = output
     fresh._begin_analysis_log_run(output)

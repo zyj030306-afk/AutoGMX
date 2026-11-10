@@ -97,6 +97,7 @@ class HeldFreezeWorker(QObject):
     succeeded = Signal(object)
     failed = Signal(str)
     finished = Signal()
+    capability_question = Signal(object)
 
     def __init__(self, *args, barriers, mode='normal', **kwargs):
         super().__init__()
@@ -107,6 +108,7 @@ class HeldFreezeWorker(QObject):
         self.io.succeeded.connect(self.succeeded)
         self.io.failed.connect(self.failed)
         self.io.finished.connect(self.finished)
+        self.io.capability_question.connect(self.capability_question)
         self.barriers = barriers
         self.mode = mode
 
@@ -227,13 +229,27 @@ def test_native_producer_retains_ownership_until_exit(tmp_path, monkeypatch, kee
         app.processEvents()
 
 
+class QueuedRun(QObject):
+    requested = Signal()
+
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        self.requested.connect(self.invoke, Qt.QueuedConnection)
+
+    @Slot()
+    def invoke(self):
+        self.page._run()
+
+
 def test_nested_admission_during_preview_is_ignored(tmp_path, monkeypatch, keep_qapplication_alive):
     page = admission_page(tmp_path, monkeypatch)
     previews = []
+    queued = QueuedRun(page)
 
     def preview(*args, **kwargs):
         previews.append(1)
-        page._run()
+        queued.requested.emit()
         return {'selected_interval_frames': 100}
 
     monkeypatch.setattr(standalone, 'choose_analysis_sampling', preview)
