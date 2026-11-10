@@ -25,3 +25,23 @@
 预计应用变更集中于 `app/gui/main_window.py`。不重写预览检查器或后台恢复引擎，不改租约／冻结摘要／科学定义和数值规则。预览线程自身启动失败的通用生命周期加固另列后续；本轮若发现分流引入的具体风险必须修复。
 
 生成日志、JUnit、缓存、报告和临时脚本全部在D:/autogmx，使用唯一RunName的Run-AutoGMXTests.ps1；维护源和跟踪文档留原检出。保留原四项未跟踪内容和历史失败。完成后本地提交、独立审查及必要定向修正；阶段报告 `D:/autogmx/reports/AutoGMX-analysis-stop-continue-20261110.md`。不推送、打包、升级或运行真实MD／UU／Linux/HPC。
+
+## 实施检查点（2026-11-10，待独立审查）
+
+实际实施基线 `ad72e7e2dc271838de9f7825d7aae5b3539a5951`（本计划提交之后）；应用修改仅 `app/gui/main_window.py`，新增维护测试 `tests/test_analysis_stop_continue.py`。`_run` 先保持现有活动／租约保护，再根据已完成清理的运行身份、原根目录与当前输出一致性及 request/state 存在分流到共享预览；它只选择检查入口，不授予恢复信任。显示保护覆盖目录选择和 modal exec，但不进入 has_active_work，后台确认可正常准入。三个取消分支移除无保护重复保存，使用已有取消处理和 finally 收尾。
+
+| 批次（D:/autogmx/tests/ 下） | 结果 | shell/native |
+| --- | --- | --- |
+| stop-continue-red-20261110-01 | 7 failed /3 passed /12.14s；含1项 spy 目标错误，另外6项复现行为缺口 | 1/1 |
+| stop-continue-red-20261110-02 | 仅纠正 spy 后主按钮节点，1 failed /6.19s；应用尚未修改 | 1/1 |
+| stop-continue-green-20261110-01 | 10 passed /8.29s | 0/0 |
+| stop-continue-collect-20261110-01 | 115 tests collected /6.77s；JUnit仅表示收集，tests=0 | 0/0 |
+| stop-continue-green-20261110-02 | 新显示／持租约保护及更严格回调断言后，10 passed /2 failed /16.51s | 1/1 |
+| stop-continue-green-20261110-03 | 仅复测前述2失败节点，2 passed /5.99s | 0/0 |
+| stop-continue-covering-20261110-01 | 唯一指定覆盖，115 passed /40.62s；JUnit40.613s，零失败／错误／跳过 | 0/0 |
+
+GREEN02 的活跃 writer.lock 内容读取失败按独占锁契约修正夹具；Python 控制台进程不响应 Windows QProcess.terminate 是实际平台观察，不能据此认定应用安装器停止无风险。GREEN03 使用150ms自然退出进程；最终覆盖将同节点补强为3秒有界退出信号，在仍 Running 时断言 has_active_work 和主入口重入保护，然后等待真实退出。测试没有私自修复页面状态以宣称恢复：正常继续夹具由真实首次冻结、停止和清理形成；只有取消分支故障注入设置取消标志，RED失败后的正常停止仅用于 teardown。
+
+最终12项新回归覆盖原目录真实预览／用户确认／后台恢复及仅一次科学 probe、冻结参数保持、取消预览逐字节不改、缺 request 但留 state 时只检查、改输出新建、未发布取消重试、批量分流、两个入口及目录选择期间防重复、持租约阻挡、变化输入拒绝、三个取消边界的持续状态写入失败与日志／租约收尾。相关覆盖包含首次归属、后台准备、恢复GUI与确认、准备取消全部握手及实际受影响批量节点；每次均先读取完整结果和原生退出再操作，没有测试并行或存活时编辑。
+
+最终覆盖无 pytest warning 汇总；原始日志的1条可选 netCDF4 WARNING、2条合成 TPR CRITICAL 均保留。完成的是本机源码与回归门禁，独立审查尚待进行；不等同于真实科学、真实环境安装器停止或跨平台验收。[完整实施报告](D:/autogmx/tmp/analysis-stop-continue-20261110/implementation-report.md) 保存精确命令、所有失败、原生退出及自查；后续控制流程生成阶段总结并记录独立审查。

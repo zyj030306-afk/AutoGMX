@@ -8103,6 +8103,7 @@ class AnalysisPage(QWidget):
         self._analysis_output_lease = None
         self._single_freeze_task = None
         self._single_admission_pending = False
+        self._resume_preview_displaying = False
         self._single_control_states = None
         self._frozen_single_request: dict[str, object] | None = None
         self._prepared_single_execution = None
@@ -12955,18 +12956,34 @@ class AnalysisPage(QWidget):
                 setter()
 
     def _preview_existing_analysis(self) -> None:
-        if self.has_active_work() or self._batch_active:
+        self._show_analysis_resume_preview()
+
+    def _show_analysis_resume_preview(self, directory=None) -> None:
+        # This guard covers the picker and modal preview, but is not science
+        # ownership: confirmation must still admit background preparation.
+        if self._resume_preview_displaying:
+            return
+        if (self.has_active_work() or self._batch_active
+                or self._analysis_output_lease is not None
+                or (self._analysis_log_run is not None and self._analysis_log_run.owned_lease is not None)):
             QMessageBox.information(self, "分析进行中", "请等待当前分析完成或安全停止后再检查。")
             return
-        directory = QFileDialog.getExistingDirectory(self, "选择分析输出目录或批量分析根目录")
-        if not directory or self.has_active_work() or self._batch_active:
-            return
-        dialog = AnalysisResumeDialog(Path(directory), self)
-        self._analysis_identity_registry = dialog.identity_registry
-        self._resume_preview_output_dir = Path(directory)
-        dialog.actionRequested.connect(self._on_resume_preview_action)
-        dialog.start_inspection()
-        dialog.exec()
+        self._resume_preview_displaying = True
+        try:
+            if directory is None:
+                directory = QFileDialog.getExistingDirectory(self, "选择分析输出目录或批量分析根目录")
+            if (not directory or self.has_active_work() or self._batch_active
+                    or self._analysis_output_lease is not None
+                    or (self._analysis_log_run is not None and self._analysis_log_run.owned_lease is not None)):
+                return
+            dialog = AnalysisResumeDialog(Path(directory), self)
+            self._analysis_identity_registry = dialog.identity_registry
+            self._resume_preview_output_dir = Path(directory)
+            dialog.actionRequested.connect(self._on_resume_preview_action)
+            dialog.start_inspection()
+            dialog.exec()
+        finally:
+            self._resume_preview_displaying = False
 
     @Slot(str, object, object)
     def _on_resume_preview_action(self, action, inspection, relocations) -> None:
@@ -13291,9 +13308,24 @@ class AnalysisPage(QWidget):
                 dialog.rerun_button.setEnabled(not launched)
 
     def _run(self) -> None:
-        if (self.has_active_work() or self._analysis_output_lease is not None
+        if (self._resume_preview_displaying or self.has_active_work() or self._analysis_output_lease is not None
                 or (self._analysis_log_run is not None and self._analysis_log_run.owned_lease is not None)):
             return
+        run = self._analysis_log_run
+        if (self._dataset_discovery is None and not self._batch_active
+                and run is not None and run.finish_requested and run.cleanup_started
+                and run.worker_finished and run.presentation_finished and not run.producer_threads
+                and not run.terminal_pending and run.launch_recovery is None and run.completion_job is None
+                and getattr(self, '_output_dir', None) == run.root):
+            try:
+                same_output = self._resolved_analysis_output_dir() == run.root
+            except (OSError, ValueError):
+                same_output = False
+            if same_output and any((run.root / name).exists() for name in ('request.json', 'state.json')):
+                # Existing evidence selects inspection only; the dialog and
+                # preparation job still establish trust under the original digest.
+                self._show_analysis_resume_preview(run.root)
+                return
         self._single_admission_pending = True
         try:
             self._run_admitted()
@@ -13594,9 +13626,10 @@ class AnalysisPage(QWidget):
         self._prepared_single_execution = task.prepared
         output_dir = Path(request["output_dir"])
         if self._analysis_cancel_requested:
-            self._single_state_terminal("cancelled")
-            self._on_analysis_cancelled("分析在输入冻结期间已安全停止。")
-            self._analysis_finished()
+            try:
+                self._on_analysis_cancelled("分析在输入冻结期间已安全停止。")
+            finally:
+                self._analysis_finished()
             return
         try:
             transition_resume_state(
@@ -13636,8 +13669,10 @@ class AnalysisPage(QWidget):
         if request is None or self._analysis_output_lease is None:
             return
         if self._analysis_cancel_requested:
-            self._single_state_terminal("cancelled")
-            self._analysis_finished(self._analysis_log_run.token)
+            try:
+                self._on_analysis_cancelled("分析在科学工作启动前已安全停止。")
+            finally:
+                self._analysis_finished(self._analysis_log_run.token)
             return
         output_dir = Path(request["output_dir"])
         prepared = None
@@ -13817,9 +13852,10 @@ class AnalysisPage(QWidget):
             self._repair_after_env_check = False
             if self._analysis_env_process is not None:
                 self._analysis_env_process.terminate()
-            self._single_state_terminal("cancelled")
-            self._on_analysis_cancelled("分析在环境准备期间已安全停止。")
-            self._analysis_finished()
+            try:
+                self._on_analysis_cancelled("分析在环境准备期间已安全停止。")
+            finally:
+                self._analysis_finished()
             return
         if self._residue_dynamics_thread is not None:
             if QMessageBox.question(

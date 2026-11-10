@@ -2,6 +2,14 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## 2026-11-10 分析停止后的继续入口与取消收尾（未发行，实施完成，待独立审查）
+
+[实施计划与验证结果](2026-11-10-analysis-stop-continue-plan.md) · [完整本机报告](D:/autogmx/tmp/analysis-stop-continue-20261110/implementation-report.md)。当前页单分析真正收尾并释放租约后，若输出仍指向原运行且有 request/state 证据，主按钮直接打开该目录的只读预览；确认仍走原后台检查与恢复准备，使用磁盘冻结参数。目录选择和直接预览共享显示防重入保护，该保护不占用科学任务身份。环境准备停止、科学启动前取消和冻结回调取消都只经过一次带保存错误保护的取消处理，并在 finally 请求原日志收尾；不改冻结摘要、租约、状态图或科学算法。
+
+维护 RED01 为7 failed /3 passed /12.14s，其中一项为测试 spy 导入目标错误；仅修正该测试后的 RED02 为1 failed /6.19s，复现主按钮未打开预览。GREEN01 为10 passed /8.29s。补强测试后的 GREEN02 为10 passed /2 failed /16.51s：读取正在独占的 writer.lock 是夹具错误，Windows Python 子进程未响应 QProcess.terminate 则是实际平台行为；保留两项失败。排除活跃锁内容并先用短时自然退出进程后，仅复测这两节点，GREEN03 为2 passed /5.99s。最终环境节点进一步用3秒有界退出信号，明确验证进程仍 Running 时 has_active_work 与主入口保护保持；未证明真实环境安装器能被 terminate 停止。
+
+收集确认115项后，唯一覆盖 `stop-continue-covering-20261110-01` 为 **115 passed /40.62s /shell及native exit 0**，JUnit40.613s，零失败／错误／跳过，无 pytest warning 汇总；原日志保留1条可选 netCDF4 WARNING 和2条合成 TPR CRITICAL。真实 Qt／冻结／只读检查／后台恢复被执行，科学执行以单次 probe 验证；未运行真实 MD、UU、Linux/HPC 或安装器停止验收。全部新产物在D盘，原四项未跟踪内容和失败历史保持；未推送、打包或升级版本。独立审查由后续控制流程执行。
+
 ## 2026-11-10 首次单分析后台准备（未发行，源码及独立整合审查通过）
 
 [实施计划与验证结果](2026-11-10-single-analysis-background-preparation-plan.md) · [完整本机报告](D:/autogmx/tmp/single-background-preparation-20261110/implementation-report.md)。首次入口的轨迹元数据、所选残基目录指纹校验和冻结后严格解码复用原冻结线程；单帧确认留在 GUI，通过可取消事件回答。GUI 等实际生产者退出后接收带原请求的领域结果；环境准备之后仍校验磁盘请求身份，科学 worker 保留完整输入 preflight。拒绝／确认期间停止不写 request/state、不清除 stop；本任务持租约创建的日志保留。

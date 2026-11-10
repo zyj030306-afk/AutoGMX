@@ -1,0 +1,397 @@
+"""The stopped main action reuses read-only preview and confirmed recovery."""
+
+import sys
+
+import pytest
+from PySide6.QtCore import QProcess, QThread
+
+from analysis import resume, standalone
+from app.gui import main_window as gui
+from app.gui.analysis_resume_dialog import AnalysisResumeDialog
+from test_analysis_persistent_resume_v0627 import _ScientificProbe
+from test_analysis_resume_gui_v0627 import snapshot
+from test_analysis_single_startup_ownership import admission_page, wait_until
+
+
+def waiting_environment(tmp_path, monkeypatch, app):
+    page = admission_page(tmp_path, monkeypatch)
+    page.start_ns.setValue(1.25)
+    page._analysis_env_ready = False
+    waiting = []
+    monkeypatch.setattr(page, '_start_analysis_environment_process',
+                        lambda **kwargs: waiting.append(kwargs))
+    page.run_button.click()
+    wait_until(app, lambda: bool(waiting))
+    assert page._single_freeze_task is None
+    assert page._analysis_output_lease is not None
+    assert resume.read_resume_state(tmp_path / 'analysis')['state'] == 'preparing_environment'
+    return page
+
+
+def stopped_page(tmp_path, monkeypatch, app):
+    page = waiting_environment(tmp_path, monkeypatch, app)
+    page._stop_analysis()
+    wait_until(app, lambda: not page.has_active_work())
+    assert page.run_button.text() == '从断点继续分析'
+    assert page._analysis_log_run.cleanup_started
+    assert page._analysis_output_lease is None
+    return page
+
+
+def forbid_picker(monkeypatch):
+    monkeypatch.setattr(gui.QFileDialog, 'getExistingDirectory',
+                        lambda *args: pytest.fail('main continue must use its original directory'))
+
+
+def drive_preview(monkeypatch, app, action):
+    """Keep the actual dialog, I/O worker and signals; bound its modal loop."""
+    dialogs, errors = [], []
+
+    def execute(dialog):
+        dialogs.append(dialog)
+        try:
+            assert QThread.currentThread() is app.thread()
+            wait_until(app, lambda: dialog._thread is None)
+            assert dialog.inspection is not None
+            action(dialog)
+        except BaseException as exc:
+            # Exceptions crossing QPushButton's C++ signal boundary can be
+            # printed and swallowed by PySide. Assert them in the test body.
+            errors.append(exc)
+            dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(AnalysisResumeDialog, 'exec', execute)
+    return dialogs, errors
+
+
+def dispose(page, app):
+    wait_until(app, lambda: not page.has_active_work())
+    page.deleteLater()
+    app.processEvents()
+
+
+def test_main_continue_confirms_original_request_once(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+    request_bytes = (root / 'request.json').read_bytes()
+    request = resume.read_frozen_request(root)
+    page.start_ns.setValue(99)
+    page.max_analysis_frames.setValue(17)
+    launches, background = [], []
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker',
+                        lambda *a, **k: _ScientificProbe(lambda: launches.append((a, k))))
+    original = resume.revalidate_confirmed_resume
+
+    def revalidate(*args, **kwargs):
+        background.append(QThread.currentThread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(resume, 'revalidate_confirmed_resume', revalidate)
+    forbid_picker(monkeypatch)
+
+    def confirm(dialog):
+        assert dialog.output_dir == root
+        assert dialog.inspection.status is resume.ResumeStatus.RESUMABLE_EXACT
+        assert dialog.inspection.request == request
+        assert not page._single_admission_pending and not page.has_active_work()
+        # Both entry points share one display guard during the nested loop.
+        page.run_button.click()
+        page.resume_analysis_button.click()
+        assert len(dialogs) == 1
+        dialog.confirm_button.click()
+        job = page._preparation_job
+        assert job is not None and job.context.action == 'resume'
+        dialog.confirm_button.click()
+        page._run()
+        wait_until(app, lambda: bool(launches) and not page.has_active_work())
+        assert page._preparation_job is None
+
+    dialogs, errors = drive_preview(monkeypatch, app, confirm)
+    try:
+        page.run_button.click()
+        assert not errors, errors
+        assert len(dialogs) == 1
+        assert len(launches) == 1
+        args, _ = launches[0]
+        assert args[1] == root and args[3] == 1.25
+        assert args[9] == request['request']['max_analysis_frames']
+        assert page.start_ns.value() == 1.25
+        assert background and all(thread is not app.thread() for thread in background)
+        assert (root / 'request.json').read_bytes() == request_bytes
+        assert resume.read_resume_state(root)['resume_count'] == 1
+        assert page._analysis_output_lease is None
+    finally:
+        dispose(page, app)
+
+
+@pytest.mark.parametrize('evidence', ['request', 'state'])
+def test_main_preview_cancel_is_byte_preserving(tmp_path, monkeypatch, keep_qapplication_alive, evidence):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+    if evidence == 'state':
+        # A damaged run still opens inspection; existence never grants resume.
+        (root / 'request.json').unlink()
+    before = snapshot(root)
+    forbid_picker(monkeypatch)
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker', lambda *a, **k: pytest.fail('preview launched science'))
+    dialogs, errors = drive_preview(monkeypatch, app, lambda dialog: dialog.cancel_button.click())
+    try:
+        page.run_button.click()
+        assert not errors, errors
+        assert len(dialogs) == 1 and dialogs[0].output_dir == root
+        assert snapshot(root) == before
+        assert page._analysis_log_run.cleanup_started
+        assert not page.has_active_work()
+    finally:
+        dispose(page, app)
+
+
+def test_changed_output_starts_fresh_request(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    root, fresh = tmp_path / 'analysis', tmp_path / 'fresh'
+    before = snapshot(root)
+    page.output.setText(str(fresh))
+    page.start_ns.setValue(2.5)
+    page._analysis_env_ready = True
+    launched = []
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker',
+                        lambda *a, **k: _ScientificProbe(lambda: launched.append(a)))
+    monkeypatch.setattr(AnalysisResumeDialog, 'exec', lambda self: pytest.fail('new output opened preview'))
+    try:
+        page.run_button.click()
+        wait_until(app, lambda: bool(launched) and not page.has_active_work())
+        assert len(launched) == 1 and launched[0][1] == fresh
+        assert resume.read_frozen_request(fresh)['request']['start_ns'] == 2.5
+        assert snapshot(root) == before
+    finally:
+        dispose(page, app)
+
+
+def test_unpublished_cancel_retries_without_preview(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = admission_page(tmp_path, monkeypatch)
+    monkeypatch.setattr(standalone, 'choose_analysis_sampling', lambda *a, **k: {'selected_interval_frames': 1})
+
+    def cancel_confirmation(*args):
+        page._stop_analysis()
+        return gui.QMessageBox.Yes
+
+    monkeypatch.setattr(gui.QMessageBox, 'question', cancel_confirmation)
+    monkeypatch.setattr(AnalysisResumeDialog, 'exec', lambda self: pytest.fail('unpublished cancellation opened preview'))
+    launched = []
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker',
+                        lambda *a, **k: _ScientificProbe(lambda: launched.append(1)))
+    try:
+        page.run_button.click()
+        wait_until(app, lambda: not page.has_active_work())
+        assert not (tmp_path / 'analysis' / 'request.json').exists()
+        assert not (tmp_path / 'analysis' / 'state.json').exists()
+        monkeypatch.setattr(standalone, 'choose_analysis_sampling', lambda *a, **k: {'selected_interval_frames': 100})
+        page.run_button.click()
+        wait_until(app, lambda: bool(launched) and not page.has_active_work())
+        assert launched == [1]
+        assert resume.read_frozen_request(tmp_path / 'analysis')['inputs']
+    finally:
+        dispose(page, app)
+
+
+def test_batch_entry_keeps_existing_dispatch(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    before = snapshot(tmp_path / 'analysis')
+    page._dataset_discovery = object()
+    page._analysis_env_ready = True
+    plan, comparison, started = object(), object(), []
+    monkeypatch.setattr(page, '_build_batch_plan', lambda: plan)
+    monkeypatch.setattr(page, '_build_comparison_request', lambda value: comparison)
+    monkeypatch.setattr(page, '_start_batch', lambda *args: started.append(args))
+    monkeypatch.setattr(AnalysisResumeDialog, 'exec', lambda self: pytest.fail('batch opened single preview'))
+    try:
+        page.run_button.click()
+        assert started == [(plan, comparison)]
+        assert snapshot(tmp_path / 'analysis') == before
+    finally:
+        dispose(page, app)
+
+
+def test_picker_nested_clicks_share_preview_guard(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+    before, picks = snapshot(root), []
+
+    def pick(*args):
+        picks.append(1)
+        if len(picks) > 1:
+            return ''  # Keep a regression bounded instead of recursing forever.
+        page.run_button.click()
+        page.resume_analysis_button.click()
+        return str(root)
+
+    monkeypatch.setattr(gui.QFileDialog, 'getExistingDirectory', pick)
+    dialogs, errors = drive_preview(monkeypatch, app, lambda dialog: dialog.cancel_button.click())
+    try:
+        page.resume_analysis_button.click()
+        assert not errors, errors
+        assert picks == [1] and len(dialogs) == 1
+        assert snapshot(root) == before
+        assert not page._resume_preview_displaying
+    finally:
+        dispose(page, app)
+
+
+def test_owned_environment_blocks_preview_and_main_action(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = waiting_environment(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+
+    def readable_evidence():
+        return {path.relative_to(root): path.read_bytes() for path in root.rglob('*')
+                if path.is_file() and path.name != 'writer.lock'}
+
+    run, lease = page._analysis_log_run, page._analysis_output_lease
+    forbid_picker(monkeypatch)
+    monkeypatch.setattr(gui.QMessageBox, 'information', lambda *a: None)
+    monkeypatch.setattr(AnalysisResumeDialog, 'exec', lambda self: pytest.fail('owned output opened preview'))
+    try:
+        before = readable_evidence()
+        page._run()
+        page._preview_existing_analysis()
+        assert page._analysis_log_run is run and page._analysis_output_lease is lease
+        assert readable_evidence() == before
+        with pytest.raises(resume.OutputLeaseError):
+            resume.acquire_output_lease(root, resume.read_frozen_request(root)['request_digest'])
+    finally:
+        page._stop_analysis()
+        dispose(page, app)
+
+
+def test_main_continue_refuses_changed_input(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = stopped_page(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+    page._inputs.topology.write_bytes(b'changed after stop')
+    before = snapshot(root)
+    forbid_picker(monkeypatch)
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker', lambda *a, **k: pytest.fail('changed input launched science'))
+
+    def refuse(dialog):
+        assert dialog.inspection.status is resume.ResumeStatus.INPUT_CHANGED
+        assert not dialog.confirm_button.isEnabled()
+        dialog.confirm_button.click()
+        assert page._preparation_job is None
+        dialog.cancel_button.click()
+
+    dialogs, errors = drive_preview(monkeypatch, app, refuse)
+    try:
+        page.run_button.click()
+        assert not errors, errors
+        assert len(dialogs) == 1
+        assert snapshot(root) == before
+    finally:
+        dispose(page, app)
+
+
+@pytest.mark.parametrize('branch', ['environment', 'before_science'])
+def test_cancel_write_failure_still_finishes_owned_run(tmp_path, monkeypatch, keep_qapplication_alive, branch):
+    app = keep_qapplication_alive
+    page = waiting_environment(tmp_path, monkeypatch, app)
+    root = tmp_path / 'analysis'
+    request = resume.read_frozen_request(root)
+    evidence = {name: (root / name).read_bytes() for name in ('request.json', 'state.json')}
+    run = page._analysis_log_run
+    writes = []
+    process = None
+    release = tmp_path / 'environment-exit'
+    if branch == 'environment':
+        # A bounded external-process stand-in exercises stop/real exit;
+        # no installer, GROMACS command or MD calculation is executed.
+        process = QProcess(page)
+        script = ('import pathlib,sys,time\n'
+                  'deadline=time.monotonic()+3\n'
+                  'while not pathlib.Path(sys.argv[1]).exists() and time.monotonic()<deadline:\n'
+                  ' time.sleep(.01)\n')
+        process.start(sys.executable, ['-c', script, str(release)])
+        assert process.waitForStarted(2000)
+        page._analysis_env_process = process
+
+    def fail_write(*args, **kwargs):
+        writes.append(args[1])
+        raise PermissionError('persistent cancellation state sentinel')
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(gui, 'transition_resume_state', fail_write)
+            if branch == 'environment':
+                page._stop_analysis()
+                if sys.platform == 'win32':
+                    assert process.state() == QProcess.Running
+                if process.state() != QProcess.NotRunning:
+                    assert page.has_active_work()
+                    page._run()
+                    assert page._analysis_log_run is run
+                release.touch()
+            else:
+                # Inject the cancellation flag at the last pre-science boundary.
+                page._analysis_cancel_requested = True
+                page._start_frozen_single_analysis()
+            wait_until(app, lambda: not page.has_active_work())
+            assert writes == ['cancelled']
+            assert run.finish_requested and run.cleanup_started
+            assert run.worker_finished and run.presentation_finished and not run.producer_threads
+            assert run.owned_lease is None and page._analysis_output_lease is None
+            if process is not None:
+                assert process.state() == QProcess.NotRunning
+            assert all((root / name).read_bytes() == data for name, data in evidence.items())
+            assert 'persistent cancellation state sentinel' in page.log.toPlainText()
+            with resume.acquire_output_lease(root, request['request_digest']):
+                pass
+    finally:
+        # On RED, remove the injected fault before asking normal stop to tidy up.
+        if page.has_active_work() or page._analysis_output_lease is not None:
+            page._stop_analysis()
+        if process is not None and process.state() != QProcess.NotRunning:
+            release.touch()
+            assert process.waitForFinished(2000)
+        dispose(page, app)
+
+
+def test_freeze_callback_cancel_saves_once_and_finishes(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = admission_page(tmp_path, monkeypatch)
+    original = page._on_single_request_frozen
+    writes, evidence = [], {}
+
+    def fail_write(*args, **kwargs):
+        writes.append(args[1])
+        raise PermissionError('persistent freeze cancellation sentinel')
+
+    def cancelled_result(request, task):
+        # Fault injection at the GUI handoff after real publication/native exit.
+        assert task.native_exit.is_set() and task.disposed
+        evidence.update({name: (tmp_path / 'analysis' / name).read_bytes()
+                         for name in ('request.json', 'state.json')})
+        page._analysis_cancel_requested = True
+        original(request, task)
+
+    monkeypatch.setattr(page, '_on_single_request_frozen', cancelled_result)
+    monkeypatch.setattr(gui, 'transition_resume_state', fail_write)
+    monkeypatch.setattr(gui, 'StandaloneAnalysisWorker', lambda *a, **k: pytest.fail('cancelled freeze launched science'))
+    try:
+        page.run_button.click()
+        wait_until(app, lambda: not page.has_active_work())
+        assert writes == ['preparing_environment']
+        run = page._analysis_log_run
+        assert run.finish_requested and run.cleanup_started and not run.producer_threads
+        assert page._analysis_output_lease is None
+        assert all((tmp_path / 'analysis' / name).read_bytes() == data for name, data in evidence.items())
+        assert 'persistent freeze cancellation sentinel' in page.log.toPlainText()
+        request = resume.read_frozen_request(tmp_path / 'analysis')
+        with resume.acquire_output_lease(tmp_path / 'analysis', request['request_digest']):
+            pass
+    finally:
+        dispose(page, app)
