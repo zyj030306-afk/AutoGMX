@@ -42,3 +42,11 @@
 按序完成并读完结果：RED `single-background-red-20261110-01` 4 failed／19.47s／shell与native均1（两个GUI线程断言、两个租约前确认断言）；GREEN `single-background-green-20261110-01` 13 passed／10.32s／均0；收集 `single-background-collect-20261110-01` 83项／6.22s／均0；唯一覆盖 `single-background-covering-20261110-01` 83 passed／2 warnings／63.55s／均0。没有并行运行测试或测试中编辑，也没有重复覆盖。
 
 自审检查了默认直接 freeze/inspect 契约、取消握手、领域数据在 QObject 销毁后的存活、请求漂移拒绝、科学 preflight 和原生退出后释放。覆盖包含持续状态写入失败、启动前／后／静默失败、陈旧消息、锁竞争、两种参考模式及残基请求节点。保留两条既有合成 XTCReader `_xdr` 析构 warning，另有可选 netCDF4 warning 和合成 TPR 诊断日志。150ms有界阻塞只验证GUI事件循环继续运行；第三方读取／目录解析内部不能被强制抢占，取消在现有检查点收敛。原四项未跟踪内容与历史失败证据保留。
+
+## 2026-11-10 独立审查与闭合
+
+源码实现 `cf5e7f7769955ae4431fbdb3adbd5b40de9d11d7`，独立审查范围 `b5e0b474bbcfbc926f0d1a64045fe7a1708718da..cf5e7f7769955ae4431fbdb3adbd5b40de9d11d7`。结论 **Spec PASS / Quality APPROVED / Overall APPROVE**，无开放正确性问题；不需要审查修正或额外测试。前面的“待独立审查”检查点由本结论取代，历史RED和警告保持。
+
+审查报告 `D:/autogmx/tmp/single-background-preparation-20261110/review.md`，SHA256 `71F6FEDDFA27313B262E315D54B7A7CC07A6F9B6759C5872BE6356681BEDF686`。阶段总结 `D:/autogmx/reports/AutoGMX-single-background-preparation-20261110.md`，SHA256 `6E815B04252D36DF16C855CFAB35770C395361597E310907EDB5C427F9D4BA1C`。报告均完整回读校验。
+
+覆盖83 passed／2 warnings／63.55s，JUnit83项零失败／错误／跳过、63.541s，shell与native均0，适用于本轮最终源码；它不是仓库全量或真实科学验收。审查核对了后台RLock作用域、具体任务／消息身份、单帧握手、环境等待后的请求绑定、科学worker完整输入复查、原生退出和错误收尾，未重跑测试。仅跟踪文档结项在后，无应用／测试变更；原四项未跟踪内容和D盘历史证据保留。

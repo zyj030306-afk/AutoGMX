@@ -2,11 +2,13 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
-## 2026-11-10 首次单分析后台准备（未发行，实施自审完成，独立审查待执行）
+## 2026-11-10 首次单分析后台准备（未发行，源码及独立整合审查通过）
 
 [实施计划与验证结果](2026-11-10-single-analysis-background-preparation-plan.md) · [完整本机报告](D:/autogmx/tmp/single-background-preparation-20261110/implementation-report.md)。首次入口的轨迹元数据、所选残基目录指纹校验和冻结后严格解码复用原冻结线程；单帧确认留在 GUI，通过可取消事件回答。GUI 等实际生产者退出后接收带原请求的领域结果；环境准备之后仍校验磁盘请求身份，科学 worker 保留完整输入 preflight。拒绝／确认期间停止不写 request/state、不清除 stop；本任务持租约创建的日志保留。
 
 维护 RED `single-background-red-20261110-01`：4 failed / 19.47s、shell/native exit 1；定向 GREEN `single-background-green-20261110-01`：13 passed / 10.32s、shell/native exit 0；收集确认83项后，唯一覆盖 `single-background-covering-20261110-01`：83 passed / 2 warnings / 63.55s、shell/native exit 0。两条合成 XTCReader 析构 warning、日志中的可选 netCDF4 warning 和合成 TPR 诊断均保留。受控150ms阻塞与至少5次GUI心跳验证线程边界，不代表真实大型轨迹性能或MD／UU／Linux/HPC验收；未推送、打包、升级版本或修复历史原生退出根因。
+
+[独立整合审查](D:/autogmx/tmp/single-background-preparation-20261110/review.md) 对 `b5e0b47..cf5e7f7` 判定 **APPROVE／规格 PASS／质量 APPROVED**，无开放正确性问题；原始JUnit确认覆盖83项零失败／错误／跳过，审查未重跑测试。[阶段总结](D:/autogmx/reports/AutoGMX-single-background-preparation-20261110.md) 已保存并回读校验。源码提交 `cf5e7f7` 之后仅文档结项；上阶段历史同步预检／严格解码限制在本轮首次单分析路径已处理，小型manifest／状态I/O及第三方读取的协作取消边界仍按报告保留。
 
 ## 2026-11-02 首次单分析日志归属／冻结启动（未发行，源码及独立整合审查通过）
 
