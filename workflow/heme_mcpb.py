@@ -14,10 +14,10 @@ from typing import Any, Callable, Mapping, Sequence
 
 from . import wsl_backend
 from .checkpoint import file_fingerprints, fingerprint
-from .components import AtomRecord, Component
+from .components import AtomRecord, Component, parse_pdb_atoms
 from .errors import ValidationError
 from .gaussian import (
-    LINK, OPT, ROUTE, THEORY, GaussianSettings, gaussian_program, run_gaussian, validate_gaussian_log,
+    LINK, OPT, ROUTE, THEORY, GaussianSettings, gaussian_program, integer, run_gaussian, validate_gaussian_log,
 )
 from .heme_validation import (
     require_passing_checks,
@@ -27,6 +27,9 @@ from .heme_validation import (
 )
 from .runner import CommandRunner
 from .state_machine import ExecutionResult, NodeDefinition, WorkflowBlocked, WorkflowDefinition
+
+
+ALL_CHECK = re.compile(r"(?i)\bGeom(?:\s*=\s*(?:\(\s*)?|\s*\(\s*)AllCheck(?:point)?\b")
 
 
 @dataclass(frozen=True)
@@ -128,28 +131,59 @@ def reviewed_mcpb_files(path: Path) -> list[Path]:
     return files
 
 
-def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> Path:
+def _validate_reviewed_center(center, selected: Path, reviewed: Path, reviewed_serial: int) -> dict:
+    """Verify the reviewed Fe identifier against the selected metal and donor geometry."""
+    selected_atoms = {atom.serial: atom for atom in parse_pdb_atoms(selected)}
+    reviewed_atoms = parse_pdb_atoms(reviewed)
+    selected_serial = int(center["iron"]["serial"])
+    iron = selected_atoms[selected_serial]
+
+    def matches(atom):
+        return [candidate for candidate in reviewed_atoms if candidate.element == atom.element
+                and math.dist((candidate.x, candidate.y, candidate.z), (atom.x, atom.y, atom.z)) <= 0.03]
+
+    irons = matches(iron)
+    if iron.element != "FE" or len(irons) != 1 or irons[0].serial != reviewed_serial:
+        raise ValidationError("Reviewed MCPB ion_ids does not uniquely identify the confirmed Fe at its original position")
+    ligands = set(center.get("axial_ligands", []))
+    donors = [*center.get("porphyrin_nitrogens", []),
+              *(item for item in center.get("axial_candidates", []) if item.get("label") in ligands)]
+    if len({item["serial"] for item in center.get("porphyrin_nitrogens", [])}) != 4:
+        raise ValidationError("Reviewed MCPB model needs a confirmed Fe with four identified porphyrin nitrogens")
+    mapping = {}
+    for donor in donors:
+        original = selected_atoms[int(donor["serial"])]
+        candidates = matches(original)
+        if len(candidates) != 1:
+            raise ValidationError(f"Reviewed MCPB structure could not uniquely map donor {donor['label']}")
+        mapping[str(original.serial)] = candidates[0].serial
+    return {"selected_iron": selected_serial, "reviewed_iron": reviewed_serial, "donors": mapping}
+
+
+def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> tuple[Path, ...]:
     iron_serial = int((center.get("iron") or {}).get("serial") or 0)
     if iron_serial <= 0:
         raise ValidationError("MCPB.py requires the confirmed Fe atom serial")
     mcpb = center.get("mcpb", {})
     mcpb = mcpb if isinstance(mcpb, Mapping) else {}
     reviewed = mcpb.get("reviewed_input")
+    staged = []
+    mapping = None
     if reviewed:
         source, original, *assets = reviewed_mcpb_files(Path(reviewed))
-        fingerprints = file_fingerprints((original, model))
-        if fingerprints[0]["sha256"] != fingerprints[1]["sha256"]:
-            raise ValidationError("Reviewed MCPB original_pdb must match the selected project structure")
         content = source.read_text(encoding="ascii")
         ions = re.search(r"(?m)^[ \t]*ion_ids[ \t]+([^#\n]+)", content)
-        if not ions or ions[1].split() != [str(iron_serial)]:
-            raise ValidationError("Reviewed MCPB ion_ids must identify the confirmed iron atom")
+        if not ions or not re.fullmatch(r"\d+", ions[1].strip()):
+            raise ValidationError("Reviewed MCPB ion_ids must specify one iron atom")
+        mapping = _validate_reviewed_center(center, model, original, int(ions[1]))
         group = re.search(r"(?m)^[ \t]*group_name[ \t]+([^#\n]+)", content)
         if group and not re.fullmatch(r"[A-Za-z0-9_-]+", group[1].strip()):
             raise ValidationError("Reviewed MCPB group_name must be a simple name")
-        content = re.sub(r"(?m)^[ \t]*original_pdb[ \t]+[^\n]+", "original_pdb " + model.name, content)
-        for asset in assets:
-            shutil.copy2(asset, output.parent / asset.name)
+        reviewed_model = output.parent / "reviewed_system_input.pdb"
+        content = re.sub(r"(?m)^[ \t]*original_pdb[ \t]+[^\n]+", "original_pdb " + reviewed_model.name, content)
+        staged.append(Path(shutil.copy2(original, reviewed_model)))
+        for asset in dict.fromkeys(assets):
+            staged.append(Path(shutil.copy2(asset, output.parent / asset.name)))
     else:
         content = (
             f"original_pdb {model.name}\n"
@@ -160,8 +194,10 @@ def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> P
             "cut_off 2.8\n"
             "large_opt 1\n"
         )
+    content = _confirm_model_spin(content, "smmodel_spin", center.get("multiplicity"))
+    content = _confirm_model_spin(content, "lgmodel_spin", mcpb.get("large_multiplicity"))
     output.write_text(content, encoding="utf-8")
-    _atomic_json(output.with_suffix(".chemistry.json"), {
+    review = _atomic_json(output.with_suffix(".chemistry.json"), {
         "center_id": center["id"],
         "oxidation_state": center.get("oxidation_state"),
         "spin_state": center.get("spin_state"),
@@ -170,8 +206,23 @@ def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> P
         "method": mcpb.get("method"),
         "basis": mcpb.get("basis"),
         "reviewed_input": reviewed,
+        "reviewed_center_mapping": mapping,
     })
-    return output
+    return output, review, *staged
+
+
+def _confirm_model_spin(content: str, field: str, confirmed) -> str:
+    recorded = re.findall(rf"(?m)^[ \t]*{field}[ \t]+([^#\n]+)", content)
+    if len(recorded) > 1:
+        raise ValidationError(f"MCPB input must specify {field} at most once")
+    if not (recorded or confirmed):
+        raise ValidationError(f"Set a reviewed multiplicity for the MCPB model ({field})")
+    if recorded:
+        value = integer(recorded[0].strip(), field, 1, 99)
+        if confirmed and value != integer(confirmed, field, 1, 99):
+            raise ValidationError(f"MCPB {field} differs from the confirmed multiplicity")
+        return content
+    return content.rstrip() + f"\n{field} {integer(confirmed, field, 1, 99)}\n"
 
 
 def _gaussian_charge_multiplicity(path: Path) -> tuple[int, int] | None:
@@ -237,7 +288,7 @@ def _configured_mcpb_deck(source: str, settings: GaussianSettings) -> str:
     for section in LINK.split(configured):
         route = ROUTE.search(section)
         keywords = route[0]
-        if not re.search(r"(?i)\bGeom\s*=\s*AllCheck\b", keywords):
+        if not ALL_CHECK.search(keywords):
             tail = section[route.end():]
             title = re.match(r"(\n[ \t]*\n)([^\n]+)", tail)
             if title is None:
@@ -334,6 +385,7 @@ def mcpb_executors(
     model = workspace / "center_model.pdb"
     system_input = workspace / "system_input.pdb"
     mcpb_input = workspace / "heme_mcpb.in"
+    amber_outputs = workspace / "mcpb_amber_outputs.json"
 
     def chemistry(context):
         checks = validate_confirmed_center(center)
@@ -353,9 +405,9 @@ def mcpb_executors(
             )
         _write_center_model(center, atoms, component, model)
         shutil.copy2(Path(path), system_input)
-        _write_mcpb_input(center, system_input, mcpb_input)
+        inputs = _write_mcpb_input(center, system_input, mcpb_input)
         return ExecutionResult(
-            (model, system_input, mcpb_input), "MCPB 中心审计模型与完整体系输入已生成",
+            (model, system_input, *inputs), "MCPB 中心审计模型与完整体系输入已生成",
         )
 
     def run_stage(
@@ -382,16 +434,20 @@ def mcpb_executors(
             source = deck.read_text(encoding="ascii")
             configured = _configured_mcpb_deck(source, settings)
             deck.write_text(configured, encoding="ascii")
-        small_opt, small_fc, _large_mk = inputs
+        small_opt, small_fc, large_mk = inputs
         small_state = _gaussian_charge_multiplicity(small_opt)
         if small_state is None or small_state[1] != int(center.get("multiplicity") or 0):
             raise ValidationError("Small-model Gaussian multiplicity must match the confirmed heme center")
+        large_spin = re.search(r"(?m)^[ \t]*lgmodel_spin[ \t]+(\d+)", mcpb_input.read_text(encoding="ascii"))
+        large_state = _gaussian_charge_multiplicity(large_mk)
+        if not large_spin or large_state is None or large_state[1] != int(large_spin[1]):
+            raise ValidationError("Large-model Gaussian multiplicity must match the reviewed MCPB input")
         opt = ROUTE.search(small_opt.read_text(encoding="ascii"))[0]
         freq = ROUTE.search(small_fc.read_text(encoding="ascii"))[0]
         opt_theory, freq_theory = THEORY.search(opt), THEORY.search(freq)
         if (not OPT.search(opt) or not re.search(r"(?i)(?<!\S)freq\b", freq)
                 or not opt_theory or not freq_theory or opt_theory[0].lower() != freq_theory[0].lower()
-                or not re.search(r"(?i)\bGeom\s*=\s*AllCheck\b", freq)
+                or not ALL_CHECK.search(freq)
                 or _gaussian_checkpoint(small_opt) != _gaussian_checkpoint(small_fc)):
             raise ValidationError("MCPB Freq must use the Small Opt checkpoint and the same method/basis")
         return ExecutionResult((*result.outputs, *inputs), "MCPB 模型及 Gaussian 作业已生成")
@@ -481,28 +537,50 @@ def mcpb_executors(
 
     def step4(context):
         parameter_files = sorted([*workspace.rglob("*.frcmod"), *workspace.rglob("*.mol2")])
-        result = run_stage(
-            "4", context, ("*.prmtop", "*.parm7", "*.inpcrd", "*.rst7"),
-            parameter_files,
-        )
-        _find_one(workspace, ("*.prmtop", "*.parm7"), "complete Amber topology")
-        _find_one(workspace, ("*.inpcrd", "*.rst7"), "complete Amber coordinates")
-        return result
+        result = run_stage("4", context, ("*_tleap.in",), parameter_files)
+        scripts = [item for item in result.outputs if item.name.endswith("_tleap.in")]
+        if len(scripts) != 1:
+            raise ValidationError("MCPB step 4 did not generate one TLeap input")
+        script = scripts[0]
+        dry_pairs = []
+        solvated = set()
+        for line in script.read_text(encoding="utf-8").splitlines():
+            parts = line.split("#", 1)[0].split()
+            if len(parts) >= 2 and parts[0].lower().startswith(("solvate", "addions")):
+                solvated.add(parts[1])
+            if len(parts) == 4 and parts[0].lower() == "saveamberparm" and parts[1] not in solvated:
+                if all(re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in parts[2:]):
+                    dry_pairs.append(tuple(workspace / name for name in parts[2:]))
+        if len(dry_pairs) != 1:
+            raise ValidationError("TLeap input must identify one unsolvated Amber topology and coordinate pair")
+        prmtop, inpcrd = dry_pairs[0]
+        command = _tool("tleap", environment, config, workspace, ["-s", "-f", script.name])
+        runner.run(command, cwd=workspace, required_inputs=[script, *parameter_files],
+                   expected_outputs=[prmtop, inpcrd])
+        _atomic_json(amber_outputs, {"prmtop": prmtop.name, "inpcrd": inpcrd.name})
+        return ExecutionResult((*result.outputs, prmtop, inpcrd, amber_outputs), "TLeap 已生成 Amber 全体系")
+
+    def amber_pair():
+        evidence = json.loads(amber_outputs.read_text(encoding="utf-8"))
+        return workspace / evidence["prmtop"], workspace / evidence["inpcrd"]
 
     def convert(context):
-        prmtop = _find_one(workspace, ("*.prmtop", "*.parm7"), "complete Amber topology")
-        inpcrd = _find_one(workspace, ("*.inpcrd", "*.rst7"), "complete Amber coordinates")
+        prmtop, inpcrd = amber_pair()
         convert_dir = context.project_root / "gromacs"
         convert_dir.mkdir(exist_ok=True)
         parmed_input = convert_dir / "convert.in"
         topology = convert_dir / "system.top"
         coordinates = convert_dir / "system.gro"
         parmed_input.write_text(
-            f"outparm {topology.name} {coordinates.name}\nquit\n", encoding="utf-8",
+            "!!\n"
+            "structure = amber_prmtop.parm\n"
+            "structure.save('system.top', format='gromacs', overwrite=True)\n"
+            "structure.save('system.gro', format='gro', overwrite=True)\n"
+            "!!\nquit\n", encoding="utf-8",
         )
         command = _tool(
             "parmed", environment, config, convert_dir,
-            ["-O", "-p", str(prmtop), "-c", str(inpcrd), "-i", str(parmed_input)],
+            ["-O", "-e", "-p", str(prmtop), "-c", str(inpcrd), "-i", str(parmed_input)],
         )
         runner.run(
             command, cwd=convert_dir, required_inputs=[prmtop, inpcrd, parmed_input],
@@ -524,6 +602,7 @@ def mcpb_executors(
         })
         validation_mdp = context.project_root / "gromacs" / "validation.mdp"
         validation_tpr = context.project_root / "gromacs" / "validation.tpr"
+        validation_gro = context.project_root / "gromacs" / "validation_box.gro"
         validation_mdp.write_text(
             "integrator = steep\nnsteps = 0\ncutoff-scheme = Verlet\n"
             "coulombtype = PME\nrcoulomb = 1.0\nrvdw = 1.0\npbc = xyz\n",
@@ -533,11 +612,15 @@ def mcpb_executors(
             environment.get("gromacs_executable")
             or config.get("hardware", {}).get("gmx_executable") or "gmx"
         )
+        runner.run(
+            [gmx, "editconf", "-f", str(coordinates), "-o", str(validation_gro), "-d", "1.1", "-bt", "cubic"],
+            cwd=validation_tpr.parent, required_inputs=[coordinates], expected_outputs=[validation_gro],
+        )
         grompp_result = runner.run(
-            [gmx, "grompp", "-f", str(validation_mdp), "-c", str(coordinates),
+            [gmx, "grompp", "-f", str(validation_mdp), "-c", str(validation_gro),
              "-p", str(topology), "-o", str(validation_tpr)],
             cwd=validation_tpr.parent,
-            required_inputs=[validation_mdp, coordinates, topology],
+            required_inputs=[validation_mdp, validation_gro, topology],
             expected_outputs=[validation_tpr],
         )
         nonintegral = bool(re.search(
@@ -551,8 +634,7 @@ def mcpb_executors(
             "detail": str(validation_tpr),
         })
         require_passing_checks(validation["checks"], "MCPB GROMACS bundle")
-        prmtop = _find_one(workspace, ("*.prmtop", "*.parm7"), "complete Amber topology")
-        inpcrd = _find_one(workspace, ("*.inpcrd", "*.rst7"), "complete Amber coordinates")
+        prmtop, inpcrd = amber_pair()
         evidence = context.project_root / "route_evidence.json"
         write_validation_evidence(
             evidence, route="mcpb", checks=validation["checks"], artifacts={

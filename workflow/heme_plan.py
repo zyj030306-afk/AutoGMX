@@ -163,7 +163,7 @@ def heme_route_capabilities(
     template_ready = bool(configured_templates) and all(
         path.is_dir() and path.suffix.lower() == ".ff" for path in configured_templates
     )
-    mcpb_ready = bool(optional.get("MCPB.py") and optional.get("parmed"))
+    mcpb_ready = all(optional.get(tool) for tool in ("MCPB.py", "tleap", "parmed"))
     capability_map = environment.get("gromacs_capabilities", {})
     capability_map = capability_map if isinstance(capability_map, Mapping) else {}
     cp2k = capability_map.get("qmmm_cp2k")
@@ -184,8 +184,8 @@ def heme_route_capabilities(
         "mcpb": {
             "status": "available" if mcpb_ready else "missing",
             "detail": (
-                "MCPB.py 与 ParmEd 已检测"
-                if mcpb_ready else "需要 AutoGMX AmberTools 环境中的 MCPB.py 与 ParmEd"
+                "MCPB.py、TLeap 与 ParmEd 已检测"
+                if mcpb_ready else "需要 AutoGMX AmberTools 环境中的 MCPB.py、TLeap 与 ParmEd"
             ),
         },
         "qmmm": {

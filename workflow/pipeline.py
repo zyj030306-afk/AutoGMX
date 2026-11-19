@@ -2141,6 +2141,16 @@ def report(config: Mapping[str, Any]) -> tuple[Path, Path]:
         if path.is_file()
     ]
     checkpoint_outputs = (*outputs, trace_path, consistency_path)
+    if config.get("qm", {}).get("engine") == "gaussian":
+        from .gaussian_substrate import read_verified_gaussian_preparation
+        prepared = read_verified_gaussian_preparation(root, config)
+        if prepared:
+            report_inputs.extend([
+                checkpoints.marker("qm_gaussian_" + prepared["identity"][:20]),
+                Path(prepared["input"]).parent.parent / "qm_summary.json",
+                *map(Path, prepared["artifacts"]),
+                *(Path(item["path"]) for item in prepared["sources"]),
+            ])
     identity = {key: getattr(snapshot, key) for key in ("run_id", "execution_id", "result_set_digest")}
     reusable = False
     if manifest.publication_state == "reports_complete" and trace_path.is_file():

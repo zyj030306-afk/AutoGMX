@@ -167,6 +167,10 @@ class HemeWorkflowPanel(QWidget):
         self.mcpb_executable.setPlaceholderText("Gaussian 可执行文件；手动路线可留空")
         self.mcpb_reviewed_input = QLineEdit()
         self.mcpb_reviewed_input.setPlaceholderText("已审定的 MCPB.py .in 文件路径")
+        self.mcpb_large_multiplicity = WheelSafeSpinBox()
+        self.mcpb_large_multiplicity.setRange(0, 99)
+        self.mcpb_large_multiplicity.setSpecialValueText("取已审定输入中的 lgmodel_spin")
+        self.mcpb_large_multiplicity.valueChanged.connect(self._store)
         from .gaussian_fields import GaussianFields
         self.mcpb_gaussian = GaussianFields(template=True)
         self.mcpb_gaussian.changed.connect(self._store)
@@ -234,6 +238,7 @@ class HemeWorkflowPanel(QWidget):
         layout.addRow("MCPB QM 引擎", self.mcpb_engine)
         layout.addRow("MCPB QM 程序", self.mcpb_executable)
         layout.addRow("MCPB 已审定输入", self.mcpb_reviewed_input)
+        layout.addRow("MCPB 大模型多重度", self.mcpb_large_multiplicity)
         layout.addRow("MCPB Gaussian 优化条件", self.mcpb_gaussian)
         layout.addRow("QM/MM 基础拓扑", self.qmmm_base_mode)
         layout.addRow("QM/MM MCPB 清单", qmmm_mcpb_row)
@@ -355,6 +360,7 @@ class HemeWorkflowPanel(QWidget):
                 "qm_engine": self.mcpb_engine.currentData(),
                 "qm_executable": self.mcpb_executable.text().strip(),
                 "reviewed_input": self.mcpb_reviewed_input.text().strip(),
+                "large_multiplicity": self.mcpb_large_multiplicity.value() or None,
                 **self.mcpb_gaussian.values(),
                 "qm_timeout_seconds": 86400,
             },
@@ -419,6 +425,7 @@ class HemeWorkflowPanel(QWidget):
                 widget.setCurrentIndex(index if index >= 0 else 0)
             self.mcpb_executable.setText(str(mcpb.get("qm_executable") or ""))
             self.mcpb_reviewed_input.setText(str(mcpb.get("reviewed_input") or ""))
+            self.mcpb_large_multiplicity.setValue(int(mcpb.get("large_multiplicity") or 0))
             self.mcpb_gaussian.restore(mcpb)
             self.qmmm_topology.setText(str(qmmm.get("imported_topology") or ""))
             self.qmmm_coordinates.setText(str(qmmm.get("imported_coordinates") or ""))
@@ -497,7 +504,8 @@ class HemeWorkflowPanel(QWidget):
         self.exclude_route.blockSignals(False)
         self.template_directory.setEnabled(route == "forcefield-template")
         mcpb = route == "mcpb"
-        for widget in (self.mcpb_engine, self.mcpb_executable, self.mcpb_reviewed_input, self.mcpb_gaussian):
+        for widget in (self.mcpb_engine, self.mcpb_executable, self.mcpb_reviewed_input,
+                       self.mcpb_large_multiplicity, self.mcpb_gaussian):
             widget.setEnabled(mcpb)
         qmmm = route == "qmmm"
         for widget in (

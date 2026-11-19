@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import os
 import re
 import tempfile
@@ -9,7 +10,9 @@ import pytest
 from workflow.checkpoint import CheckpointStore
 from workflow.components import Component
 from workflow.errors import ValidationError
+from workflow.gaussian_substrate import read_verified_gaussian_preparation
 from workflow.quantum import run_qm_single_point, run_substrate_qm
+from workflow.reporting import generate_report
 from workflow.runner import CommandResult
 
 
@@ -115,7 +118,22 @@ def test_gaussian_substrate_job_captures_verifiable_conditions(tmp_path, mode):
     assert ("optimized_xyz" in summary) == (mode == "run")
     assert run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {}) == summary
     assert len(calls) == (1 if mode == "run" else 0)
+    metadata = tmp_path / "config" / "project_metadata.json"
+    metadata.parent.mkdir()
+    metadata.write_text(json.dumps({"qm": summary}), encoding="utf-8")
+    assert read_verified_gaussian_preparation(tmp_path, config) == summary
+    report, _ = generate_report(tmp_path, config)
+    text = report.read_text(encoding="utf-8")
+    assert "Gaussian Substrate Preparation" in text
+    assert ("Geometry optimization converged" in text) == (mode == "run")
+    artifact = Path(summary["input"])
+    artifact.write_text(content + "\n", encoding="ascii")
+    assert read_verified_gaussian_preparation(tmp_path, config) is None
+    artifact.write_text(content, encoding="ascii")
     config["qm"]["gaussian"]["max_cycles"] = 31
+    assert read_verified_gaussian_preparation(tmp_path, config) is None
+    report, _ = generate_report(tmp_path, config)
+    assert "Gaussian Substrate Preparation" not in report.read_text(encoding="utf-8")
     if mode == "export":
         changed = run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})
         assert changed["identity"] != summary["identity"]

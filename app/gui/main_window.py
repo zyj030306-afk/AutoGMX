@@ -4264,7 +4264,7 @@ class ProjectPage(QWidget):
         environment: dict = {
             "optional_tools": {
                 name: shutil.which(name)
-                for name in ("MCPB.py", "parmed", "g16", "g09")
+                for name in ("MCPB.py", "tleap", "parmed", "g16", "g09")
             },
             "gromacs_capabilities": {"qmmm_cp2k": None},
         }
