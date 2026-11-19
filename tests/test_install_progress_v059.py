@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
+import install
 from installer.environment_manager import EnvironmentManager
 from installer.install_progress import InstallProgress, parse_progress_line, read_install_progress
 from installer.models import CommandResult
@@ -25,6 +30,71 @@ def test_progress_is_visible_and_durable(tmp_path, capsys):
     assert payloads[-1]["status"] == "PASS"
     assert payloads[-1]["percent"] == 100
     assert read_install_progress(tmp_path) == payloads[-1]
+
+
+def test_same_prefix_cli_cannot_consume_pending_cancel_snapshot(tmp_path, capsys, monkeypatch):
+    stop = tmp_path / "stop"
+    stop.touch()
+    cli = ["analysis-environment", "--prefix", str(tmp_path)]
+    published = []
+    real_replace = os.replace
+
+    def publish_competitor_first(source, target):
+        # The cancelling CLI has closed its staged snapshot. Let a second real
+        # CLI publish to the same prefix before the first rename takes place.
+        child = subprocess.run([sys.executable, install.__file__, *cli], cwd=tmp_path,
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                               capture_output=True, timeout=30)
+        assert child.returncode == 2  # The isolated prefix has no installation record.
+        events = [parse_progress_line(line) for line in child.stdout.decode().splitlines()]
+        assert [event["status"] for event in events] == ["RUNNING", "FAIL"]
+        assert read_install_progress(tmp_path) == events[-1]
+        published.append(events[-1])
+        real_replace(source, target)
+
+    monkeypatch.setattr(install, "configure_logging", lambda *_: None)
+    monkeypatch.setattr(os, "replace", publish_competitor_first)
+    assert install.main([*cli, "--cancel-file", str(stop)]) == 130
+    assert len(published) == 1
+    own = [parse_progress_line(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(own) == 1 and own[0]["status"] == "CANCELLED"
+    assert read_install_progress(tmp_path) == own[0]
+    assert not list((tmp_path / "install").glob("*.tmp"))
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_cancel_progress_windows_denial_is_bounded_and_visible(tmp_path, capsys, caplog, monkeypatch, persistent):
+    progress = InstallProgress(tmp_path)
+    progress.update(8, "prior snapshot")
+    prior = progress.path.read_bytes()
+    capsys.readouterr()
+    stop = tmp_path / "stop"
+    stop.touch()
+    attempts = []
+    real_replace = os.replace
+
+    def locked(source, target):
+        attempts.append(source)
+        if persistent or len(attempts) == 1:
+            error = PermissionError("progress target denied")
+            error.winerror = 5 if persistent else 32
+            raise error
+        real_replace(source, target)
+
+    monkeypatch.setattr(install, "configure_logging", lambda *_: None)
+    monkeypatch.setattr(os, "replace", locked)
+    result = install.main(["analysis-environment", "--prefix", str(tmp_path), "--cancel-file", str(stop)])
+    output = capsys.readouterr().out
+    assert len(set(attempts)) == 1
+    assert not list(progress.path.parent.glob("*.tmp"))
+    if persistent:
+        assert result == 2 and "progress target denied" in caplog.text
+        assert 1 < len(attempts) <= 5 and not output
+        assert progress.path.read_bytes() == prior
+    else:
+        assert result == 130 and len(attempts) == 2
+        assert parse_progress_line(output)["status"] == "CANCELLED"
+        assert read_install_progress(tmp_path) == parse_progress_line(output)
 
 
 def test_damaged_recorded_environment_is_cleanly_rebuilt(tmp_path):

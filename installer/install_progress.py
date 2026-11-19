@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,9 +69,23 @@ class InstallProgress:
 
     def _emit(self, payload: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, self.path)
+        staged = tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=self.path.name + ".",
+                                             suffix=".tmp", mode="w", encoding="utf-8", delete=False)
+        try:
+            with staged:
+                json.dump(payload, staged, indent=2, ensure_ascii=False)
+            for attempt in range(5):
+                try:
+                    os.replace(staged.name, self.path)
+                    break
+                except PermissionError as exc:
+                    # A Windows reader can briefly deny replacement. Reuse this
+                    # writer's closed file and surface a persistent denial.
+                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                        raise
+                    time.sleep(0.025 * 2**attempt)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
         line = PROGRESS_MARKER + " " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         try:
             print(line, flush=True)
