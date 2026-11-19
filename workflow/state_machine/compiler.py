@@ -104,7 +104,9 @@ def compile_workflow_definition(
         ("protonation_review",), params=_mapping(environment.get("special_components")))
     forcefield_node = add("forcefield_selection", "forcefield_selection", "力场与水模型",
         ("crystal_water_selection",), params=forcefield, hard_gate=True)
-    if bool(qm.get("enabled", False)):
+    if qm.get("enabled") and qm.get("engine") == "gaussian" and qm.get("mode", "export") == "export":
+        add("qm_export", "qm_export", "导出 Gaussian 输入", ("ligand_state_review",), params=qm)
+    elif bool(qm.get("enabled", False)):
         add("qm", "qm", "可选 QM 底物计算", ("ligand_state_review",), params=qm, hard_gate=True)
         forcefield_node = add("qm_review", "qm_review", "QM 结果审核", (forcefield_node, "qm"), hard_gate=True)
     add("box_design", "box_design", "模拟盒精确设计", (forcefield_node,), params=box, hard_gate=True)

@@ -54,12 +54,20 @@ def heme_route_workspace(config: Mapping[str, Any], center_id: str) -> Path:
     )
     centers = config.get("heme", {}).get("centers", {})
     center = centers.get(center_id, {}) if isinstance(centers, Mapping) else {}
-    identity = fingerprint({
+    inputs = {
         "input": file_fingerprints([Path(str(project.get("input_structure") or ""))]),
         "forcefield": config.get("forcefield", {}),
         "center_id": str(center_id),
         "center": center,
-    })[:16]
+    }
+    if isinstance(center, Mapping) and center.get("route") == "mcpb":
+        from .heme_mcpb import reviewed_mcpb_files
+
+        inputs["mcpb_version"] = 3
+        mcpb = center.get("mcpb") or {}
+        if mcpb.get("reviewed_input"):
+            inputs["reviewed_files"] = file_fingerprints(reviewed_mcpb_files(Path(mcpb["reviewed_input"])))
+    identity = fingerprint(inputs)[:16]
     return parameter_root / "heme" / identity / _safe_id(center_id)
 
 

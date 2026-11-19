@@ -1173,7 +1173,7 @@ class ProjectPage(QWidget):
         )
         self.csml_status.setWordWrap(True)
 
-        self.qm_enabled = QCheckBox("对一个已选底物执行 xTB QM 单点计算（初始构象）")
+        self.qm_enabled = QCheckBox("对一个已选底物启用量化计算")
         self.qm_enabled.toggled.connect(self._qm_enabled_changed)
         self.qm_target = WheelSafeComboBox()
         self.qm_method = WheelSafeComboBox()
@@ -1185,6 +1185,20 @@ class ProjectPage(QWidget):
         self.qm_solvent = WheelSafeComboBox()
         self.qm_solvent.addItem("水溶剂 ALPB", "water")
         self.qm_solvent.addItem("真空/无隐式溶剂", "none")
+        from .gaussian_fields import GaussianFields
+        self.qm_engine = WheelSafeComboBox()
+        self.qm_engine.addItem("xTB 单点能", "xtb")
+        self.qm_engine.addItem("Gaussian 几何优化", "gaussian")
+        self.qm_engine.currentIndexChanged.connect(lambda: self._qm_enabled_changed(self.qm_enabled.isChecked()))
+        self.qm_gaussian_mode = WheelSafeComboBox()
+        self.qm_gaussian_mode.addItem("导出 .gjf 输入", "export")
+        self.qm_gaussian_mode.addItem("调用本地 Gaussian", "run")
+        self.qm_gaussian_mode.currentIndexChanged.connect(lambda: self._qm_enabled_changed(self.qm_enabled.isChecked()))
+        self.qm_gaussian_executable = QLineEdit()
+        self.qm_gaussian_executable.setPlaceholderText("g16.exe 的绝对路径，或留空检测 PATH")
+        self.qm_gaussian_multiplicity = WheelSafeSpinBox()
+        self.qm_gaussian_multiplicity.setRange(1, 99)
+        self.qm_gaussian = GaussianFields()
 
         self._applying_duration_preset = False
         self.duration_value = WheelSafeDoubleSpinBox()
@@ -1565,14 +1579,19 @@ class ProjectPage(QWidget):
         advanced_form.addRow("", self.rcsb_button)
         advanced_form.addRow("SMILES 生成配体", smiles_row)
 
-        advanced_form.addRow(self._section("CHARMM-GUI 联网 与 QM 单点"))
+        advanced_form.addRow(self._section("CHARMM-GUI 联网与底物 QM"))
         advanced_form.addRow("CHARMM-GUI 联网", csml_row)
         advanced_form.addRow("联网说明", self.csml_status)
         advanced_form.addRow("QM 计算", self.qm_enabled)
         advanced_form.addRow("QM 底物", self.qm_target)
+        advanced_form.addRow("QM 引擎", self.qm_engine)
         advanced_form.addRow("QM 方法", self.qm_method)
         advanced_form.addRow("QM 未配对电子数", self.qm_unpaired)
         advanced_form.addRow("QM 隐式溶剂", self.qm_solvent)
+        advanced_form.addRow("Gaussian 运行方式", self.qm_gaussian_mode)
+        advanced_form.addRow("Gaussian 命令行程序", self.qm_gaussian_executable)
+        advanced_form.addRow("Gaussian 自旋多重度", self.qm_gaussian_multiplicity)
+        advanced_form.addRow(self.qm_gaussian)
 
         advanced_form.addRow(self._section("MD 阶段详细参数与质量门禁"))
         advanced_form.addRow("体系类型", self.system_type)
@@ -3436,9 +3455,15 @@ class ProjectPage(QWidget):
         self._update_parameterization_action_state()
 
     def _qm_enabled_changed(self, enabled: bool) -> None:
-        available = self.qm_target.count() > 0
-        for widget in (self.qm_target, self.qm_method, self.qm_unpaired, self.qm_solvent):
-            widget.setEnabled(enabled and available)
+        available = enabled and self.qm_target.count() > 0
+        gaussian = self.qm_engine.currentData() == "gaussian"
+        self.qm_target.setEnabled(available)
+        self.qm_engine.setEnabled(available)
+        for widget in (self.qm_method, self.qm_unpaired, self.qm_solvent):
+            widget.setEnabled(available and not gaussian)
+        for widget in (self.qm_gaussian, self.qm_gaussian_mode, self.qm_gaussian_multiplicity):
+            widget.setEnabled(available and gaussian)
+        self.qm_gaussian_executable.setEnabled(available and gaussian and self.qm_gaussian_mode.currentData() == "run")
 
     def _selected_ids(self) -> list[str]:
         return [*self._protein_ids(), *self._ligand_ids()]
@@ -4697,6 +4722,13 @@ class ProjectPage(QWidget):
                 "unpaired_electrons": self.qm_unpaired.value(),
                 "solvent": self.qm_solvent.currentData(),
             })
+            if self.qm_enabled.isChecked() and self.qm_engine.currentData() == "gaussian":
+                config["qm"].update(
+                    engine="gaussian", task="optimize", mode=self.qm_gaussian_mode.currentData(),
+                    executable=self.qm_gaussian_executable.text().strip(),
+                    multiplicity=self.qm_gaussian_multiplicity.value(),
+                    gaussian=self.qm_gaussian.values(),
+                )
             config["simulation"].update({
                 "temperature_K": self.temperature.value(),
                 "pressure_bar": self.pressure.value(),

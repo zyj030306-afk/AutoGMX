@@ -525,6 +525,13 @@ python install.py remove-gromacs --prefix C:\Users\<用户名>\AppData\Local\Aut
 
 该步骤会把所选底物的初始对接坐标交给 Open Babel 补氢/转为 XYZ，再调用 xTB 做一次孤立底物单点计算。结果写入 `analysis/qm/initial_substrate/xtb.out` 和 `qm_summary.json`，并进入最终报告。它不是随 GROMACS 轨迹耦合演化的 QM/MM MD，也不能替代反应路径、势垒或高水平 DFT 计算。启用它时必须检测到 `xtb` 和 `obabel`；如果旧环境通过“只检查”发现缺少 xTB，需要回到安装器执行正常安装/修复，因为“只检查”不会修改环境。
 
+
+### Gaussian 几何优化
+
+在项目的底物 QM 中选择 **Gaussian 几何优化**，填写方法、基组和自旋多重度。净电荷取自该底物用于 MD 的已验证拓扑。可设置优化收敛级别、最大步数、CPU 核数及内存 MB。选择 **导出 .gjf 输入** 时可直接把输入交给 Gaussian。选择 **调用本地 Gaussian** 时可在 Windows 填写 `g16.exe` 的完整路径，或留空检测已配置的命令行程序。输入及结果在项目的 `analysis/qm/gaussian_optimization/`，每次尝试有自己的目录。优化通过后保存 `optimized.xyz`，供检查或另建项目时使用。
+
+在 P450/heme 的 **MCPB.py** 路线中可用同一组条件。已审定的 MCPB `.in` 及其 PDB、MOL2 和 FRCMOD 放于同一目录。选择与 `original_pdb` 相同的项目结构，并确认 Fe 序号和电子态。方法和基组一起填写，或一起留空以使用 MCPB 模板。手动模式依照 `QM_JOBS.json` 先运行小模型优化和频率，再对两步共用的 `.chk` 运行 `formchk`，并运行大模型电荷作业。运行这组作业需使用同一工作目录和 scratch。导回对应的日志和 FCHK 后可继续生成力常数及拓扑。
+
 ### 蛋白中含铁卟啉 / 血红素
 
 识别结构后，HEM、HEME 或 HEC 不应勾入 Ligand 栏。展开高级参数中的“血红素 / 铁卟啉专用流程”，对每个检测到的 Fe 中心依次操作：

@@ -80,7 +80,7 @@ from .phosphate_buffer import (
 from .explicit_buffer import explicit_buffer_input_files, validate_explicit_buffer_config
 from .reporting import generate_report
 from .resume import RecoveryReport
-from .quantum import run_qm_single_point
+from .quantum import run_substrate_qm
 from .runner import CommandRunner
 from .simulation import production_files, run_simulations
 from .solvent_selection import (
@@ -1170,9 +1170,15 @@ def _validate_project_uncached(config: Mapping[str, Any], *, require_gmx: bool =
         target = next((item for item in selected if item.id == qm_cfg.get("target_component")), None)
         if target is None:
             raise ValidationError("Configured QM target is not among the selected MD components")
-        if target.kind in {"protein", "nucleic acid"}:
-            raise ValidationError("Automated xTB QM target must be a selected small molecule or cofactor")
-        missing = [name for name in ("xtb", "obabel") if not tools.get(name)]
+        if target.kind in {"protein", "nucleic acid"} or "heme-center" in target.flags:
+            raise ValidationError("Substrate QM requires an ordinary small molecule or cofactor")
+        required = ("xtb", "obabel")
+        if qm_cfg.get("engine") == "gaussian":
+            required = ()
+            if qm_cfg.get("mode", "export") == "run":
+                from .gaussian import gaussian_program
+                gaussian_program(qm_cfg.get("executable"), environment)
+        missing = [name for name in required if not tools.get(name)]
         if missing:
             raise ValidationError(
                 "QM calculation requires installed tool(s): " + ", ".join(missing)
@@ -1896,9 +1902,18 @@ def prepare_project(config: Mapping[str, Any], *, force_checks: bool = False) ->
             raise ValidationError(f"QM target {target_id} does not have an integral topology charge")
         resolved_config = copy.deepcopy(dict(config))
         resolved_config.setdefault("qm", {})["charge"] = int(round(target_charge))
-        qm_data = run_qm_single_point(
+        geometry_files = None
+        if qm_cfg.get("engine") == "gaussian":
+            ligand_number = next((i for i, item in enumerate(topology_data.get("ligands", []), 1)
+                                  if item["component_id"] == target_id), None)
+            if ligand_number is None:
+                raise ValidationError("Gaussian target lacks a parameterized ligand atom mapping")
+            stem = f"ligand_{ligand_number:03d}"
+            geometry_files = (topology_dir / f"{stem}.itp", topology_dir / f"{stem}.gro",
+                              topology_dir / "ligand_atomtypes.itp")
+        qm_data = run_substrate_qm(
             component_files[target_index], selected[target_index], resolved_config, root,
-            runner, checkpoints, environment,
+            runner, checkpoints, environment, topology=geometry_files,
         )
     runtime_config = copy.deepcopy(dict(config))
     runtime_config.setdefault("runtime", {})["gromacs_capabilities"] = dict(
@@ -1961,7 +1976,9 @@ def prepare_project(config: Mapping[str, Any], *, force_checks: bool = False) ->
     metadata_path = root / "config" / "project_metadata.json"
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     completed_nodes = ["system_build"]
-    if qm_data is not None:
+    if qm_data and qm_data.get("status") == "exported":
+        _set_workflow_nodes(root, ["qm_export"], "passed", "Gaussian input exported")
+    elif qm_data is not None:
         completed_nodes.extend(["qm", "qm_review"])
     _set_workflow_nodes(
         root, completed_nodes, "passed",

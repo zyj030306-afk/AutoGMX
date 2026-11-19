@@ -165,8 +165,11 @@ class HemeWorkflowPanel(QWidget):
         self.mcpb_engine.addItem("Gaussian（使用已授权的本地程序）", "gaussian")
         self.mcpb_executable = QLineEdit()
         self.mcpb_executable.setPlaceholderText("Gaussian 可执行文件；手动路线可留空")
-        self.mcpb_method = QLineEdit("B3LYP")
-        self.mcpb_basis = QLineEdit("按审定方案设置")
+        self.mcpb_reviewed_input = QLineEdit()
+        self.mcpb_reviewed_input.setPlaceholderText("已审定的 MCPB.py .in 文件路径")
+        from .gaussian_fields import GaussianFields
+        self.mcpb_gaussian = GaussianFields(template=True)
+        self.mcpb_gaussian.changed.connect(self._store)
         self.qmmm_base_mode = WheelSafeComboBox()
         self.qmmm_base_mode.addItem("已验证 heme 模板", "forcefield-template")
         self.qmmm_base_mode.addItem("已完成 MCPB.py 全体系", "mcpb")
@@ -230,8 +233,8 @@ class HemeWorkflowPanel(QWidget):
         layout.addRow("完整本地力场", template_row)
         layout.addRow("MCPB QM 引擎", self.mcpb_engine)
         layout.addRow("MCPB QM 程序", self.mcpb_executable)
-        layout.addRow("MCPB QM 方法", self.mcpb_method)
-        layout.addRow("MCPB QM 基组", self.mcpb_basis)
+        layout.addRow("MCPB 已审定输入", self.mcpb_reviewed_input)
+        layout.addRow("MCPB Gaussian 优化条件", self.mcpb_gaussian)
         layout.addRow("QM/MM 基础拓扑", self.qmmm_base_mode)
         layout.addRow("QM/MM MCPB 清单", qmmm_mcpb_row)
         layout.addRow("QM/MM 完整拓扑", self.qmmm_topology)
@@ -267,7 +270,7 @@ class HemeWorkflowPanel(QWidget):
             widget.valueChanged.connect(self._store)
         for widget in (
             self.axial, self.parameter_source, self.template_directory,
-            self.mcpb_executable, self.mcpb_method, self.mcpb_basis,
+            self.mcpb_executable, self.mcpb_reviewed_input,
             self.qmmm_topology, self.qmmm_coordinates, self.qmmm_group,
             self.qmmm_cp2k_input, self.qmmm_mcpb_bundle,
         ):
@@ -292,7 +295,7 @@ class HemeWorkflowPanel(QWidget):
             "template_directory": "",
             "mcpb": {
                 "qm_engine": "manual", "qm_executable": "",
-                "method": "B3LYP", "basis": "按审定方案设置",
+                "method": "", "basis": "",
                 "qm_timeout_seconds": 86400,
             },
             "qmmm": {
@@ -351,8 +354,8 @@ class HemeWorkflowPanel(QWidget):
             "mcpb": {
                 "qm_engine": self.mcpb_engine.currentData(),
                 "qm_executable": self.mcpb_executable.text().strip(),
-                "method": self.mcpb_method.text().strip(),
-                "basis": self.mcpb_basis.text().strip(),
+                "reviewed_input": self.mcpb_reviewed_input.text().strip(),
+                **self.mcpb_gaussian.values(),
                 "qm_timeout_seconds": 86400,
             },
             "qmmm": {
@@ -415,8 +418,8 @@ class HemeWorkflowPanel(QWidget):
                 index = widget.findData(value)
                 widget.setCurrentIndex(index if index >= 0 else 0)
             self.mcpb_executable.setText(str(mcpb.get("qm_executable") or ""))
-            self.mcpb_method.setText(str(mcpb.get("method") or "B3LYP"))
-            self.mcpb_basis.setText(str(mcpb.get("basis") or "按审定方案设置"))
+            self.mcpb_reviewed_input.setText(str(mcpb.get("reviewed_input") or ""))
+            self.mcpb_gaussian.restore(mcpb)
             self.qmmm_topology.setText(str(qmmm.get("imported_topology") or ""))
             self.qmmm_coordinates.setText(str(qmmm.get("imported_coordinates") or ""))
             self.qmmm_mcpb_bundle.setText(str(qmmm.get("mcpb_bundle") or ""))
@@ -494,7 +497,7 @@ class HemeWorkflowPanel(QWidget):
         self.exclude_route.blockSignals(False)
         self.template_directory.setEnabled(route == "forcefield-template")
         mcpb = route == "mcpb"
-        for widget in (self.mcpb_engine, self.mcpb_executable, self.mcpb_method, self.mcpb_basis):
+        for widget in (self.mcpb_engine, self.mcpb_executable, self.mcpb_reviewed_input, self.mcpb_gaussian):
             widget.setEnabled(mcpb)
         qmmm = route == "qmmm"
         for widget in (
