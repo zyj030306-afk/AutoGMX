@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import pytest
 
 from workflow.components import identify_components
 from workflow.heme import inspect_heme_centers
-from workflow.heme_mcpb import _validate_qm_artifacts
+from workflow.heme_mcpb import _mcpb_decks, _mcpb_qm_checks
+from workflow.errors import ValidationError
 from workflow.heme_runner import (
     heme_route_workspace,
     load_center_route_evidence,
@@ -48,6 +50,15 @@ class _Result:
     stderr = ""
 
 
+def _fixture_formchk(deck: Path) -> str:
+    title = next(line for line in deck.read_text(encoding="ascii").splitlines() if "AutoGMX QM " in line)
+    return (
+        f"{title}\nCharge I 0\nMultiplicity I 2\nNumber of atoms I 1\n"
+        "Current cartesian coordinates R N= 3\n 0.0 0.0 0.0\n"
+        "Cartesian Force Constants R N= 6\n 1.0 0.0 1.0 0.0 0.0 1.0\n"
+    )
+
+
 class FakeMcpbRunner:
     def __init__(self) -> None:
         self.calls: list[tuple[str, ...]] = []
@@ -61,14 +72,18 @@ class FakeMcpbRunner:
             stage = argv[-1]
             if stage == "1":
                 (cwd / "stage1.mol2").write_text("molecule\n", encoding="utf-8")
-            elif stage == "2":
                 (cwd / "small_opt.com").write_text(
-                    "# opt\n\ntitle\n\n0 2\n", encoding="utf-8",
+                    "$RunGauss\n%chk=model.chk\n# HF/STO-3G Opt\n\nsmall\n\n0 2\nH 0 0 0\n\n",
+                    encoding="ascii",
                 )
                 (cwd / "small_fc.com").write_text(
-                    "# freq\n\ntitle\n\n0 2\n", encoding="utf-8",
+                    "%chk=model.chk\n# HF/STO-3G Freq Geom=AllCheck Guess=Read\n\n", encoding="ascii",
                 )
-            elif stage == "3":
+                (cwd / "large_mk.com").write_text(
+                    "%chk=large.chk\n# HF/STO-3G Opt=ModRedundant Pop=MK\n\nlarge\n\n0 2\nH 0 0 0\n\n",
+                    encoding="ascii",
+                )
+            elif stage == "2":
                 (cwd / "heme.frcmod").write_text(
                     "MASS\nFE1 55.845\nBOND\nFE1-N1 100.0 2.0\n"
                     "ANGLE\nN1-FE1-N2 50.0 90.0\n",
@@ -192,7 +207,10 @@ def test_manual_mcpb_blocks_then_resumes_at_qm_outputs(tmp_path: Path) -> None:
     detected = inspect_heme_centers(pdb, atoms, components)[0]
     center = _center()
     center.update({
-        "route": "mcpb", "mcpb": {"qm_engine": "manual"},
+        "route": "mcpb", "mcpb": {
+            "qm_engine": "manual", "method": "PBE0", "basis": "def2SVP",
+            "convergence": "tight", "max_cycles": 80, "memory_mb": 512, "cores": 2,
+        },
         "component_id": detected["component_id"],
     })
     config = _config(tmp_path, center)
@@ -206,16 +224,39 @@ def test_manual_mcpb_blocks_then_resumes_at_qm_outputs(tmp_path: Path) -> None:
         run_heme_routes(config, pdb, atoms, components, environment, runner)
 
     workspace = heme_route_workspace(config, "component_2")
-    for qm_input in [*workspace.rglob("*.com"), *workspace.rglob("*.gjf")]:
+    small, freq, large = _mcpb_decks(workspace)
+    assert [call[-1] for call in runner.calls if "MCPB.py" in call[0]] == ["1"]
+    for qm_input in (small, freq, large):
+        deck = qm_input.read_text(encoding="ascii")
+        assert "PBE0/def2SVP" in deck and "%mem=512MB" in deck and "%nprocshared=2" in deck
+        if qm_input == freq:
+            assert "Geom=AllCheck Guess=Read" in deck and "MaxCycles" not in deck
+        else:
+            assert "MaxCycles=80" in deck
+        source = (small if qm_input == freq else qm_input).read_text(encoding="ascii")
+        identity = next(line for line in source.splitlines() if "AutoGMX QM " in line)
         qm_input.with_suffix(".log").write_text(
-            "Charge = 0 Multiplicity = 2\nNormal termination of Gaussian 16\n",
+            f"{identity}\nCharge = 0 Multiplicity = 2\n"
+            + ("Optimization completed.\n" if qm_input != freq else "")
+            + "Normal termination of Gaussian 16\n",
             encoding="utf-8",
         )
-        marker = (
-            "Cartesian Force Constants" if qm_input.stem == "small_fc"
-            else "Current cartesian coordinates"
-        )
-        qm_input.with_suffix(".fchk").write_text(marker + "\n", encoding="utf-8")
+    assert "ModRedundant" in large.read_text(encoding="ascii")
+    fchk = small.with_suffix(".fchk")
+    formatted = _fixture_formchk(small)
+    fchk.write_text(formatted.replace("Cartesian Force Constants", "Other record"), encoding="ascii")
+    with pytest.raises(ValidationError, match="Cartesian Force Constants"):
+        _mcpb_qm_checks((small, freq, large))
+    fchk.write_text(formatted, encoding="ascii")
+    large_log = large.with_suffix(".log")
+    valid = large_log.read_text(encoding="ascii")
+    large_log.write_text(valid.replace("Optimization completed.\n", ""), encoding="ascii")
+    with pytest.raises(ValidationError, match="did not converge"):
+        _mcpb_qm_checks((small, freq, large))
+    large_log.write_text(valid.replace("Charge = 0", "Charge = -1"), encoding="ascii")
+    with pytest.raises(ValidationError, match="charge/multiplicity"):
+        _mcpb_qm_checks((small, freq, large))
+    large_log.write_text(valid, encoding="ascii")
     result = run_heme_routes(config, pdb, atoms, components, environment, runner)
     assert result["centers"][0]["evidence"]["status"] == "PASS"
     state = result["centers"][0]["state"]["nodes"]
@@ -225,14 +266,59 @@ def test_manual_mcpb_blocks_then_resumes_at_qm_outputs(tmp_path: Path) -> None:
     assert any(len(call) > 1 and call[1] == "grompp" for call in runner.calls)
 
 
-def test_mcpb_qm_validation_rejects_charge_mismatch_and_missing_hessian(tmp_path: Path) -> None:
-    qm_input = tmp_path / "small_fc.com"
-    qm_input.write_text("# freq\n\ntitle\n\n0 2\n", encoding="utf-8")
-    qm_input.with_suffix(".log").write_text(
-        "Charge = -1 Multiplicity = 2\nNormal termination of Gaussian 16\n",
-        encoding="utf-8",
+def test_mcpb_gaussian_shares_checkpoint_before_formchk(tmp_path: Path) -> None:
+    pdb = _heme_pdb(tmp_path / "heme.pdb")
+    atoms, components = identify_components(pdb)
+    detected = inspect_heme_centers(pdb, atoms, components)[0]
+    program = tmp_path / ("g16.exe" if os.name == "nt" else "g16")
+    formatter = tmp_path / ("formchk.exe" if os.name == "nt" else "formchk")
+    program.touch()
+    formatter.touch()
+    center = {
+        **_center(), "route": "mcpb", "component_id": detected["component_id"],
+        "mcpb": {"qm_engine": "gaussian", "qm_executable": str(program), "convergence": "tight"},
+    }
+    config = _config(tmp_path, center)
+    config["project"]["input_structure"] = str(pdb)
+    events = []
+
+    class DirectRunner(FakeMcpbRunner):
+        def run(self, command, *, cwd, **kwargs):
+            if str(command[0]) == str(program):
+                deck = kwargs["required_inputs"][0]
+                events.append(deck.stem)
+                scratch = Path(kwargs["env"]["GAUSS_SCRDIR"])
+                checkpoint = (scratch if os.name == "nt" else cwd) / "model.chk"
+                if deck.stem == "small_opt":
+                    checkpoint.write_text("geometry", encoding="ascii")
+                if deck.stem == "small_fc":
+                    assert checkpoint.read_text(encoding="ascii") == "geometry"
+                    checkpoint.write_text("hessian", encoding="ascii")
+                source = deck.with_name("small_opt.com") if deck.stem == "small_fc" else deck
+                title = next(line for line in source.read_text(encoding="ascii").splitlines() if "AutoGMX QM " in line)
+                result = _Result()
+                result.stdout = (
+                    f"{title}\n Charge = 0 Multiplicity = 2\n"
+                    + (" Optimization completed.\n" if deck.stem != "small_fc" else "")
+                    + " Normal termination of Gaussian 16\n"
+                )
+                if os.name == "nt":
+                    assert kwargs["stdin"] is None
+                    Path(command[2]).write_text(result.stdout, encoding="ascii")
+                return result
+            if str(command[0]) == str(formatter):
+                events.append("formchk")
+                assert Path(command[1]).read_text(encoding="ascii") == "hessian"
+                Path(command[2]).write_text(_fixture_formchk(cwd / "small_opt.com"), encoding="ascii")
+                return _Result()
+            if command[0] == "MCPB.py" and command[-1] == "2":
+                events.append("step2")
+            return super().run(command, cwd=cwd, **kwargs)
+
+    result = run_heme_routes(
+        config, pdb, atoms, components,
+        {"optional_tools": {"MCPB.py": "MCPB.py", "parmed": "parmed", "formchk": str(formatter)}},
+        DirectRunner(),
     )
-    checks = _validate_qm_artifacts([qm_input])
-    failed = {item["id"] for item in checks if item["status"] == "FAIL"}
-    assert "small_fc_charge_multiplicity" in failed
-    assert "small_fc_formatted_checkpoint" in failed
+    assert events == ["small_opt", "small_fc", "formchk", "large_mk", "step2"]
+    assert result["centers"][0]["evidence"]["status"] == "PASS"

@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from . import wsl_backend
+from .checkpoint import file_fingerprints, fingerprint
 from .components import AtomRecord, Component
 from .errors import ValidationError
+from .gaussian import (
+    LINK, OPT, ROUTE, THEORY, GaussianSettings, gaussian_program, run_gaussian, validate_gaussian_log,
+)
 from .heme_validation import (
     require_passing_checks,
     validate_common_bundle,
@@ -100,22 +106,61 @@ def _write_center_model(
     return output
 
 
+def reviewed_mcpb_files(path: Path) -> list[Path]:
+    """Resolve the reviewed, same-directory assets used by a heme MCPB input."""
+    fields = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        parts = line.split("#", 1)[0].split()
+        if parts and parts[0] in {"original_pdb", "ion_mol2files", "naa_mol2files", "frcmod_files"}:
+            if parts[0] in fields:
+                raise ValidationError(f"Duplicate {parts[0]} in {path}")
+            fields[parts[0]] = parts[1:]
+    if len(fields.get("original_pdb", [])) != 1 or not fields.get("ion_mol2files") or not fields.get("naa_mol2files"):
+        raise ValidationError("Reviewed MCPB input needs original_pdb, ion_mol2files and naa_mol2files")
+    files = [path]
+    for key in ("original_pdb", "ion_mol2files", "naa_mol2files", "frcmod_files"):
+        suffix = {"original_pdb": ".pdb", "frcmod_files": ".frcmod"}.get(key, ".mol2")
+        for name in fields.get(key, []):
+            item = path.parent / name
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or item.suffix.lower() != suffix or not item.is_file() or item.resolve().parent != path.parent.resolve():
+                raise ValidationError(f"Cannot resolve reviewed MCPB {key} asset: {name}")
+            files.append(item)
+    return files
+
+
 def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> Path:
     iron_serial = int((center.get("iron") or {}).get("serial") or 0)
     if iron_serial <= 0:
         raise ValidationError("MCPB.py requires the confirmed Fe atom serial")
     mcpb = center.get("mcpb", {})
     mcpb = mcpb if isinstance(mcpb, Mapping) else {}
-    output.write_text(
-        "original_pdb " + model.name + "\n"
-        + f"group_name HEM_{center['id']}\n"
-        + f"ion_ids {iron_serial}\n"
-        + "software_version g16\n"
-        + "force_field ff14SB\n"
-        + "cut_off 2.8\n"
-        + f"large_opt 1\n",
-        encoding="utf-8",
-    )
+    reviewed = mcpb.get("reviewed_input")
+    if reviewed:
+        source, original, *assets = reviewed_mcpb_files(Path(reviewed))
+        fingerprints = file_fingerprints((original, model))
+        if fingerprints[0]["sha256"] != fingerprints[1]["sha256"]:
+            raise ValidationError("Reviewed MCPB original_pdb must match the selected project structure")
+        content = source.read_text(encoding="ascii")
+        ions = re.search(r"(?m)^[ \t]*ion_ids[ \t]+([^#\n]+)", content)
+        if not ions or ions[1].split() != [str(iron_serial)]:
+            raise ValidationError("Reviewed MCPB ion_ids must identify the confirmed iron atom")
+        group = re.search(r"(?m)^[ \t]*group_name[ \t]+([^#\n]+)", content)
+        if group and not re.fullmatch(r"[A-Za-z0-9_-]+", group[1].strip()):
+            raise ValidationError("Reviewed MCPB group_name must be a simple name")
+        content = re.sub(r"(?m)^[ \t]*original_pdb[ \t]+[^\n]+", "original_pdb " + model.name, content)
+        for asset in assets:
+            shutil.copy2(asset, output.parent / asset.name)
+    else:
+        content = (
+            f"original_pdb {model.name}\n"
+            f"group_name HEM_{center['id']}\n"
+            f"ion_ids {iron_serial}\n"
+            "software_version g16\n"
+            "force_field ff14SB\n"
+            "cut_off 2.8\n"
+            "large_opt 1\n"
+        )
+    output.write_text(content, encoding="utf-8")
     _atomic_json(output.with_suffix(".chemistry.json"), {
         "center_id": center["id"],
         "oxidation_state": center.get("oxidation_state"),
@@ -124,6 +169,7 @@ def _write_mcpb_input(center: Mapping[str, Any], model: Path, output: Path) -> P
         "confirmed_ph": center.get("confirmed_ph"),
         "method": mcpb.get("method"),
         "basis": mcpb.get("basis"),
+        "reviewed_input": reviewed,
     })
     return output
 
@@ -139,7 +185,7 @@ def _gaussian_charge_multiplicity(path: Path) -> tuple[int, int] | None:
 
 def _required_qm_outputs(path: Path) -> tuple[Path, ...]:
     outputs = [path.with_suffix(".log")]
-    if path.stem.lower() in {"small_opt", "small_fc"}:
+    if path.stem.lower().endswith("small_opt"):
         outputs.append(path.with_suffix(".fchk"))
     return tuple(outputs)
 
@@ -149,8 +195,10 @@ def _gaussian_checkpoint(path: Path) -> Path:
     match = re.search(r"(?im)^\s*%chk\s*=\s*(.+?)\s*$", text)
     if not match:
         return path.with_suffix(".chk")
-    candidate = Path(match.group(1).strip().strip('"'))
-    return candidate if candidate.is_absolute() else path.parent / candidate
+    name = match.group(1).strip().strip('"')
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.chk", name, re.I):
+        raise ValidationError(f"MCPB checkpoint must be a local .chk filename: {path.name}")
+    return path.parent / name
 
 
 def _formchk_executable(
@@ -169,40 +217,81 @@ def _formchk_executable(
     return shutil.which("formchk")
 
 
-def _validate_qm_artifacts(inputs: Sequence[Path]) -> list[dict[str, Any]]:
-    checks: list[dict[str, Any]] = []
-    for input_path in inputs:
-        log = input_path.with_suffix(".log")
-        text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
-        normal = "Normal termination" in text
-        checks.append({
-            "id": f"{input_path.stem}_normal_termination",
-            "status": "PASS" if normal else "FAIL", "detail": str(log),
-        })
-        requested = _gaussian_charge_multiplicity(input_path)
-        reported = re.search(
-            r"(?i)Charge\s*=\s*(-?\d+)\s+Multiplicity\s*=\s*(\d+)", text,
-        )
-        charge_ok = requested is not None and reported is not None and requested == (
-            int(reported.group(1)), int(reported.group(2)),
-        )
-        checks.append({
-            "id": f"{input_path.stem}_charge_multiplicity",
-            "status": "PASS" if charge_ok else "FAIL",
-            "detail": f"input={requested}; output={reported.groups() if reported else None}",
-        })
-        fchk = input_path.with_suffix(".fchk")
-        if fchk in _required_qm_outputs(input_path):
-            fchk_text = fchk.read_text(encoding="utf-8", errors="replace") if fchk.is_file() else ""
-            marker = (
-                "Cartesian Force Constants" if input_path.stem.lower() == "small_fc"
-                else "Current cartesian coordinates"
-            )
-            checks.append({
-                "id": f"{input_path.stem}_formatted_checkpoint",
-                "status": "PASS" if marker.lower() in fchk_text.lower() else "FAIL",
-                "detail": f"{fchk}; required marker={marker}",
-            })
+def _mcpb_decks(workspace: Path) -> tuple[Path, Path, Path]:
+    paths = [*workspace.glob("*.com"), *workspace.glob("*.gjf")]
+    ordered = []
+    for role in ("small_opt", "small_fc", "large_mk"):
+        found = [path for path in paths if path.stem.lower().endswith(role)]
+        if len(found) != 1:
+            raise ValidationError(f"MCPB.py step 1 must generate exactly one {role} Gaussian input")
+        ordered.append(found[0])
+    return tuple(ordered)
+
+
+def _configured_mcpb_deck(source: str, settings: GaussianSettings) -> str:
+    # Older AmberTools put a launcher marker above the Gaussian directives.
+    source = re.sub(r"(?im)^\$RunGauss[ \t]*\n", "", source)
+    configured = settings.apply(source)
+    identity = "AutoGMX QM " + fingerprint({"deck": configured})[:24]
+    parts = []
+    for section in LINK.split(configured):
+        route = ROUTE.search(section)
+        keywords = route[0]
+        if not re.search(r"(?i)\bGeom\s*=\s*AllCheck\b", keywords):
+            tail = section[route.end():]
+            title = re.match(r"(\n[ \t]*\n)([^\n]+)", tail)
+            if title is None:
+                raise ValidationError("MCPB Gaussian input is missing its title")
+            section = section[:route.end()] + tail[:title.start(2)] + identity + " | " + tail[title.start(2):]
+        parts.append(section)
+    return "--Link1--".join(parts)
+
+
+def _mcpb_qm_checks(inputs: Sequence[Path]) -> list[dict[str, Any]]:
+    small_opt, small_fc, _large_mk = inputs
+    small_state = _gaussian_charge_multiplicity(small_opt)
+    small_deck = small_opt.read_text(encoding="ascii")
+    marker = re.search(r"AutoGMX QM [0-9a-f]{24}", small_deck)
+    if small_state is None or marker is None:
+        raise ValidationError("MCPB small-model input is missing its job identity or electronic state")
+    checks = []
+    for path in inputs:
+        deck = path.read_text(encoding="ascii")
+        output = path.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+        expected = small_state if path == small_fc else None
+        identity = re.search(r"AutoGMX QM [0-9a-f]{24}", deck) or (marker if path == small_fc else None)
+        if identity is None:
+            raise ValidationError(f"Could not identify exported MCPB job: {path.name}")
+        try:
+            state = validate_gaussian_log(deck, output, inherited_state=expected, provenance=identity[0])
+        except ValidationError as exc:
+            raise ValidationError(f"{path.name}: {exc}") from exc
+        if path == small_fc and state != small_state:
+            raise ValidationError("MCPB small model switched electronic state between Opt and Freq")
+        checks.append({"id": path.stem, "status": "PASS", "detail": str(path.with_suffix(".log"))})
+    fchk = small_opt.with_suffix(".fchk")
+    contents = fchk.read_text(encoding="utf-8", errors="replace")
+    fields = {}
+    for key in ("Charge", "Multiplicity", "Number of atoms"):
+        match = re.search(rf"(?m)^{key}[ \t]+I[ \t]+(-?\d+)[ \t]*$", contents)
+        if match:
+            fields[key] = int(match[1])
+    if marker[0] not in contents or (fields.get("Charge"), fields.get("Multiplicity")) != small_state:
+        raise ValidationError(f"MCPB formatted checkpoint belongs to a different small-model optimization: {fchk}")
+    dimension = 3 * fields.get("Number of atoms", 0)
+    for key, size in (("Current cartesian coordinates", dimension),
+                      ("Cartesian Force Constants", dimension * (dimension + 1) // 2)):
+        match = re.search(rf"(?m)^{key}[ \t]+R[ \t]+N=[ \t]*(\d+)[ \t]*$", contents)
+        if dimension <= 0 or not match or int(match[1]) != size:
+            raise ValidationError(f"MCPB formatted checkpoint lacks complete {key}: {fchk}")
+        tokens = contents[match.end():].split(maxsplit=size + 1)[:size]
+        try:
+            complete = len(tokens) == size and all(math.isfinite(float(token.replace("D", "E"))) for token in tokens)
+        except ValueError:
+            complete = False
+        if not complete:
+            raise ValidationError(f"MCPB formatted checkpoint contains incomplete or invalid {key}: {fchk}")
+    checks.append({"id": "small_model_hessian", "status": "PASS", "detail": str(fchk)})
     return checks
 
 
@@ -210,9 +299,9 @@ def mcpb_node_definitions(dependency: str) -> tuple[NodeDefinition, ...]:
     return (
         NodeDefinition("mcpb_model", "mcpb_model", "建立金属中心模型", (dependency,)),
         NodeDefinition("mcpb_step1", "mcpb_step1", "MCPB step 1", ("mcpb_model",)),
-        NodeDefinition("mcpb_step2", "mcpb_step2", "生成 QM 输入", ("mcpb_step1",)),
-        NodeDefinition("mcpb_qm", "mcpb_qm", "QM 几何/Hessian/电荷", ("mcpb_step2",)),
-        NodeDefinition("mcpb_step3", "mcpb_step3", "生成金属参数", ("mcpb_qm",)),
+        NodeDefinition("mcpb_qm", "mcpb_qm", "QM 几何/Hessian/电荷", ("mcpb_step1",)),
+        NodeDefinition("mcpb_step2", "mcpb_step2", "生成金属力常数", ("mcpb_qm",)),
+        NodeDefinition("mcpb_step3", "mcpb_step3", "拟合电荷和残基参数", ("mcpb_step2",)),
         NodeDefinition("mcpb_step4", "mcpb_step4", "生成 Amber 全体系", ("mcpb_step3",)),
         NodeDefinition("mcpb_convert", "mcpb_convert", "转换完整 GROMACS 体系", ("mcpb_step4",)),
         NodeDefinition("mcpb_validate", "mcpb_validate", "MCPB 科学校验", ("mcpb_convert",)),
@@ -229,7 +318,7 @@ def build_mcpb_route_definition(center: Mapping[str, Any]) -> WorkflowDefinition
     )
     return WorkflowDefinition(
         id="heme_" + str(center["id"]), template_id="heme_mcpb",
-        template_version=2, nodes=(common, *mcpb_node_definitions(common.id)),
+        template_version=3, nodes=(common, *mcpb_node_definitions(common.id)),
     )
 
 
@@ -286,19 +375,33 @@ def mcpb_executors(
         return ExecutionResult((marker, *sorted(set(outputs))), f"MCPB step {stage} 完成")
 
     def step1(context):
-        return run_stage("1", context, ("*.mol2", "*.pdb", "*.fingerprint"))
+        result = run_stage("1", context, ("*.mol2", "*.pdb", "*.fingerprint"))
+        settings = GaussianSettings.from_config(center.get("mcpb", {}), template=True)
+        inputs = _mcpb_decks(workspace)
+        for deck in inputs:
+            source = deck.read_text(encoding="ascii")
+            configured = _configured_mcpb_deck(source, settings)
+            deck.write_text(configured, encoding="ascii")
+        small_opt, small_fc, _large_mk = inputs
+        small_state = _gaussian_charge_multiplicity(small_opt)
+        if small_state is None or small_state[1] != int(center.get("multiplicity") or 0):
+            raise ValidationError("Small-model Gaussian multiplicity must match the confirmed heme center")
+        opt = ROUTE.search(small_opt.read_text(encoding="ascii"))[0]
+        freq = ROUTE.search(small_fc.read_text(encoding="ascii"))[0]
+        opt_theory, freq_theory = THEORY.search(opt), THEORY.search(freq)
+        if (not OPT.search(opt) or not re.search(r"(?i)(?<!\S)freq\b", freq)
+                or not opt_theory or not freq_theory or opt_theory[0].lower() != freq_theory[0].lower()
+                or not re.search(r"(?i)\bGeom\s*=\s*AllCheck\b", freq)
+                or _gaussian_checkpoint(small_opt) != _gaussian_checkpoint(small_fc)):
+            raise ValidationError("MCPB Freq must use the Small Opt checkpoint and the same method/basis")
+        return ExecutionResult((*result.outputs, *inputs), "MCPB 模型及 Gaussian 作业已生成")
 
     def step2(context):
-        result = run_stage("2", context, ("*.com", "*.gjf", "*.inp"))
-        qm_inputs = [path for path in result.outputs if path.suffix.lower() in {".com", ".gjf"}]
-        if not qm_inputs:
-            raise ValidationError("MCPB.py step 2 produced no Gaussian QM input")
-        return result
+        qm_outputs = [output for path in _mcpb_decks(workspace) for output in _required_qm_outputs(path)]
+        return run_stage("2", context, ("*.frcmod",), qm_outputs)
 
     def qm(context):
-        inputs = sorted([*workspace.rglob("*.com"), *workspace.rglob("*.gjf")])
-        if not inputs:
-            raise ValidationError("MCPB.py QM input files are missing")
+        inputs = _mcpb_decks(workspace)
         mcpb = center.get("mcpb", {})
         mcpb = mcpb if isinstance(mcpb, Mapping) else {}
         engine = str(mcpb.get("qm_engine") or "manual").lower()
@@ -309,8 +412,11 @@ def mcpb_executors(
                 jobs = context.project_root / "QM_JOBS.json"
                 _atomic_json(jobs, {
                     "engine": "manual",
+                    "description": "Run the listed inputs in order, then formchk the shared small model checkpoint",
                     "inputs": [str(path) for path in inputs],
                     "expected_outputs": [str(path) for path in expected],
+                    "format_checkpoint_after": str(inputs[1]),
+                    "checkpoint": str(_gaussian_checkpoint(inputs[0])),
                     "multiplicity": center.get("multiplicity"),
                 })
                 raise WorkflowBlocked(
@@ -318,66 +424,58 @@ def mcpb_executors(
                     f"运行 {jobs} 中列出的任务，把对应 .log 放回原目录后点击继续。",
                 )
         elif engine == "gaussian":
-            executable = str(mcpb.get("qm_executable") or "").strip()
-            if not executable or not Path(executable).expanduser().is_file():
-                raise WorkflowBlocked(
-                    "Configured Gaussian executable is missing",
-                    "选择已授权的 Gaussian 可执行文件，或切换为手动 QM 导入。",
-                )
+            executable = gaussian_program(mcpb.get("qm_executable"), environment)
             timeout = float(mcpb.get("qm_timeout_seconds") or 86400)
-            for input_path in inputs:
-                output_log = input_path.with_suffix(".log")
-                if output_log.is_file() and "Normal termination" in output_log.read_text(
-                    encoding="utf-8", errors="replace",
-                ):
-                    continue
-                result = runner.run(
-                    [executable], cwd=input_path.parent,
-                    stdin=input_path.read_text(encoding="utf-8", errors="replace"),
-                    required_inputs=[input_path], timeout=timeout, allow_failure=True,
+            formchk = _formchk_executable(str(executable), environment)
+            if not formchk:
+                raise WorkflowBlocked(
+                    "Gaussian formchk is required for MCPB Hessian/geometry data",
+                    "选择包含 formchk 的已授权 Gaussian 安装，或切换为手动 QM 导入。",
                 )
-                temporary = output_log.with_suffix(output_log.suffix + ".tmp")
-                temporary.write_text(result.stdout + result.stderr, encoding="utf-8")
-                os.replace(temporary, output_log)
-                if result.returncode != 0:
-                    raise ValidationError(f"Gaussian failed for {input_path.name}")
-                if input_path.with_suffix(".fchk") in _required_qm_outputs(input_path):
-                    checkpoint = _gaussian_checkpoint(input_path)
-                    formatted = input_path.with_suffix(".fchk")
+            attempt = Path(tempfile.mkdtemp(prefix="gaussian_", dir=workspace))
+            scratch = attempt / "scratch"
+            scratch.mkdir()
+            decks = tuple(Path(shutil.copy2(item, attempt / item.name)) for item in inputs)
+            for index, deck in enumerate(decks):
+                run_gaussian(runner, executable, deck, timeout=timeout, scratch=scratch)
+                inherited = _gaussian_charge_multiplicity(decks[0]) if index == 1 else None
+                validate_gaussian_log(
+                    deck.read_text(encoding="ascii"),
+                    deck.with_suffix(".log").read_text(encoding="utf-8", errors="replace"),
+                    inherited_state=inherited,
+                )
+                if index == 1:
+                    checkpoint = _gaussian_checkpoint(decks[0])
                     if not checkpoint.is_file():
-                        raise WorkflowBlocked(
-                            f"Gaussian checkpoint is missing for {input_path.name}",
-                            "检查 Gaussian 输入中的 %chk 路径和写入权限；保留日志后继续。",
-                        )
-                    formchk = _formchk_executable(executable, environment)
-                    if not formchk:
-                        raise WorkflowBlocked(
-                            "Gaussian formchk is required for MCPB Hessian/geometry data",
-                            "选择包含 formchk 的已授权 Gaussian 安装，或切换为手动 QM 导入。",
-                        )
+                        checkpoint = scratch / checkpoint.name
+                    formatted = decks[0].with_suffix(".fchk")
                     runner.run(
-                        [formchk, str(checkpoint), str(formatted)],
-                        cwd=input_path.parent, required_inputs=[checkpoint],
-                        expected_outputs=[formatted], timeout=timeout,
+                        [formchk, str(checkpoint), str(formatted)], cwd=attempt,
+                        required_inputs=[checkpoint], expected_outputs=[formatted], timeout=timeout,
                     )
+            _mcpb_qm_checks(decks)
+            for target in expected:
+                temporary = target.with_suffix(target.suffix + ".tmp")
+                shutil.copy2(attempt / target.name, temporary)
+                os.replace(temporary, target)
         else:
             raise WorkflowBlocked(
                 f"Unsupported automatic MCPB QM engine: {engine}",
                 "使用手动导入或经过 AutoGMX 验证的 Gaussian 适配器。",
             )
-        checks = _validate_qm_artifacts(inputs)
-        bad = [item["detail"] for item in checks if item["status"] != "PASS"]
-        if bad:
+        try:
+            checks = _mcpb_qm_checks(inputs)
+        except ValidationError as exc:
             raise WorkflowBlocked(
-                "QM output did not pass convergence/Hessian/charge checks: " + "; ".join(bad),
+                "QM output did not pass convergence/Hessian/charge checks: " + str(exc),
                 "检查收敛、电荷和多重度；保留日志并重新运行失败任务。",
-            )
+            ) from exc
         qm_evidence = context.project_root / "mcpb_qm_validation.json"
         write_validation_evidence(qm_evidence, route="mcpb", checks=checks)
         return ExecutionResult((*tuple(expected), qm_evidence), "QM 输出、Hessian、电荷和多重度已验证")
 
     def step3(context):
-        qm_inputs = sorted([*workspace.rglob("*.com"), *workspace.rglob("*.gjf")])
+        qm_inputs = _mcpb_decks(workspace)
         qm_outputs = [output for item in qm_inputs for output in _required_qm_outputs(item)]
         return run_stage("3", context, ("*.frcmod", "*.mol2"), qm_outputs)
 

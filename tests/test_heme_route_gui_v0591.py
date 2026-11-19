@@ -46,6 +46,9 @@ def test_route_specific_configuration_round_trips() -> None:
     app, panel = _panel()
     panel.route_cards["mcpb"].button.click()
     panel.mcpb_engine.setCurrentIndex(panel.mcpb_engine.findData("manual"))
+    panel.mcpb_gaussian.method.setText("PBE0")
+    panel.mcpb_gaussian.basis.setText("def2SVP")
+    panel.mcpb_gaussian.resources["cores"].setValue(4)
     panel.confirmed_ph.setValue(7.4)
     panel.multiplicity.setValue(2)
     center = panel.configuration("amber", 7.4)["centers"]["component_2"]
@@ -53,6 +56,9 @@ def test_route_specific_configuration_round_trips() -> None:
     assert center["confirmed_ph"] == 7.4
     assert center["multiplicity"] == 2
     assert center["mcpb"]["qm_engine"] == "manual"
+    assert center["mcpb"]["method"] == "PBE0"
+    assert center["mcpb"]["basis"] == "def2SVP"
+    assert center["mcpb"]["cores"] == 4
     panel.close()
     app.processEvents()
 

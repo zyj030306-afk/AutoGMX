@@ -335,6 +335,9 @@ def load_config(path: Path, *, validation_scope: str = "full") -> dict[str, Any]
             if ligand_cfg.get(key):
                 item = Path(ligand_cfg[key])
                 ligand_cfg[key] = str((base / item).resolve() if not item.is_absolute() else item)
+    qm = config.get("qm", {})
+    if qm.get("executable"):
+        qm["executable"] = str((base / str(qm["executable"])).resolve())
     heme = config.setdefault("heme", {})
     if isinstance(heme, dict):
         centers = heme.setdefault("centers", {})
@@ -348,11 +351,10 @@ def load_config(path: Path, *, validation_scope: str = "full") -> dict[str, Any]
                         (base / item).resolve() if not item.is_absolute() else item
                     )
                 mcpb = center.get("mcpb", {})
-                if isinstance(mcpb, dict) and mcpb.get("qm_executable"):
-                    item = Path(str(mcpb["qm_executable"]))
-                    mcpb["qm_executable"] = str(
-                        (base / item).resolve() if not item.is_absolute() else item
-                    )
+                if isinstance(mcpb, dict):
+                    for key in ("qm_executable", "reviewed_input"):
+                        if mcpb.get(key):
+                            mcpb[key] = str((base / str(mcpb[key])).resolve())
                 qmmm = center.get("qmmm", {})
                 if isinstance(qmmm, dict):
                     for key in (
@@ -728,14 +730,22 @@ def validate_config(
         )
     if not roles["ligands"] and config.get("free_energy", {}).get("enabled", False):
         raise ConfigurationError("MM/PBSA or MM/GBSA requires at least one selected ligand component")
+    from .gaussian import GaussianSettings
+    for center in (config.get("heme", {}).get("centers") or {}).values():
+        if isinstance(center, Mapping) and center.get("route") == "mcpb":
+            GaussianSettings.from_config(center.get("mcpb", {}), template=True)
     qm = config.get("qm", {})
     if qm.get("enabled", False):
         target = str(qm.get("target_component") or "")
         if not target or target not in selected:
             raise ConfigurationError("QM target_component must be one of the selected MD components")
-        if str(qm.get("engine", "xtb")).lower() != "xtb":
-            raise ConfigurationError("The automated QM route currently supports the xTB engine only")
-        if str(qm.get("method", "gfn2")).lower() not in {"gfn1", "gfn2"}:
+        engine = str(qm.get("engine", "xtb")).lower()
+        if engine == "gaussian":
+            from .gaussian_substrate import substrate_settings
+            substrate_settings(qm)
+        elif engine != "xtb":
+            raise ConfigurationError("QM engine must be xtb or gaussian")
+        elif str(qm.get("method", "gfn2")).lower() not in {"gfn1", "gfn2"}:
             raise ConfigurationError("QM method must be gfn1 or gfn2")
         try:
             charge = qm.get("charge")

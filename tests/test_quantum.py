@@ -1,10 +1,15 @@
 from pathlib import Path
+import os
+import re
 import tempfile
 import unittest
 
+import pytest
+
 from workflow.checkpoint import CheckpointStore
 from workflow.components import Component
-from workflow.quantum import run_qm_single_point
+from workflow.errors import ValidationError
+from workflow.quantum import run_qm_single_point, run_substrate_qm
 from workflow.runner import CommandResult
 
 
@@ -59,3 +64,61 @@ class QuantumTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("mode", ["export", "run"])
+def test_gaussian_substrate_job_captures_verifiable_conditions(tmp_path, mode):
+    target = tmp_path / "ligand.pdb"
+    target.write_text(
+        "HETATM    1  H1  LIG A   1       0.000   0.000   0.000  1.00  0.00           H\n"
+        "HETATM    2  H2  LIG A   1       0.000   0.000   0.820  1.00  0.00           H\nEND\n",
+        encoding="ascii",
+    )
+    component = Component("ligand", "ligand", "small-molecule ligand", "A", ["LIG"], ["1"], [0, 1], 2, 1)
+    program = tmp_path / ("g16.exe" if os.name == "nt" else "g16")
+    if mode == "run":
+        program.touch()
+    config = {"qm": {"enabled": True, "engine": "gaussian", "mode": mode,
+                     "target_component": "ligand", "charge": 0, "multiplicity": 1,
+                     "executable": str(program), "gaussian": {
+                         "method": "HF", "basis": "STO-3G", "cores": 2, "memory_mb": 512,
+                         "convergence": "tight", "max_cycles": 30,
+                     }}}
+    calls = []
+
+    class Driver:
+        def run(self, argv, *, cwd, stdin, required_inputs, **kwargs):
+            assert mode == "run"
+            calls.append(argv)
+            deck = required_inputs[0]
+            title = re.search(r"^AutoGMX [a-f0-9]+$", deck.read_text(encoding="ascii"), re.M)[0]
+            log = (
+                f"{title}\n Charge = 0 Multiplicity = 1\n Optimization completed.\n"
+                " Standard orientation:\n --------\n center heading\n --------\n"
+                " 1 1 0 0.0 0.0 0.0\n 2 1 0 0.0 0.0 0.740\n --------\n"
+                " Normal termination of Gaussian 16\n"
+            )
+            if os.name == "nt":
+                assert stdin is None
+                Path(argv[2]).write_text(log, encoding="ascii")
+            else:
+                assert "Opt=(tight,MaxCycles=30)" in stdin
+            return CommandResult(tuple(argv), 0, log, "", cwd)
+
+    runner = Driver()
+    checkpoints = CheckpointStore(tmp_path, config)
+    summary = run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})
+    content = Path(summary["input"]).read_text(encoding="ascii")
+    assert "%nprocshared=2\n" in content and "%mem=512MB\n" in content
+    assert "HF/STO-3G Opt=(tight,MaxCycles=30)" in content
+    assert summary["status"] == ("completed" if mode == "run" else "exported")
+    assert ("optimized_xyz" in summary) == (mode == "run")
+    assert run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {}) == summary
+    assert len(calls) == (1 if mode == "run" else 0)
+    config["qm"]["gaussian"]["max_cycles"] = 31
+    if mode == "export":
+        changed = run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})
+        assert changed["identity"] != summary["identity"]
+    config["qm"]["multiplicity"] = 2
+    with pytest.raises(ValidationError, match="incompatible with multiplicity"):
+        run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})

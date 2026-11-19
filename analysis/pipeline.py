@@ -1673,7 +1673,10 @@ def _analyze_replica(
         )
     qm_summary: dict[str, Any] | None = None
     qm_path = project_root / "analysis" / "qm" / "initial_substrate" / "qm_summary.json"
-    if qm_path.is_file():
+    metadata_path = project_root / "config" / "project_metadata.json"
+    if config.get("qm", {}).get("enabled") and metadata_path.is_file():
+        qm_summary = json.loads(metadata_path.read_text(encoding="utf-8")).get("qm")
+    elif config.get("qm", {}).get("enabled") and config["qm"].get("engine", "xtb") == "xtb" and qm_path.is_file():
         qm_summary = json.loads(qm_path.read_text(encoding="utf-8"))
     runner.raise_if_cancelled()
     analysis_qc = append_analysis_quality(
@@ -1976,7 +1979,7 @@ def _analyze_replica(
                 "landscape": "Relative conformational free energy from probability, not absolute binding free energy.",
                 "basins": "Free-energy minima are geometric FEL basins (ΔG relative to the deepest sampled well, not absolute binding energy or kinetic metastability); populations use nearest-minimum partitioning, and each basin's representative frame/time can be extracted with gmx trjconv -dump.",
                 "endpoint": "MM/PBSA or MM/GBSA is an endpoint approximation for cautious relative comparison.",
-                "quantum": "xTB result is an isolated-substrate single point at the initial geometry, not coupled QM/MM dynamics.",
+                "quantum": "Substrate QM is reported separately from the classical MD trajectory.",
                 "dccm": "DCCM shows correlated (+1) and anti-correlated (-1) Cα motions from the sampled covariance; interpret with convergence and replicas.",
                 "residue_distance_matrix": "Mean smallest inter-residue distance (nm) averaged over the trajectory; a contact/interface map, not an energy.",
             },

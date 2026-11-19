@@ -16,6 +16,18 @@ from .runner import CommandRunner
 ENERGY_PATTERN = re.compile(r"TOTAL ENERGY\s+([-+]?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?)\s+Eh", re.I)
 
 
+def run_substrate_qm(target_pdb, component, config, project_root, runner, checkpoints, environment,
+                     *, topology=None):
+    qm = config.get("qm", {})
+    if qm.get("enabled") and qm.get("engine", "xtb") == "gaussian":
+        from .gaussian_substrate import run_substrate_optimization
+        if component.id != qm.get("target_component") or "heme-center" in component.flags:
+            raise ValidationError("Gaussian substrate selection does not match an ordinary QM target")
+        return run_substrate_optimization(target_pdb, component, config, project_root,
+                                          runner, checkpoints, environment, topology=topology)
+    return run_qm_single_point(target_pdb, component, config, project_root, runner, checkpoints, environment)
+
+
 def run_qm_single_point(
     target_pdb: Path,
     component: Component,
