@@ -125,7 +125,7 @@ def test_route_capability_summary_distinguishes_unknown_cp2k(tmp_path: Path) -> 
         "qmmm": {"base_topology_mode": "forcefield-template"},
     }}}}
     environment = {
-        "optional_tools": {"MCPB.py": "wsl:/bin/MCPB.py", "parmed": "wsl:/bin/parmed"},
+        "optional_tools": {"MCPB.py": "wsl:/bin/MCPB.py", "tleap": "wsl:/bin/tleap", "parmed": "wsl:/bin/parmed"},
         "gromacs_capabilities": {"qmmm_cp2k": None},
     }
     rows = heme_route_capabilities(config, environment)

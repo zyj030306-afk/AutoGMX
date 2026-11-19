@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import os
 
@@ -77,7 +78,8 @@ class FakeMcpbRunner:
                     encoding="ascii",
                 )
                 (cwd / "small_fc.com").write_text(
-                    "%chk=model.chk\n# HF/STO-3G Freq Geom=AllCheck Guess=Read\n\n", encoding="ascii",
+                    "%chk=model.chk\n# HF/STO-3G Freq=NoRaman Geom=AllCheckpoint Guess=Read\n \n \n",
+                    encoding="ascii",
                 )
                 (cwd / "large_mk.com").write_text(
                     "%chk=large.chk\n# HF/STO-3G Opt=ModRedundant Pop=MK\n\nlarge\n\n0 2\nH 0 0 0\n\n",
@@ -90,9 +92,18 @@ class FakeMcpbRunner:
                     encoding="utf-8",
                 )
             elif stage == "4":
-                (cwd / "system.prmtop").write_text("%VERSION\n", encoding="utf-8")
-                (cwd / "system.inpcrd").write_text("coordinates\n", encoding="utf-8")
+                (cwd / "heme_tleap.in").write_text(
+                    "saveamberparm model system.prmtop system.inpcrd\n"
+                    "solvatebox model TIP3PBOX 10\nsaveamberparm model solv.prmtop solv.inpcrd\nquit\n",
+                    encoding="ascii",
+                )
+        elif argv[0] == "tleap":
+            (cwd / "system.prmtop").write_text("%VERSION\n", encoding="utf-8")
+            (cwd / "system.inpcrd").write_text("coordinates\n", encoding="utf-8")
         elif "parmed" in joined:
+            assert "-e" in argv
+            code = Path(argv[argv.index("-i") + 1]).read_text(encoding="utf-8")
+            assert "format='gromacs'" in code and "format='gro'" in code
             (cwd / "system.top").write_text(
                 "[ moleculetype ]\nProtein 3\n\n[ molecules ]\nProtein 1\n",
                 encoding="utf-8",
@@ -102,6 +113,8 @@ class FakeMcpbRunner:
                 "   1.00000   1.00000   1.00000\n",
                 encoding="utf-8",
             )
+        elif len(argv) > 1 and argv[1] == "editconf":
+            Path(argv[argv.index("-o") + 1]).write_bytes(Path(argv[argv.index("-f") + 1]).read_bytes())
         elif len(argv) > 1 and argv[1] == "grompp":
             Path(argv[argv.index("-o") + 1]).write_text("TPR\n", encoding="ascii")
         return _Result()
@@ -210,6 +223,7 @@ def test_manual_mcpb_blocks_then_resumes_at_qm_outputs(tmp_path: Path) -> None:
         "route": "mcpb", "mcpb": {
             "qm_engine": "manual", "method": "PBE0", "basis": "def2SVP",
             "convergence": "tight", "max_cycles": 80, "memory_mb": 512, "cores": 2,
+            "large_multiplicity": 2,
         },
         "component_id": detected["component_id"],
     })
@@ -230,7 +244,8 @@ def test_manual_mcpb_blocks_then_resumes_at_qm_outputs(tmp_path: Path) -> None:
         deck = qm_input.read_text(encoding="ascii")
         assert "PBE0/def2SVP" in deck and "%mem=512MB" in deck and "%nprocshared=2" in deck
         if qm_input == freq:
-            assert "Geom=AllCheck Guess=Read" in deck and "MaxCycles" not in deck
+            assert "Geom=AllCheckpoint Guess=Read" in deck and "MaxCycles" not in deck
+            assert "AutoGMX QM" not in deck
         else:
             assert "MaxCycles=80" in deck
         source = (small if qm_input == freq else qm_input).read_text(encoding="ascii")
@@ -270,13 +285,28 @@ def test_mcpb_gaussian_shares_checkpoint_before_formchk(tmp_path: Path) -> None:
     pdb = _heme_pdb(tmp_path / "heme.pdb")
     atoms, components = identify_components(pdb)
     detected = inspect_heme_centers(pdb, atoms, components)[0]
+    # Amber preparations use a standalone ion residue and can renumber Fe.
+    prepared = tmp_path / "prepared.pdb"
+    prepared.write_text(pdb.read_text(encoding="ascii").replace(
+        next(atom.raw for atom in atoms if atom.serial == 10),
+        _atom("HETATM", 40, "FE", "FE", "A", 801, 0.0, 0.0, 0.0, "FE"),
+    ), encoding="ascii")
+    for name in ("FE.mol2", "HEM.mol2"):
+        (tmp_path / name).write_text("fixture\n", encoding="ascii")
+    reviewed = tmp_path / "reviewed.in"
+    reviewed.write_text(
+        "original_pdb prepared.pdb\ngroup_name reviewed\nion_ids 40\n"
+        "ion_mol2files FE.mol2\nnaa_mol2files HEM.mol2\n"
+        "smmodel_spin 2\nlgmodel_spin 2\n", encoding="ascii",
+    )
     program = tmp_path / ("g16.exe" if os.name == "nt" else "g16")
     formatter = tmp_path / ("formchk.exe" if os.name == "nt" else "formchk")
     program.touch()
     formatter.touch()
     center = {
         **_center(), "route": "mcpb", "component_id": detected["component_id"],
-        "mcpb": {"qm_engine": "gaussian", "qm_executable": str(program), "convergence": "tight"},
+        "mcpb": {"qm_engine": "gaussian", "qm_executable": str(program),
+                 "convergence": "tight", "reviewed_input": str(reviewed)},
     }
     config = _config(tmp_path, center)
     config["project"]["input_structure"] = str(pdb)
@@ -322,3 +352,7 @@ def test_mcpb_gaussian_shares_checkpoint_before_formchk(tmp_path: Path) -> None:
     )
     assert events == ["small_opt", "small_fc", "formchk", "large_mk", "step2"]
     assert result["centers"][0]["evidence"]["status"] == "PASS"
+    workspace = heme_route_workspace(config, "component_2")
+    record = json.loads((workspace / "heme_mcpb.chemistry.json").read_text(encoding="utf-8"))
+    assert record["reviewed_center_mapping"]["selected_iron"] == 10
+    assert record["reviewed_center_mapping"]["reviewed_iron"] == 40

@@ -26,7 +26,7 @@ from .state_machine.capabilities import GromacsCapabilities
 
 
 OPTIONAL_TOOLS = (
-    "antechamber", "acpype", "obabel", "MCPB.py", "parmed",
+    "antechamber", "acpype", "obabel", "MCPB.py", "tleap", "parmed",
     "g16", "g09", "xtb", "propka", "mkdssp", "gmx_MMPBSA",
 )
 

@@ -1672,10 +1672,10 @@ def _analyze_replica(
         )
     qm_summary: dict[str, Any] | None = None
     qm_path = project_root / "analysis" / "qm" / "initial_substrate" / "qm_summary.json"
-    metadata_path = project_root / "config" / "project_metadata.json"
-    if config.get("qm", {}).get("enabled") and metadata_path.is_file():
-        qm_summary = json.loads(metadata_path.read_text(encoding="utf-8")).get("qm")
-    elif config.get("qm", {}).get("enabled") and config["qm"].get("engine", "xtb") == "xtb" and qm_path.is_file():
+    if config.get("qm", {}).get("engine") == "gaussian":
+        from workflow.gaussian_substrate import read_verified_gaussian_preparation
+        qm_summary = read_verified_gaussian_preparation(project_root, config)
+    elif config.get("qm", {}).get("enabled") and qm_path.is_file():
         qm_summary = json.loads(qm_path.read_text(encoding="utf-8"))
     runner.raise_if_cancelled()
     analysis_qc = append_analysis_quality(

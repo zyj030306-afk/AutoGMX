@@ -80,6 +80,9 @@ def run_substrate_optimization(target_pdb, component, config, project_root, runn
     elements = [row[0] for row in coords]
     check_electrons(elements, charge, multiplicity)
     sources = [target_pdb, *(p for p in (topology or ()) if p.is_file())]
+    input_structure = config.get("project", {}).get("input_structure")
+    if input_structure:
+        sources.append(Path(input_structure))
     executable = gaussian_program(qm.get("executable"), environment) if mode == "run" else None
     if executable is not None:
         sources.append(executable)
@@ -121,6 +124,42 @@ def run_substrate_optimization(target_pdb, component, config, project_root, runn
     staged = attempt / "qm_summary.json"
     staged.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(staged, summary_path)
-    checkpoints.complete(step, [summary_path, *map(Path, summary["artifacts"])], summary,
+    outputs = [summary_path, *map(Path, summary["artifacts"])]
+    checkpoints.complete(step, outputs, {"artifact_sha256": file_fingerprints(outputs)},
                          inputs=sources, scientific_identity=identity)
     return summary
+
+
+def read_verified_gaussian_preparation(project_root: Path, config):
+    """Read preparation evidence only when its current inputs and outputs match."""
+    qm = config.get("qm", {})
+    if not qm.get("enabled") or qm.get("engine") != "gaussian":
+        return None
+    try:
+        root = project_root.resolve()
+        pointer = json.loads((root / "config" / "project_metadata.json").read_text(encoding="utf-8"))["qm"]
+        identity = pointer["identity"]
+        if not re.fullmatch(r"[0-9a-f]{64}", identity):
+            return None
+        status = "exported" if qm.get("mode", "export") == "export" else "completed"
+        job_root = root / "analysis" / "qm" / "gaussian_optimization" / identity[:20]
+        marker_path = root / ".checkpoints" / f"qm_gaussian_{identity[:20]}.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if marker["config_hash"] != fingerprint(config) or marker["scientific_identity"] != identity:
+            return None
+        summary_path = job_root / "qm_summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if (summary != pointer or summary["status"] != status
+                or summary["engine"] != "gaussian" or summary["component_id"] != qm["target_component"]):
+            return None
+        outputs = [summary_path, *map(Path, summary["artifacts"])]
+        if any(not output.is_file() or not output.resolve().is_relative_to(job_root) for output in outputs):
+            return None
+        if file_fingerprints(outputs) != marker["metadata"]["artifact_sha256"]:
+            return None
+        sources = summary["sources"]
+        if sources != marker["inputs"] or file_fingerprints(Path(item["path"]) for item in sources) != sources:
+            return None
+        return summary
+    except (OSError, KeyError, TypeError, ValueError):
+        return None

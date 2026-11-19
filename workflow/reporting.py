@@ -459,8 +459,21 @@ def generate_report(
     if warnings:
         lines.extend(["", "### Incomplete optional analyses", ""])
         lines.extend(f"- {warning}" for warning in warnings)
-    # Other scientific metrics above use the same frozen registry. Legacy
-    # summary basins/QM/endpoint values and unregistered figures are not evidence.
+    # Gaussian preparation is checkpointed separately from trajectory results.
+    if config.get("qm", {}).get("engine") == "gaussian":
+        from .gaussian_substrate import read_verified_gaussian_preparation
+        prepared = read_verified_gaussian_preparation(project_root, config)
+        if prepared:
+            conditions = prepared["conditions"]
+            job_record = Path(prepared["input"]).parent.parent / "qm_summary.json"
+            relative = job_record.relative_to(project_root.resolve()).as_posix()
+            status = "Input exported" if prepared["status"] == "exported" else "Geometry optimization converged"
+            lines.extend([
+                "", "## Gaussian Substrate Preparation", "",
+                f"- {status} using {conditions['method']}/{conditions['basis']}.",
+                f"- Charge {prepared['charge']}, multiplicity {prepared['multiplicity']}.",
+                f"- [Verified job record](../{relative})",
+            ])
     lines.extend([
         "", "## Conclusions", "",
         "Any apparent stability applies only to the sampled time scale, starting pose, fixed protonation states and chosen force field. "

@@ -530,7 +530,9 @@ python install.py remove-gromacs --prefix C:\Users\<用户名>\AppData\Local\Aut
 
 在项目的底物 QM 中选择 **Gaussian 几何优化**，填写方法、基组和自旋多重度。净电荷取自该底物用于 MD 的已验证拓扑。可设置优化收敛级别、最大步数、CPU 核数及内存 MB。选择 **导出 .gjf 输入** 时可直接把输入交给 Gaussian。选择 **调用本地 Gaussian** 时可在 Windows 填写 `g16.exe` 的完整路径，或留空检测已配置的命令行程序。输入及结果在项目的 `analysis/qm/gaussian_optimization/`，每次尝试有自己的目录。优化通过后保存 `optimized.xyz`，供检查或另建项目时使用。
 
-在 P450/heme 的 **MCPB.py** 路线中可用同一组条件。已审定的 MCPB `.in` 及其 PDB、MOL2 和 FRCMOD 放于同一目录。选择与 `original_pdb` 相同的项目结构，并确认 Fe 序号和电子态。方法和基组一起填写，或一起留空以使用 MCPB 模板。手动模式依照 `QM_JOBS.json` 先运行小模型优化和频率，再对两步共用的 `.chk` 运行 `formchk`，并运行大模型电荷作业。运行这组作业需使用同一工作目录和 scratch。导回对应的日志和 FCHK 后可继续生成力常数及拓扑。
+在 P450/heme 的 **MCPB.py** 路线中可用同一组条件。把已审定的 MCPB `.in` 及其引用的 PDB、MOL2 和 FRCMOD 放在同一目录。程序按 `ion_ids` 核对准备结构中的 Fe、卟啉氮和已确认轴向配位原子的坐标，并记录重新编号后的对应关系。小模型使用已确认的多重度。大模型需要在界面或 `.in` 的 `lgmodel_spin` 中明确填写。方法和基组一起填写，或一起留空以使用 MCPB 模板。
+
+手动模式依照 `QM_JOBS.json` 先运行小模型优化和频率，再对两步共用的 `.chk` 运行 `formchk`，并运行大模型电荷作业。运行这组作业需使用同一工作目录和 scratch。导回对应日志和 FCHK 后，MCPB.py 生成力常数，TLeap 输出未溶剂化的 Amber 拓扑和坐标，ParmEd 转为 GROMACS 格式，最后由 `gmx grompp` 检查。
 
 ### 蛋白中含铁卟啉 / 血红素
 
