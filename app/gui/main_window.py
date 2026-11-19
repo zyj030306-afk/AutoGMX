@@ -7923,6 +7923,7 @@ class AnalysisLogRun:
     worker_finished: bool = True
     presentation_finished: bool = False
     producer_threads: set[QThread] = field(default_factory=set)
+    stopping_environment: QProcess | None = None
     message_id: int | None = None
     message_cursor: QTextCursor | None = None
     message_block: object | None = None
@@ -7963,7 +7964,7 @@ def _release_destroyed_analysis_log_run(run: AnalysisLogRun | None) -> None:
     run.message_block = None
     run.deferred_file_messages.clear()
     run.deferred_file_chars = 0
-    if run.worker_finished and run.owned_lease is not None:
+    if run.stopping_environment is None and run.worker_finished and run.owned_lease is not None:
         try:
             run.owned_lease.close()
         except Exception as exc:
@@ -10922,6 +10923,9 @@ class AnalysisPage(QWidget):
     def _start_analysis_environment_process(
         self, *, repair: bool, resume_analysis: bool = False,
     ) -> None:
+        run = self._analysis_log_run
+        if run is not None and run.stopping_environment is not None:
+            return
         if self._analysis_env_process is not None:
             if repair and not self._analysis_env_current_repair:
                 self._repair_after_env_check = True
@@ -10985,18 +10989,26 @@ class AnalysisPage(QWidget):
         self._analysis_env_process = process
         process.setWorkingDirectory(str(ROOT))
         process.setProcessChannelMode(QProcess.MergedChannels)
-        process.readyReadStandardOutput.connect(self._read_analysis_environment_output)
-        process.finished.connect(
-            lambda code, _status=None, was_repair=repair:
-            self._analysis_environment_finished(code, was_repair)
+        process.readyReadStandardOutput.connect(
+            lambda: self._read_analysis_environment_output()
+            if self._analysis_env_process is process else None
         )
-        process.errorOccurred.connect(self._analysis_environment_process_error)
+        self._connect_analysis_environment_exit(process)
         process.started.connect(
             lambda: self.log.appendPlainText(
                 "· 环境进程已运行；首次下载可能需要数分钟。"
-            )
+            ) if self._analysis_env_process is process else None
         )
         process.start(program, process_args)
+
+    def _connect_analysis_environment_exit(self, process: QProcess) -> None:
+        process.finished.connect(self._analysis_environment_process_finished, Qt.UniqueConnection)
+        process.errorOccurred.connect(self._analysis_environment_process_error, Qt.UniqueConnection)
+
+    @Slot(int, QProcess.ExitStatus)
+    def _analysis_environment_process_finished(self, code, _status) -> None:
+        if self.sender() is self._analysis_env_process:
+            self._analysis_environment_finished(code, self._analysis_env_current_repair)
 
     def _read_analysis_environment_output(self) -> None:
         if not self._analysis_env_process:
@@ -11149,8 +11161,10 @@ class AnalysisPage(QWidget):
             f"{stage}（{percent}%）；已耗时 {format_wall_time(elapsed)}{hint}"
         )
 
-    @Slot(object)
+    @Slot(QProcess.ProcessError)
     def _analysis_environment_process_error(self, error) -> None:
+        if self.sender() is not self._analysis_env_process:
+            return
         if error != QProcess.FailedToStart:
             self.log.appendPlainText(f"· 分析环境进程错误：{error}")
             return
@@ -11160,6 +11174,10 @@ class AnalysisPage(QWidget):
 
     def _analysis_environment_start_failed(self, detail: str) -> None:
         process = self._analysis_env_process
+        run = self._analysis_log_run
+        stopping = process is not None and run is not None and run.stopping_environment is process
+        if stopping and process.state() != QProcess.NotRunning:
+            return
         self._analysis_env_process = None
         if process is not None:
             process.deleteLater()
@@ -11177,11 +11195,18 @@ class AnalysisPage(QWidget):
             code=None,
             summary=detail,
         )
-        if self._frozen_single_request is not None:
+        if stopping:
+            self._finish_environment_stop(run)
+        elif self._frozen_single_request is not None:
             self._on_single_freeze_failed("分析环境准备失败：" + detail)
 
     def _analysis_environment_finished(self, code: int, was_repair: bool) -> None:
-        if self._analysis_env_process is None:
+        process = self._analysis_env_process
+        if process is None:
+            return
+        run = self._analysis_log_run
+        stopping = run is not None and run.stopping_environment is process
+        if stopping and process.state() != QProcess.NotRunning:
             return
         self._read_analysis_environment_output()
         if self._analysis_env_output_buffer.strip():
@@ -11189,11 +11214,26 @@ class AnalysisPage(QWidget):
                 self._analysis_env_output_buffer.rstrip(),
             )
         self._analysis_env_output_buffer = ""
-        process = self._analysis_env_process
         self._analysis_env_process = None
         process.deleteLater()
         self._analysis_env_timer.stop()
         self._analysis_env_started_monotonic = None
+        if stopping:
+            self._analysis_env_record_before = None
+            self._analysis_env_ready = False
+            self.repair_analysis_env.setEnabled(True)
+            try:
+                if code:
+                    detail = f"环境准备在停止期间退出，退出码 {code}。"
+                    self.analysis_env_progress.setFormat(f"未就绪 · 退出码 {code}")
+                    self.analysis_env_status.setText(detail)
+                    self._show_analysis_environment_failure_log(code=code, summary=detail)
+                else:
+                    self.analysis_env_progress.setFormat("已停止")
+                    self.analysis_env_status.setText("分析环境准备已停止，可重新检测。")
+            finally:
+                self._finish_environment_stop(run)
+            return
         record = RUNTIME_PREFIX / "install" / "analysis-environment.json"
         payload: dict[str, object] = {}
         try:
@@ -13846,16 +13886,26 @@ class AnalysisPage(QWidget):
             self.stage_label.setText("正在安全停止输入冻结…")
             return
         if self._frozen_single_request is not None and self._thread is None:
+            if run is None or run.stopping_environment is not None or run.terminal_state is not None:
+                return
             self._analysis_env_continuation_generation += 1
             self._analysis_cancel_requested = True
             self._run_after_env_repair = False
             self._repair_after_env_check = False
-            if self._analysis_env_process is not None:
-                self._analysis_env_process.terminate()
-            try:
-                self._on_analysis_cancelled("分析在环境准备期间已安全停止。")
-            finally:
-                self._analysis_finished()
+            process = self._analysis_env_process
+            if process is None:
+                self._finish_environment_stop(run)
+                return
+            run.stopping_environment = process
+            self.stop_analysis_button.setEnabled(False)
+            self.resume_analysis_button.setEnabled(False)
+            self.repair_analysis_env.setEnabled(False)
+            self.stage_label.setText("正在安全停止环境准备，等待子进程退出…")
+            self._connect_analysis_environment_exit(process)
+            if process.state() == QProcess.NotRunning:
+                self._analysis_environment_finished(process.exitCode(), self._analysis_env_current_repair)
+            else:
+                process.terminate()
             return
         if self._residue_dynamics_thread is not None:
             if QMessageBox.question(
@@ -13918,6 +13968,16 @@ class AnalysisPage(QWidget):
         self._append_analysis_log(
             "已发出安全停止请求；正在结束当前命令并保存可续算断点。"
         )
+
+    def _finish_environment_stop(self, run: AnalysisLogRun) -> None:
+        try:
+            self._on_analysis_cancelled("分析在环境准备期间已安全停止。")
+        finally:
+            run.stopping_environment = None
+            if run.finish_requested:
+                self._finalize_analysis_log_run(run.token)
+            else:
+                self._analysis_finished(run.token)
 
     @Slot(str)
     def _on_analysis_cancelled(self, message: str) -> None:
@@ -14580,7 +14640,7 @@ class AnalysisPage(QWidget):
         run = self._analysis_log_run
         if run is None or run.token != token or run.cleanup_started:
             return
-        if self._single_freeze_task is not None:
+        if self._single_freeze_task is not None or run.stopping_environment is not None:
             return
         if run.launch_recovery is not None:
             if run.finish_requested and run.presentation_finished and run.worker_finished and not run.terminal_pending:
@@ -14988,6 +15048,7 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or (self._analysis_log_run is not None and self._analysis_log_run.stopping_environment is not None)
             or self._single_admission_pending
             or self._single_freeze_task is not None
             or self._preparation_active()

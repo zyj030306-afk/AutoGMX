@@ -339,8 +339,12 @@ class _ScientificProbe(QObject):
 def test_real_page_freezes_before_environment_and_scientific_start(
     tmp_path, monkeypatch, keep_qapplication_alive, environment_ready,
 ):
+    from analysis import standalone
     from app.gui import main_window as gui
 
+    # This handoff fixture supplies small identity sentinels, not an XTC stream.
+    monkeypatch.setattr(standalone, "choose_analysis_sampling",
+                        lambda *a, **k: {"selected_interval_frames": 100})
     page = make_analysis_page(monkeypatch)
     source = _page(tmp_path)
     page._inputs = source._inputs
