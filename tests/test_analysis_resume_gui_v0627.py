@@ -189,6 +189,111 @@ def test_inspection_worker_off_gui_thread_and_cancellable(app, tmp_path, monkeyp
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("fault", ["thread", "worker", "before_start", "no_start", "no_outcome"])
+def test_preview_failure_can_close_and_retry(app, tmp_path, monkeypatch, fault):
+    from app.gui import analysis_resume_dialog as gui
+
+    root, request, topology, trajectory = frozen(tmp_path)
+    before = snapshot(tmp_path)
+    dialog = AnalysisResumeDialog(root)
+    dialog.show()
+    dialog.render_inspection(resume.inspect_resume(root))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"injected {fault}")
+
+    with monkeypatch.context() as patch:
+        if fault == "thread":
+            patch.setattr(QThread, "__init__", fail)
+        elif fault == "worker":
+            patch.setattr(gui, "AnalysisResumeIOWorker", fail)
+        elif fault == "no_outcome":
+            patch.setattr(AnalysisResumeIOWorker, "run", lambda worker: worker.finished.emit())
+        else:
+            patch.setattr(QThread, "start", fail if fault == "before_start" else lambda thread: None)
+        dialog.start_inspection()
+        drain(app, dialog)
+
+    assert dialog.inspection is None
+    assert "检查未通过" in dialog.status_label.text()
+    assert dialog.progress.maximum() > 0
+    assert not dialog.confirm_button.isEnabled()
+    assert dialog.details.toPlainText() == ""
+    assert dialog.retry_button.isVisible() and dialog.retry_button.isEnabled()
+    if fault == "no_start":
+        dialog.cancel_button.click()
+        assert not dialog.isVisible()
+        dialog = AnalysisResumeDialog(root)
+        dialog.start_inspection()
+    else:
+        dialog.retry_button.click()
+    drain(app, dialog)
+    assert dialog.inspection.request["request_digest"] == request["request_digest"]
+    assert dialog.confirm_button.isEnabled()
+    assert not dialog.retry_button.isVisible()
+    dialog.reject()
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("start_raises,dismiss", [(False, False), (True, False), (True, True)])
+def test_preview_waits_for_native_exit(app, tmp_path, monkeypatch, start_raises, dismiss):
+    root, request, _, _ = frozen(tmp_path)
+    before = snapshot(tmp_path)
+    dialog = AnalysisResumeDialog(root)
+    dialog.show()
+    produced, release = threading.Event(), threading.Event()
+    run, start = AnalysisResumeIOWorker.run, QThread.start
+
+    def hold_after_result(worker):
+        run(worker)
+        produced.set()
+        release.wait(10)
+        worker.progress.emit("late preview progress", 99)
+
+    def start_then_raise(thread):
+        start(thread)
+        assert produced.wait(5)
+        raise RuntimeError("injected after native start")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AnalysisResumeIOWorker, "run", hold_after_result)
+        if start_raises:
+            patch.setattr(QThread, "start", start_then_raise)
+        try:
+            dialog.start_inspection()
+            assert produced.wait(5)
+            app.processEvents()
+            thread = dialog._thread
+            assert thread is not None and thread.isRunning()
+            assert not thread.wait(0)
+            assert dialog.inspection is None
+            assert not dialog.confirm_button.isEnabled()
+            assert not dialog.retry_button.isVisible()
+            if dismiss:
+                dialog.close()
+                assert dialog.isVisible()
+            dialog.start_inspection()
+            assert dialog._thread is thread
+        finally:
+            release.set()
+            drain(app, dialog)
+
+    if start_raises:
+        assert dialog.inspection is None
+        if dismiss:
+            assert not dialog.isVisible()
+        else:
+            assert "injected after native start" in dialog.status_label.text()
+            assert "late preview progress" not in dialog.progress.format()
+            dialog.retry_button.click()
+            drain(app, dialog)
+    if not dismiss:
+        assert dialog.inspection.request["request_digest"] == request["request_digest"]
+        assert dialog.confirm_button.isEnabled()
+        dialog.close()
+    assert snapshot(tmp_path) == before
+
+
 def test_completed_actions_are_proposals_and_copy_needs_empty_distinct(app, tmp_path, monkeypatch):
     root, _, _, _ = frozen(tmp_path)
     result = replace(resume.inspect_resume(root), status=ResumeStatus.COMPLETED)

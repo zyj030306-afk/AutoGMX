@@ -3,7 +3,7 @@
 from pathlib import Path
 import threading
 
-from PySide6.QtCore import QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QThread, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
@@ -34,6 +34,42 @@ STATUS_LABELS = {
 }
 
 
+class _PreviewThread(QThread):
+    progress = Signal(str, float)
+
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.directory = dialog.output_dir
+        self.relocations = dict(dialog.proposed_relocations)
+        self.registry = dialog.identity_registry
+        self.cancel_event = threading.Event()
+        self.native_started = threading.Event()
+        self.started.connect(self.native_started.set, Qt.DirectConnection)
+        self.result = None
+        self.error = None
+        self.start_error = None
+
+    def run(self):
+        try:
+            worker = AnalysisResumeIOWorker(
+                "inspect", None, self.directory, proposed_relocations=self.relocations,
+                cancel_event=self.cancel_event, identity_registry=self.registry,
+            )
+            worker.progress.connect(self.progress.emit, Qt.DirectConnection)
+            worker.succeeded.connect(self._save_result, Qt.DirectConnection)
+            worker.failed.connect(self._save_error, Qt.DirectConnection)
+            worker.cancelled.connect(self._save_error, Qt.DirectConnection)
+            worker.run()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+    def _save_result(self, result):
+        self.result = result
+
+    def _save_error(self, message):
+        self.error = message
+
+
 class AnalysisResumeDialog(QDialog):
     """Own a short-lived I/O thread and transient relocation proposals.
 
@@ -50,7 +86,6 @@ class AnalysisResumeDialog(QDialog):
         self.identity_registry = StrongFileIdentityRegistry()
         self.proposed_relocations = {}
         self._thread = None
-        self._worker = None
         self._cancel_event = None
         self._dismiss_pending = False
         self._preparation_job = None
@@ -84,10 +119,13 @@ class AnalysisResumeDialog(QDialog):
         self.rerun_button.clicked.connect(lambda: self._propose_action("rerun"))
         self.copy_button = QPushButton("复制为新分析…")
         self.copy_button.clicked.connect(self._copy_as_new)
+        self.retry_button = QPushButton("重新检查")
+        self.retry_button.clicked.connect(self.start_inspection)
+        self.retry_button.hide()
         self.cancel_button = QPushButton("关闭 / 取消检查")
         self.cancel_button.clicked.connect(self.reject)
         for button in (self.confirm_button, self.open_results_button, self.rerun_button,
-                       self.copy_button, self.cancel_button):
+                       self.copy_button, self.retry_button, self.cancel_button):
             row.addWidget(button)
         layout.addLayout(row)
         self._set_busy(True)
@@ -98,32 +136,44 @@ class AnalysisResumeDialog(QDialog):
             button.setEnabled(False)
         self.input_role.setEnabled(not busy)
         if busy:
+            self.retry_button.hide()
             self.progress.setRange(0, 0)
 
     def start_inspection(self):
         if self._thread is not None or self._preparation_busy():
             return
         self.inspection = None
+        self.details.clear()
+        self.input_role.clear()
         self._set_busy(True)
         self.status_label.setText("正在检查输入与检查点（不会修改目录）…")
-        self._cancel_event = threading.Event()
-        thread = QThread(self)
-        worker = AnalysisResumeIOWorker("inspect", None, self.output_dir,
-                                        proposed_relocations=dict(self.proposed_relocations),
-                                        cancel_event=self._cancel_event,
-                                        identity_registry=self.identity_registry)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(self.render_inspection)
-        worker.failed.connect(self._on_failed)
-        worker.cancelled.connect(self._on_failed)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._inspection_finished)
-        thread.finished.connect(thread.deleteLater)
-        self._thread, self._worker = thread, worker
-        thread.start()
+        thread = None
+        try:
+            thread = _PreviewThread(self)
+            thread.progress.connect(self._on_inspection_progress, Qt.QueuedConnection)
+            thread.finished.connect(self._inspection_finished, Qt.QueuedConnection)
+            self._thread = thread
+            self._cancel_event = thread.cancel_event
+            thread.start()
+            if not (thread.isRunning() or thread.native_started.is_set()):
+                raise RuntimeError("检查线程没有启动")
+        except Exception as exc:
+            message = str(exc) or type(exc).__name__
+            if thread is not None and (thread.isRunning() or thread.native_started.is_set()):
+                thread.start_error = message
+                thread.cancel_event.set()
+                self.status_label.setText("检查启动失败，正在等待线程退出：" + message)
+                return
+            self._thread = self._cancel_event = None
+            if thread is not None:
+                thread.deleteLater()
+            self._on_failed(message)
+
+    @Slot(str, float)
+    def _on_inspection_progress(self, message, percent):
+        thread = self._thread
+        if (thread is not None and self.sender() is thread and not thread.cancel_event.is_set()):
+            self._on_progress(message, percent)
 
     @Slot(str, float)
     def _on_progress(self, message, percent):
@@ -133,17 +183,36 @@ class AnalysisResumeDialog(QDialog):
 
     @Slot(str)
     def _on_failed(self, message):
+        self.inspection = None
+        self.details.clear()
+        self.input_role.clear()
         self._set_busy(False)
         self.status_label.setText("检查未通过：" + message)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("检查未完成")
+        self.retry_button.show()
 
     @Slot()
     def _inspection_finished(self):
-        self._thread = self._worker = self._cancel_event = None
+        thread = self._thread
+        if thread is None or self.sender() is not thread:
+            return
+        self._thread = self._cancel_event = None
+        thread.deleteLater()
         if self._dismiss_pending:
             super().reject()
+        elif thread.start_error or thread.error or thread.result is None:
+            self._on_failed(thread.start_error or thread.error or "检查结束后没有返回结果")
+        else:
+            try:
+                self.render_inspection(thread.result)
+            except Exception as exc:
+                self._on_failed(str(exc))
 
     @Slot(object)
     def render_inspection(self, result: ResumeInspection):
+        self.retry_button.hide()
         self.inspection = result
         self._set_busy(False)
         self.status_label.setText(STATUS_LABELS[result.status] + "\n" + result.message)
