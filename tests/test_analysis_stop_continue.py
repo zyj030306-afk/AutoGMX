@@ -1,6 +1,8 @@
 """The stopped main action reuses read-only preview and confirmed recovery."""
 
+import json
 import sys
+from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QProcess, QThread
@@ -393,8 +395,10 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
     launch = gui.AnalysisPage._start_analysis_environment_process.__get__(page)
     monkeypatch.setattr(page, '_start_analysis_environment_process', launch)
     gates = []
+    stop_files = []
 
-    def command(_args):
+    def command(args):
+        stop_files.append(Path(args[args.index('--cancel-file') + 1]))
         ready, release = (tmp_path / f'{kind}-{len(gates)}' for kind in ('ready', 'exit'))
         gates.append((ready, release))
         return held_environment_command(ready, release, 19 if len(gates) == 1 else 0)
@@ -406,7 +410,18 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
         # Keep the retired sender alive until replay; page disposal owns it.
         monkeypatch.setattr(old, 'deleteLater', lambda: None)
         wait_until(app, gates[0][0].exists)
-        page._stop_analysis()
+        assert stop_files[0].parent.is_dir() and not stop_files[0].exists()
+        with monkeypatch.context() as fault:
+            def deny_signal(path, *args, **kwargs):
+                raise PermissionError('stop marker sentinel')
+
+            fault.setattr(Path, 'touch', deny_signal)
+            page._stop_analysis()
+            assert page.stop_analysis_button.isEnabled() and not stop_files[0].exists()
+            assert 'stop marker sentinel' in page.log.toPlainText()
+            assert page._analysis_output_lease is not None and old.state() == QProcess.Running
+        page.stop_analysis_button.click()
+        assert stop_files[0].is_file()
         old.finished.emit(0, QProcess.NormalExit)
         old.errorOccurred.emit(QProcess.FailedToStart)
         launch(repair=True, resume_analysis=True)
@@ -415,6 +430,7 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
         assert not page._run_after_env_repair and not page._repair_after_env_check
         gates[0][1].touch()
         wait_until(app, lambda: not page.has_active_work())
+        assert not stop_files[0].parent.exists()
         assert page._analysis_env_process is None and page._analysis_output_lease is None
         assert resume.read_resume_state(root)['state'] == 'cancelled'
         assert '退出码：19' in page.analysis_env_failure_log.toPlainText()
@@ -424,6 +440,7 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
         launch(repair=False)
         new = page._analysis_env_process
         wait_until(app, gates[1][0].exists)
+        assert stop_files[1] != stop_files[0] and not stop_files[1].exists()
         before = (page.analysis_env_status.text(), page.log.toPlainText())
         old.finished.emit(7, QProcess.NormalExit)
         old.errorOccurred.emit(QProcess.FailedToStart)
@@ -433,6 +450,7 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
         (runtime / 'install/analysis-environment.json').write_text('{"core_ready":true}')
         gates[1][1].touch()
         wait_until(app, lambda: page._analysis_env_process is None)
+        assert not stop_files[1].parent.exists()
         assert page._analysis_env_ready and len(gates) == 2
         assert resume.read_resume_state(root)['state'] == 'cancelled'
     finally:
@@ -469,6 +487,41 @@ def test_environment_failed_to_start_finishes_owned_run(tmp_path, monkeypatch, k
         assert '未启动' in page.analysis_env_failure_log.toPlainText()
         assert resume.read_resume_state(tmp_path / 'analysis')['state'] == (
             'cancelled' if stop_during_start else 'failed')
+    finally:
+        dispose(page, app)
+
+
+def test_real_installer_quits_cooperatively_from_gui(tmp_path, monkeypatch, keep_qapplication_alive):
+    app = keep_qapplication_alive
+    page = waiting_environment(tmp_path, monkeypatch, app)
+    prefix = tmp_path / 'isolated runtime'
+    monkeypatch.setattr(gui, 'RUNTIME_PREFIX', prefix)
+    markers, exits = [], []
+
+    class StopAtStart(QProcess):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.stateChanged.connect(self.stop_when_starting)
+            self.finished.connect(lambda code, status: exits.append((code, status)))
+
+        def stop_when_starting(self, state):
+            if state == QProcess.Starting:
+                page._stop_analysis()
+                marker = Path(page._analysis_env_control.name) / 'stop'
+                markers.append((marker, marker.exists(), page._analysis_output_lease is not None))
+
+    monkeypatch.setattr(gui, 'QProcess', StopAtStart)
+    try:
+        gui.AnalysisPage._start_analysis_environment_process(page, repair=True, resume_analysis=True)
+        wait_until(app, lambda: bool(exits) and not page.has_active_work())
+        assert exits == [(130, QProcess.NormalExit)]
+        assert len(markers) == 1 and markers[0][1:] == (True, True)
+        assert not markers[0][0].parent.exists()
+        assert json.loads((prefix / 'install/install-progress.json').read_bytes())['status'] == 'CANCELLED'
+        assert not (prefix / 'install/analysis-environment.json').exists()
+        assert not (prefix / 'mamba-root').exists()
+        assert resume.read_resume_state(tmp_path / 'analysis')['state'] == 'cancelled'
+        assert page._analysis_output_lease is None and page.analysis_env_failure_log.isHidden()
     finally:
         dispose(page, app)
 

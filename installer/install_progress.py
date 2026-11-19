@@ -91,3 +91,7 @@ class InstallProgress:
         self.percent = 100 if ok else self.percent
         self.stage = "安装与检查完成" if ok else "安装或检查失败"
         self._emit(self._payload(status="PASS" if ok else "FAIL", event="done", detail=str(detail)))
+
+    def cancel(self, detail: str) -> None:
+        self.stage = "已安全停止"
+        self._emit(self._payload(status="CANCELLED", event="done", detail=detail))

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .common import LOG, InstallerError, ensure_private_directory, run_command
+from .common import AnalysisEnvironmentCancelled, LOG, InstallerError, ensure_private_directory, run_command
 from .downloader import Downloader, verify_sha256
 from .gromacs_acceleration import gromacs_conda_match_spec
 from .manifest import load_manifest
@@ -1140,6 +1140,7 @@ class EnvironmentManager:
         check: bool = False,
         bootstrap: bool = True,
         micromamba: str | Path | None = None,
+        cancel_file: Path | None = None,
     ):
         executable = Path(micromamba).expanduser() if micromamba else self.micromamba_path
         if bootstrap and micromamba is None:
@@ -1147,6 +1148,7 @@ class EnvironmentManager:
         elif not executable.is_file():
             command = [str(executable), "run", "-p", str(self.env_prefix), *args]
             return CommandResult(command, 127, "", f"已有环境检查失败：找不到 Micromamba：{executable}")
+        AnalysisEnvironmentCancelled.check(cancel_file)
         return run_command([executable, "run", "-p", self.env_prefix, *args], env=self._command_env(), timeout=timeout, check=check)
 
     def install_conda_packages(
@@ -1155,12 +1157,16 @@ class EnvironmentManager:
         *,
         micromamba: str | Path | None = None,
         timeout: int = 3600,
+        cancel_file: Path | None = None,
     ) -> None:
+        AnalysisEnvironmentCancelled.check(cancel_file)
         with self._environment_mutation_lock("安装或修复分析依赖"):
+            AnalysisEnvironmentCancelled.check(cancel_file)
             self._install_conda_packages_unlocked(
                 packages,
                 micromamba=micromamba,
                 timeout=timeout,
+                cancel_file=cancel_file,
             )
 
     def _install_conda_packages_unlocked(
@@ -1169,6 +1175,7 @@ class EnvironmentManager:
         *,
         micromamba: str | Path | None = None,
         timeout: int = 3600,
+        cancel_file: Path | None = None,
     ) -> None:
         """Install/repair packages inside only AutoGMX's recorded private env."""
         requested = [str(item).strip() for item in packages if str(item).strip()]
@@ -1197,13 +1204,17 @@ class EnvironmentManager:
         ]
         try:
             with _operation_heartbeat("Micromamba 正在安装缺失的分析依赖"):
+                AnalysisEnvironmentCancelled.check(cancel_file)
                 run_command(command, env=self._command_env(), timeout=timeout, check=True)
         except InstallerError as exc:
-            if not self._is_package_cache_error(exc):
+            if not self._is_package_cache_error(exc) or AnalysisEnvironmentCancelled.requested(cancel_file):
                 raise
             self._repair_package_cache_only()
             with _operation_heartbeat("Micromamba 清理缓存后正在重试分析依赖安装"):
+                if AnalysisEnvironmentCancelled.requested(cancel_file):
+                    raise
                 run_command(command, env=self._command_env(), timeout=timeout, check=True)
+        # The explicit lock describes the transaction that just committed.
         self.export_lock(executable)
 
     def export_lock(self, micromamba: Path | None = None) -> Path:

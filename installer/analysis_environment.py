@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .common import InstallerError, run_command
+from .common import AnalysisEnvironmentCancelled, InstallerError, run_command
 from .compatibility import probe_gromacs_capabilities
 from .environment_manager import EnvironmentManager
 from .models import CheckResult, CommandResult
@@ -75,12 +76,14 @@ def _probe_python_stack(
     policy: dict[str, Any],
     *,
     micromamba: str | Path | None = None,
+    cancel_file: Path | None = None,
 ) -> dict[str, Any]:
     result = manager.run_in_environment(
         ["python", "-c", _python_probe_code(policy)],
         timeout=180,
         bootstrap=micromamba is None,
         micromamba=micromamba,
+        cancel_file=cancel_file,
     )
     for line in reversed(result.stdout.splitlines()):
         if line.startswith(PROBE_MARKER):
@@ -122,10 +125,12 @@ def probe_analysis_environment(
     *,
     micromamba: str | Path | None = None,
     runner: Runner = run_command,
+    cancel_file: Path | None = None,
 ) -> dict[str, Any]:
     """Return import and real ``gmx help`` capability evidence without mutation."""
     policy = load_analysis_policy(manager.project_root / "config" / "analysis_environment.json")
-    python = _probe_python_stack(manager, policy, micromamba=micromamba)
+    AnalysisEnvironmentCancelled.check(cancel_file)
+    python = _probe_python_stack(manager, policy, micromamba=micromamba, cancel_file=cancel_file)
     modules: dict[str, Any] = {}
     missing_python: list[str] = []
     for name, definition in policy["python_modules"].items():
@@ -141,7 +146,12 @@ def probe_analysis_environment(
         if required and not item.get("ok"):
             missing_python.append(str(name))
 
-    capabilities = probe_gromacs_capabilities(gromacs_command, runner=runner)
+    def run_probe(*args, **kwargs):
+        AnalysisEnvironmentCancelled.check(cancel_file)
+        return runner(*args, **kwargs)
+
+    AnalysisEnvironmentCancelled.check(cancel_file)
+    capabilities = probe_gromacs_capabilities(gromacs_command, runner=run_probe)
     gromacs_ready, missing_gromacs = _gromacs_analysis_ready(policy, capabilities)
     optional_commands = {
         str(name): bool(capabilities.get("commands", {}).get(str(name), False))
@@ -212,12 +222,21 @@ def probe_analysis_environment(
     }
 
 
-def write_analysis_environment_record(prefix: Path, payload: dict[str, Any]) -> Path:
+def write_analysis_environment_record(
+    prefix: Path, payload: dict[str, Any], *, cancel_file: Path | None = None,
+) -> Path:
     path = Path(prefix) / "install" / "analysis-environment.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, path)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                         suffix=".tmp", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+        AnalysisEnvironmentCancelled.check(cancel_file)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 
@@ -229,17 +248,21 @@ def ensure_analysis_environment(
     micromamba: str | Path | None = None,
     runner: Runner = run_command,
     progress: Callable[[int, str, str], None] | None = None,
+    cancel_file: Path | None = None,
 ) -> tuple[dict[str, Any], list[CheckResult]]:
     """Automatically install missing core analysis packages, then re-probe."""
     def report(percent: int, stage: str, detail: str = "") -> None:
+        AnalysisEnvironmentCancelled.check(cancel_file)
         if progress is not None:
             progress(percent, stage, detail)
+            AnalysisEnvironmentCancelled.check(cancel_file)
 
     policy = load_analysis_policy(manager.project_root / "config" / "analysis_environment.json")
     report(10, "检测分析环境", "正在验证 Python 科学计算包和 GROMACS 分析命令")
     payload = probe_analysis_environment(
-        manager, gromacs_command, micromamba=micromamba, runner=runner,
+        manager, gromacs_command, micromamba=micromamba, runner=runner, cancel_file=cancel_file,
     )
+    AnalysisEnvironmentCancelled.check(cancel_file)
     repair_performed = False
     if repair and payload["missing_python_modules"]:
         missing = ", ".join(str(item) for item in payload["missing_python_modules"])
@@ -269,11 +292,12 @@ def ensure_analysis_environment(
         manager.install_conda_packages(
             packages_to_install,
             micromamba=micromamba,
+            cancel_file=cancel_file,
         )
         repair_performed = True
         report(82, "复检分析环境", "组件安装完成，正在重新执行导入和命令检查")
         payload = probe_analysis_environment(
-            manager, gromacs_command, micromamba=micromamba, runner=runner,
+            manager, gromacs_command, micromamba=micromamba, runner=runner, cancel_file=cancel_file,
         )
     elif repair:
         report(82, "复检分析环境", "所需 Python 组件已存在，正在确认完整性")
@@ -283,6 +307,6 @@ def ensure_analysis_environment(
     record_path = Path(manager.prefix) / "install" / "analysis-environment.json"
     payload["record_path"] = str(record_path)
     report(95, "保存分析环境状态", str(record_path))
-    write_analysis_environment_record(manager.prefix, payload)
+    write_analysis_environment_record(manager.prefix, payload, cancel_file=cancel_file)
     checks = [CheckResult(**item) for item in payload["checks"]]
     return payload, checks

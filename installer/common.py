@@ -25,6 +25,25 @@ class InstallerError(RuntimeError):
     """Expected, user-facing installer failure."""
 
 
+class AnalysisEnvironmentCancelled(InstallerError):
+    exit_code = 130
+
+    @staticmethod
+    def requested(cancel_file: Path | None) -> bool:
+        if cancel_file is None:
+            return False
+        try:
+            cancel_file.stat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    @classmethod
+    def check(cls, cancel_file: Path | None) -> None:
+        if cls.requested(cancel_file):
+            raise cls("分析环境准备已在安全边界停止。")
+
+
 def validate_private_directory(path: str | os.PathLike[str], label: str = "安装目录") -> Path:
     """Reject roots/home ancestors that must never become disposable runtimes."""
     resolved = Path(path).expanduser().resolve()

@@ -25,7 +25,7 @@ if sys.version_info < (3, 10):
 
 from config.version_policy import MIN_GROMACS_YEAR
 from installer.analysis_environment import ensure_analysis_environment
-from installer.common import InstallerError, run_command, validate_private_directory
+from installer.common import AnalysisEnvironmentCancelled, InstallerError, run_command, validate_private_directory
 from installer.compatibility import generate_compatibility_report
 from installer.conda_cleanup import (
     remove_selected_conda_environment,
@@ -1075,28 +1075,32 @@ def command_analysis_environment(args: argparse.Namespace) -> int:
     prefix = Path(args.prefix).expanduser().resolve()
     configure_logging(prefix, args.verbose)
     progress = InstallProgress(prefix, action="analysis-environment")
-    progress.update(3, "读取 AutoGMX 安装记录", str(prefix))
-    config_path = prefix / "install" / "installation.json"
-    if not config_path.is_file():
-        progress.finish(False, f"没有安装记录：{config_path}")
-        raise InstallerError(f"没有安装记录：{config_path}")
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    environment_prefix = config.get("environment_prefix")
-    if not environment_prefix:
-        progress.finish(False, "安装记录没有 Python environment_prefix")
-        raise InstallerError("安装记录没有 Python environment_prefix，无法管理分析环境。")
-    manager = EnvironmentManager(
-        prefix, ROOT, proxy=getattr(args, "proxy", None),
-        env_prefix=Path(str(environment_prefix)),
-    )
+    cancel_file = getattr(args, "cancel_file", None)
     try:
+        AnalysisEnvironmentCancelled.check(cancel_file)
+        progress.update(3, "读取 AutoGMX 安装记录", str(prefix))
+        config_path = prefix / "install" / "installation.json"
+        if not config_path.is_file():
+            raise InstallerError(f"没有安装记录：{config_path}")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        environment_prefix = config.get("environment_prefix")
+        if not environment_prefix:
+            raise InstallerError("安装记录没有 Python environment_prefix，无法管理分析环境。")
+        manager = EnvironmentManager(
+            prefix, ROOT, proxy=getattr(args, "proxy", None),
+            env_prefix=Path(str(environment_prefix)),
+        )
         payload, _checks = ensure_analysis_environment(
             manager,
             config.get("gromacs_command"),
             repair=bool(getattr(args, "repair", False)),
             micromamba=config.get("micromamba"),
             progress=progress.update,
+            cancel_file=cancel_file,
         )
+    except AnalysisEnvironmentCancelled as exc:
+        progress.cancel(str(exc))
+        return exc.exit_code
     except Exception as exc:
         progress.finish(False, str(exc)[-1000:])
         raise
@@ -1437,6 +1441,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     analysis_environment.add_argument("--prefix", default=str(DEFAULT_PREFIX))
     analysis_environment.add_argument("--proxy")
+    analysis_environment.add_argument("--cancel-file", type=Path,
+                                      help="出现此文件时，在当前步骤安全结束后停止")
     analysis_environment.add_argument(
         "--repair", action="store_true",
         help="自动下载缺失的核心分析包到 AutoGMX 私有环境",

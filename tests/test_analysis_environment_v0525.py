@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +14,8 @@ import pytest
 
 from analysis.free_energy import _reject_unsupported_mmpbsa_gromacs
 from installer import source_builder, verification
+from installer import analysis_environment, environment_manager
+from installer.common import InstallerError
 from installer.analysis_environment import (
     PROBE_MARKER,
     _gromacs_analysis_ready,
@@ -156,6 +162,130 @@ def test_missing_matplotlib_is_installed_automatically_and_selectively(
     )
     assert payload["core_ready"]
     assert manager.installed == ["matplotlib>=3.6"]
+
+
+def test_real_analysis_environment_cli_honors_existing_stop(tmp_path):
+    prefix = tmp_path / "runtime"
+    install_dir = prefix / "install"
+    install_dir.mkdir(parents=True)
+    record = install_dir / "analysis-environment.json"
+    record.write_bytes(b"previous environment evidence")
+    stop = tmp_path / "stop"
+    stop.touch()
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "install.py"), "analysis-environment",
+         "--prefix", str(prefix), "--repair", "--cancel-file", str(stop)],
+        cwd=tmp_path, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 130, result.stderr
+    progress = json.loads((install_dir / "install-progress.json").read_bytes())
+    assert progress["status"] == "CANCELLED"
+    assert record.read_bytes() == b"previous environment evidence"
+    assert not (prefix / "mamba-root").exists()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "cache_failure", "during_cache_repair", "failure"])
+def test_stop_during_conda_transaction_preserves_its_outcome(tmp_path, monkeypatch, outcome):
+    manager = environment_manager.EnvironmentManager(tmp_path, ROOT)
+    manager.package_cache = tmp_path / "pkgs"
+    for path in (manager.env_prefix / ("python.exe" if os.name == "nt" else "bin/python"),
+                 manager.env_prefix / "conda-meta/history", manager.micromamba_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    stop = tmp_path / "stop"
+    events = []
+
+    def probe(*args, **kwargs):
+        events.append("probe")
+        return {"missing_python_modules": ["scipy"], "checks": []}
+
+    def transaction(command, **_kwargs):
+        events.append(command[1])
+        if command[1] == "install":
+            if outcome != "during_cache_repair":
+                stop.touch()
+            events.append("transaction finished")
+            if outcome != "completed":
+                raise InstallerError(outcome)
+        return CommandResult(command, 0, "durable transaction lock", "")
+
+    monkeypatch.setattr(analysis_environment, "probe_analysis_environment", probe)
+    monkeypatch.setattr(environment_manager, "run_command", transaction)
+    def repair_cache():
+        events.append("cache repair")
+        stop.touch()
+
+    monkeypatch.setattr(manager, "_is_package_cache_error",
+                        lambda exc: str(exc) in {"cache_failure", "during_cache_repair"})
+    monkeypatch.setattr(manager, "_repair_package_cache_only", repair_cache)
+    with pytest.raises(InstallerError) as caught:
+        ensure_analysis_environment(manager, "gmx", micromamba=manager.micromamba_path,
+                                    cancel_file=stop)
+    assert not (tmp_path / "install/analysis-environment.json").exists()
+    if outcome == "completed":
+        assert isinstance(caught.value, analysis_environment.AnalysisEnvironmentCancelled)
+        assert events == ["probe", "install", "transaction finished", "list"]
+        assert (tmp_path / "install/environment-lock.txt").read_text() == "durable transaction lock"
+    else:
+        assert str(caught.value) == outcome
+        expected = ["probe", "install", "transaction finished"]
+        if outcome == "during_cache_repair":
+            expected.append("cache repair")
+        assert events == expected
+
+
+def test_stop_after_mutation_lock_admission_blocks_first_transaction(tmp_path, monkeypatch):
+    manager = environment_manager.EnvironmentManager(tmp_path, ROOT)
+    stop = tmp_path / "stop"
+    real_lock = manager._environment_mutation_lock
+
+    @contextmanager
+    def stop_when_admitted(operation):
+        with real_lock(operation):
+            stop.touch()
+            yield
+
+    monkeypatch.setattr(manager, "_environment_mutation_lock", stop_when_admitted)
+    with pytest.raises(analysis_environment.AnalysisEnvironmentCancelled):
+        manager.install_conda_packages(["scipy"], cancel_file=stop)
+    with real_lock("retry"):
+        pass
+
+
+def test_stop_during_bootstrap_skips_python_probe(tmp_path, monkeypatch):
+    manager = environment_manager.EnvironmentManager(tmp_path, ROOT)
+    stop = tmp_path / "stop"
+
+    def bootstrap():
+        stop.touch()
+        return manager.micromamba_path
+
+    monkeypatch.setattr(manager, "bootstrap_micromamba", bootstrap)
+    monkeypatch.setattr(environment_manager, "run_command",
+                        lambda *args, **kwargs: pytest.fail("Python probe started after cancellation"))
+    with pytest.raises(analysis_environment.AnalysisEnvironmentCancelled):
+        probe_analysis_environment(manager, "gmx", cancel_file=stop)
+
+
+@pytest.mark.parametrize("stage,installed", [(10, False), (25, False), (82, True), (95, True)])
+def test_stop_at_analysis_environment_stage_keeps_old_record(tmp_path, stage, installed):
+    manager = _Manager(tmp_path, missing_first=True)
+    stop = tmp_path / "stop"
+    record = tmp_path / "install/analysis-environment.json"
+    record.parent.mkdir()
+    record.write_bytes(b"older record")
+    observed = []
+
+    def progress(percent, *_details):
+        observed.append(percent)
+        if percent == stage:
+            stop.touch()
+
+    with pytest.raises(analysis_environment.AnalysisEnvironmentCancelled):
+        ensure_analysis_environment(manager, "gmx", runner=_gmx_runner, progress=progress,
+                                    cancel_file=stop)
+    assert observed[-1] == stage and bool(manager.installed) == installed
+    assert record.read_bytes() == b"older record"
 
 
 @pytest.mark.parametrize(
