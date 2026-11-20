@@ -94,9 +94,13 @@ def run_substrate_optimization(target_pdb, component, config, project_root, runn
     root.mkdir(parents=True, exist_ok=True)
     summary_path = root / "qm_summary.json"
     step = "qm_gaussian_" + identity[:20]
-    if summary_path.is_file():
+    try:
         prior = json.loads(summary_path.read_text(encoding="utf-8"))
-        outputs = [summary_path, *(Path(p) for p in prior["artifacts"])]
+        outputs = [summary_path, *map(Path, prior["artifacts"])]
+    except (OSError, KeyError, TypeError, ValueError):
+        # A missing or damaged summary cannot vouch for a cached attempt.
+        pass
+    else:
         if checkpoints.is_complete(step, outputs, inputs=sources, scientific_identity=identity):
             return prior
     attempt = Path(tempfile.mkdtemp(prefix="job_", dir=root))

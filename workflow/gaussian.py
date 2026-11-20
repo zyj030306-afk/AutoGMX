@@ -150,8 +150,15 @@ def run_gaussian(runner, executable, input_path, *, timeout=86400, scratch=None)
                         required_inputs=[deck], timeout=timeout, allow_failure=True)
     if not windows_cli:
         log.write_text(result.stdout, encoding="utf-8")
-    if result.returncode != 0 or not log.is_file():
+    if windows_cli and (result.returncode & 0xFFFFFFFF) == 0xC0000005:
+        raise ValidationError(
+            f"Gaussian {deck.name} crashed with Windows access violation (0xC0000005). "
+            f"Job files retained in {deck.parent}."
+        )
+    if result.returncode != 0:
         raise ValidationError(f"Gaussian {deck.name} exited {result.returncode}; inspect {deck.parent}")
+    if not log.is_file():
+        raise ValidationError(f"Gaussian {deck.name} exited successfully without creating {log}")
     return command
 
 
