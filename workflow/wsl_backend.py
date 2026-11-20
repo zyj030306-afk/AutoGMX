@@ -274,7 +274,8 @@ def _bash(payload: str, settings: WslSettings) -> list[str]:
 # --------------------------------------------------------------------------- #
 def wsl_which(tool: str, settings: WslSettings, *, run: Callable[..., Any] | None = None) -> str | None:
     """Return the WSL path of ``tool`` (in the configured env), or None."""
-    if not _SAFE_BASENAME.match(tool):
+    # Registered tool names can include a suffix, such as MCPB.py.
+    if tool not in LIGAND_TOOLS and not _SAFE_BASENAME.fullmatch(tool):
         return None
     target = settings.executable_paths.get(tool) or tool
     command = _bash(f"command -v {shlex.quote(target)}", settings)

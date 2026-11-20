@@ -45,7 +45,7 @@ def _fake_run_factory(present: set[str], conda: bool = True):
 
 def test_probe_environment_reports_present_and_missing(monkeypatch):
     monkeypatch.setattr(wb, "_wsl_executable", lambda: "wsl.exe")
-    fake = _fake_run_factory(present={"obabel", "acpype", "antechamber", "parmchk2"}, conda=True)
+    fake = _fake_run_factory(present={"obabel", "acpype", "antechamber", "parmchk2", "MCPB.py"}, conda=True)
     settings = wb.WslSettings(distribution="Ubuntu")
     rows = wb.probe_environment(settings, run=fake, windows=True)
     by = {row["component"]: row for row in rows}
@@ -53,6 +53,7 @@ def test_probe_environment_reports_present_and_missing(monkeypatch):
     assert by["Linux 发行版"]["status"] == "ok"
     assert by["Miniforge/Conda"]["status"] == "ok"
     assert by["acpype"]["status"] == "ok" and by["acpype"]["detail"].startswith("/")
+    assert by["MCPB.py"]["status"] == "ok" and by["MCPB.py"]["detail"].endswith("/bin/MCPB.py")
     assert by["tleap"]["status"] == "missing"  # not in the present set
     # required tools (acpype/antechamber/obabel) present -> ready
     assert wb.environment_ready(rows) is True
