@@ -1,11 +1,11 @@
 """Durable runtime and safe-stop state shared by workflow components."""
 from __future__ import annotations
-import json, os, uuid
+import json, os, time, uuid
 import hashlib
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from .state_machine.store import _file_lock
+from .state_machine.store import _ATOMIC_REPLACE_RETRY_DELAYS, _file_lock, _write_text_atomic
 from typing import Any
 
 CONTROL = '.autogmx-control'
@@ -33,9 +33,11 @@ def validate_stop_request_payload(payload):
 def project_id_for_root(root): return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()
 def _now(): return datetime.now(timezone.utc).isoformat()
 def _atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True); tmp=path.with_suffix(path.suffix+'.tmp')
-    try: tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8'); os.replace(tmp,path)
-    except OSError as e: raise RuntimeStateWriteError(str(e)) from e
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        raise RuntimeStateWriteError(str(exc)) from exc
 
 class RuntimeStateWriteError(RuntimeError): pass
 
@@ -49,7 +51,11 @@ class ProcessRecord:
     project_root: str|None=None
     process_group_id: int|None=None; checkpoint_paths: list|None=None; descendant_pids: list|None=None; descendant_identities: list|None=None; state: str='RUNNING'
     alive: bool|None=None; exit_code: int|None=None; identity: dict|None=None
-    def to_dict(self): return asdict(self)
+    def to_dict(self):
+        payload = asdict(self)
+        if self.checkpoint_paths is not None:
+            payload["checkpoint_paths"] = [str(path) for path in self.checkpoint_paths]
+        return payload
 
 @dataclass
 class RuntimeSnapshot:
@@ -57,6 +63,11 @@ class RuntimeSnapshot:
 
 def aggregate_stop_state(records):
     states=[(r.get('state') if isinstance(r,dict) else r.state) for r in records]
+    if states and all(s == 'PROCESS_EXITED' for s in states):
+        return 'PROCESS_EXITED'
+    # Commands that already finished (including preflight tools) are not
+    # participants in a stop of the currently running commands.
+    states = [state for state in states if state != 'PROCESS_EXITED']
     if states and all(s == 'RUNNING' for s in states):
         return 'RUNNING'
     bad={'SAFE_STOP_TIMEOUT','SIGNAL_FAILED','STOPPED_FORCE','UNRESOLVED','FAILED'}
@@ -67,10 +78,10 @@ def aggregate_stop_state(records):
     if any(s in bad for s in states): return 'SIGNAL_FAILED'
     if states and all(s == 'STOPPED_SAFE' for s in states):
         return 'STOPPED_SAFE'
-    if states and all(s == 'PROCESS_EXITED' for s in states):
-        return 'PROCESS_EXITED'
-    if states and all(s in {'PROCESS_EXITED', 'CHECKPOINT_VALID'} for s in states):
+    if states and all(s == 'CHECKPOINT_VALID' for s in states):
         return 'CHECKPOINT_VALID'
+    if 'SIGNAL_SENT' in states:
+        return 'SIGNAL_SENT'
     return 'STOP_REQUESTED'
 
 class RuntimeStateStore:
@@ -159,12 +170,17 @@ class RuntimeStateStore:
                 # generation.  Conversely, a legitimate new run is admitted
                 # only after project_run_lock has published its active.json
                 # record and the previous runtime is terminal.
-                if not (
-                    self._terminal_generation_state(
-                        previous.get("workflow_state", previous.get("state"))
-                    )
-                    and self._active_generation_matches()
-                ):
+                previous_state = previous.get("workflow_state", previous.get("state"))
+                records = previous.get("processes")
+                all_exited = (
+                    previous_state in {"PROCESS_EXITED", "CHECKPOINT_VALID"}
+                    and isinstance(records, list) and bool(records)
+                    and all(isinstance(record, dict) and record.get("alive") is False
+                            and record.get("state") in {"PROCESS_EXITED", "CHECKPOINT_VALID"}
+                            for record in records)
+                )
+                if not (self._active_generation_matches()
+                        and (self._terminal_generation_state(previous_state) or all_exited)):
                     return {
                         **previous,
                         "stale_generation": True,
@@ -284,12 +300,25 @@ def read_runtime_state(root):
     try: return json.loads(p.read_text(encoding='utf-8')) if p.is_file() else None
     except (OSError,ValueError): return {'status':'INVALID_REQUEST','diagnostic':'malformed runtime state'}
 
-def append_safe_stop_event(root,event):
-    p=Path(root)/'logs'/'safe_stop.jsonl'; p.parent.mkdir(parents=True,exist_ok=True)
+def append_safe_stop_event(root, event):
+    path = Path(root) / 'logs' / 'safe_stop.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(event, ensure_ascii=False) + '\n'
+    delays = _ATOMIC_REPLACE_RETRY_DELAYS if os.name == 'nt' else ()
     try:
-        with _file_lock(Path(root)/CONTROL/'runtime.lock'):
-            with p.open('a',encoding='utf-8') as f: f.write(json.dumps(event,ensure_ascii=False)+'\n')
-    except OSError as e: raise RuntimeStateWriteError(str(e)) from e
+        with _file_lock(Path(root) / CONTROL / 'runtime.lock'):
+            for attempt in range(len(delays) + 1):
+                try:
+                    handle = path.open('a', encoding='utf-8')
+                    break
+                except PermissionError:
+                    if attempt == len(delays):
+                        raise
+                    time.sleep(delays[attempt])
+            with handle:
+                handle.write(line)
+    except OSError as exc:
+        raise RuntimeStateWriteError(str(exc)) from exc
 
 def request_stop(root, *, requested_mode='SAFE', run_id=None, project_id=None, reason='用户从图形界面请求安全停止'):
     p=Path(root)/CONTROL/'workflow.stop.json'

@@ -2,7 +2,8 @@ import unittest
 
 from workflow.config import nsteps, time_to_ps, validate_config
 from workflow.errors import ConfigurationError
-from workflow.mdp import render_mdp
+from workflow.mdp import render_mdp, write_mdp_set
+from workflow.workflow_templates import apply_workflow_template
 
 
 def config() -> dict:
@@ -23,6 +24,14 @@ def config() -> dict:
             "constraints": "h-bonds", "position_restraints": True, "random_seed": -1, "replicas": 1,
         },
     }
+
+
+def test_quick_template_writes_only_enabled_mdp_stages(tmp_path):
+    quick_config = apply_workflow_template(config(), "quick_check")
+    files = write_mdp_set(quick_config, tmp_path)
+    assert "heating" not in files
+    assert "gen-vel                   = yes" in files["nvt"].read_text(encoding="utf-8")
+    assert set(files) >= {"ions", "em", "nvt", "npt", "md"}
 
 
 class ConfigMdpTests(unittest.TestCase):

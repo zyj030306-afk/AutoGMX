@@ -14,7 +14,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .common import AnalysisEnvironmentCancelled, LOG, InstallerError, ensure_private_directory, run_command
+from .common import (
+    AnalysisEnvironmentCancelled, LOG, InstallerError, ensure_private_directory,
+    replace_with_windows_retry, run_command,
+)
 from .downloader import Downloader, verify_sha256
 from .gromacs_acceleration import gromacs_conda_match_spec
 from .manifest import load_manifest
@@ -473,17 +476,7 @@ class EnvironmentManager:
         return selected != reserved and reserved in selected.parents
 
     def _probe_environment_capabilities(self) -> CommandResult:
-        python = self.env_prefix / ("python.exe" if os.name == "nt" else "bin/python")
-        if not python.is_file():
-            return CommandResult(
-                [str(python), "-c", _CAPABILITY_PROBE], 127, "",
-                f"找不到私有环境 Python：{python}",
-            )
-        result = run_command(
-            [python, "-c", _CAPABILITY_PROBE],
-            env=self._command_env(),
-            timeout=90,
-        )
+        result = self.run_environment_python(["-c", _CAPABILITY_PROBE], timeout=90)
         if not result.ok:
             detail = (result.stderr or result.stdout or "未返回错误详情").strip()[-1200:]
             LOG.warning(
@@ -492,6 +485,28 @@ class EnvironmentManager:
                 detail,
             )
         return result
+
+    def run_environment_python(
+        self, args: list[str], *, timeout: int, cancel_file: Path | None = None,
+    ) -> CommandResult:
+        """Run the recorded interpreter directly, without a Conda shell or bootstrap."""
+        AnalysisEnvironmentCancelled.check(cancel_file)
+        python = self.env_prefix / ("python.exe" if os.name == "nt" else "bin/python")
+        command = [str(python), "-I", "-B", *args]
+        if not python.is_file():
+            return CommandResult(
+                command, 127, "", f"找不到私有环境 Python：{python}",
+            )
+        directories = [python.parent]
+        if os.name == "nt":
+            directories.extend(self.env_prefix / name for name in (
+                "Scripts", "Library/bin", "Library/usr/bin", "Library/mingw-w64/bin",
+            ))
+        environment = self._command_env()
+        environment["PATH"] = os.pathsep.join(
+            [str(path) for path in directories if path.is_dir()] + [os.environ.get("PATH", "")]
+        )
+        return run_command(command, env=environment, timeout=timeout)
 
     def inspect_environment(self, fingerprint: str) -> dict[str, object]:
         """Classify the selected prefix without mutating it."""
@@ -605,7 +620,7 @@ class EnvironmentManager:
         if quarantine is None:
             raise InstallerError(f"无法为损坏环境选择唯一隔离目录：{self.env_prefix}")
         try:
-            os.replace(self.env_prefix, quarantine)
+            replace_with_windows_retry(self.env_prefix, quarantine)
         except OSError as exc:
             self._set_environment_state(
                 "corrupt-locked", action="stop-corrupt-locked",

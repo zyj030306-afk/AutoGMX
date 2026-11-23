@@ -30,6 +30,7 @@ def test_analysis_page_reflows_without_horizontal_clipping(
     monkeypatch.setattr(AnalysisPage, "_check_analysis_environment", lambda _self: None)
     monkeypatch.setattr(AnalysisPage, "_scan_vmd", lambda _self: None)
     page = AnalysisPage()
+    page.open_workspace("metrics")
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -41,6 +42,9 @@ def test_analysis_page_reflows_without_horizontal_clipping(
     group = page.analysis_checks_group
     group.reflow_for_width(scroll.viewport().width())
     app.processEvents()
+    section = page.analysis_workspaces.scroll_for("metrics")
+    assert section.horizontalScrollBar().maximum() == 0
+    assert group.isVisible()
     assert group._columns == expected_columns
     oversized = [
         (

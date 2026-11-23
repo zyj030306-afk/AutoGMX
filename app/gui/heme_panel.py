@@ -164,7 +164,7 @@ class HemeWorkflowPanel(QWidget):
         self.mcpb_engine.addItem("手动运行/导入官方 MCPB.py QM 输出", "manual")
         self.mcpb_engine.addItem("Gaussian（使用已授权的本地程序）", "gaussian")
         self.mcpb_executable = QLineEdit()
-        self.mcpb_executable.setPlaceholderText("Gaussian 可执行文件；手动路线可留空")
+        self.mcpb_executable.setPlaceholderText("Gaussian 可执行文件路径")
         self.mcpb_reviewed_input = QLineEdit()
         self.mcpb_reviewed_input.setPlaceholderText("已审定的 MCPB.py .in 文件路径")
         self.mcpb_large_multiplicity = WheelSafeSpinBox()
@@ -260,10 +260,11 @@ class HemeWorkflowPanel(QWidget):
         self.route.currentIndexChanged.connect(self._route_changed)
         browse.clicked.connect(self._choose_template_directory)
         self.qmmm_mcpb_browse.clicked.connect(self._choose_mcpb_bundle)
+        self.mcpb_engine.currentIndexChanged.connect(self._route_changed)
         self.qmmm_base_mode.currentIndexChanged.connect(self._route_changed)
         for widget in (
             self.heme_type, self.oxidation, self.spin, self.coordination,
-            self.mcpb_engine, self.qmmm_base_mode, self.qmmm_method,
+            self.qmmm_base_mode, self.qmmm_method,
             self.mechanistic_class, self.electron_donor, self.oxidant_source,
             self.catalytic_state,
         ):
@@ -504,9 +505,11 @@ class HemeWorkflowPanel(QWidget):
         self.exclude_route.blockSignals(False)
         self.template_directory.setEnabled(route == "forcefield-template")
         mcpb = route == "mcpb"
-        for widget in (self.mcpb_engine, self.mcpb_executable, self.mcpb_reviewed_input,
-                       self.mcpb_large_multiplicity, self.mcpb_gaussian):
+        for widget in (self.mcpb_engine, self.mcpb_reviewed_input, self.mcpb_large_multiplicity):
             widget.setEnabled(mcpb)
+        gaussian = mcpb and self.mcpb_engine.currentData() == "gaussian"
+        self.mcpb_executable.setEnabled(gaussian)
+        self.mcpb_gaussian.setEnabled(gaussian)
         qmmm = route == "qmmm"
         for widget in (
             self.qmmm_base_mode, self.qmmm_mcpb_bundle,

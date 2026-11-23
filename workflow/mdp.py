@@ -230,10 +230,15 @@ def write_mdp_set(
     directory: Path,
     capabilities: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
-    """Write all stage MDP files."""
+    """Write MDP files for the stages in the selected protocol."""
     directory.mkdir(parents=True, exist_ok=True)
     result: dict[str, Path] = {}
-    for stage in ("ions", "em", "heating", "nvt", "npt", "md"):
+    heating = _workflow_protocol(config).get("heating", {})
+    stages = ["ions", "em"]
+    if isinstance(heating, Mapping) and heating.get("enabled", False):
+        stages.append("heating")
+    stages.extend(("nvt", "npt", "md"))
+    for stage in stages:
         path = directory / f"{stage}.mdp"
         path.write_text(render_mdp(stage, config, capabilities), encoding="utf-8")
         result[stage] = path

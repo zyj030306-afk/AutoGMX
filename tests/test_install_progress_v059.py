@@ -11,6 +11,7 @@ from unittest import mock
 import pytest
 
 import install
+from installer.common import InstallerError
 from installer.environment_manager import EnvironmentManager
 from installer.install_progress import InstallProgress, parse_progress_line, read_install_progress
 from installer.models import CommandResult
@@ -95,6 +96,40 @@ def test_cancel_progress_windows_denial_is_bounded_and_visible(tmp_path, capsys,
         assert result == 130 and len(attempts) == 2
         assert parse_progress_line(output)["status"] == "CANCELLED"
         assert read_install_progress(tmp_path) == parse_progress_line(output)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_quarantine_handles_windows_access_denial_without_overwriting_prefix(tmp_path, monkeypatch, persistent):
+    with mock.patch.object(EnvironmentManager, "_short_windows_cache", lambda self: self.prefix / "pkgs"):
+        manager = EnvironmentManager(tmp_path / "runtime", tmp_path / "source")
+    manager.env_prefix.mkdir(parents=True)
+    original = manager.env_prefix / "original.txt"
+    original.write_text("keep the old environment", encoding="utf-8")
+    original_replace = os.replace
+    attempts = []
+
+    def replace_locked(source, target):
+        attempts.append(Path(target))
+        if persistent or len(attempts) == 1:
+            error = PermissionError("isolated environment is in use")
+            error.winerror = 5
+            raise error
+        return original_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_locked)
+    if persistent:
+        with pytest.raises(InstallerError, match="isolated environment is in use"):
+            manager._quarantine_environment(reason="test repair")
+        assert 1 < len(attempts) <= 5
+        assert manager.environment_state["classification"] == "corrupt-locked"
+        assert original.read_text(encoding="utf-8") == "keep the old environment"
+        assert not attempts[0].exists()
+    else:
+        quarantine = manager._quarantine_environment(reason="test repair")
+        assert len(attempts) == 2
+        assert not manager.env_prefix.exists()
+        assert (quarantine / original.name).read_text(encoding="utf-8") == "keep the old environment"
+    assert len(set(attempts)) == 1
 
 
 def test_damaged_recorded_environment_is_cleanly_rebuilt(tmp_path):

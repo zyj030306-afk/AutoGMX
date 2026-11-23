@@ -47,7 +47,7 @@ class _Manager:
         self.missing_module = missing_module
         self.installed: list[str] = []
 
-    def run_in_environment(self, _args, **_kwargs) -> CommandResult:
+    def run_environment_python(self, _args, **_kwargs) -> CommandResult:
         policy = load_analysis_policy()
         modules = {
             name: {
@@ -146,7 +146,17 @@ def test_missing_analysis_package_is_installed_then_rechecked(tmp_path: Path) ->
     assert [item[0] for item in progress] == [10, 25, 82, 95]
 
 
-def test_missing_matplotlib_is_installed_automatically_and_selectively(
+def test_default_check_reports_missing_package_without_installing(tmp_path: Path) -> None:
+    manager = _Manager(tmp_path, missing_first=True)
+    payload, _checks = ensure_analysis_environment(manager, "gmx", runner=_gmx_runner)
+
+    assert not payload["core_ready"]
+    assert not payload["repair_performed"]
+    assert payload["missing_python_modules"] == ["scipy"]
+    assert manager.installed == []
+
+
+def test_repair_installs_only_missing_matplotlib(
     tmp_path: Path,
 ) -> None:
     manager = _Manager(
@@ -219,7 +229,7 @@ def test_stop_during_conda_transaction_preserves_its_outcome(tmp_path, monkeypat
                         lambda exc: str(exc) in {"cache_failure", "during_cache_repair"})
     monkeypatch.setattr(manager, "_repair_package_cache_only", repair_cache)
     with pytest.raises(InstallerError) as caught:
-        ensure_analysis_environment(manager, "gmx", micromamba=manager.micromamba_path,
+        ensure_analysis_environment(manager, "gmx", repair=True, micromamba=manager.micromamba_path,
                                     cancel_file=stop)
     assert not (tmp_path / "install/analysis-environment.json").exists()
     if outcome == "completed":
@@ -252,19 +262,25 @@ def test_stop_after_mutation_lock_admission_blocks_first_transaction(tmp_path, m
         pass
 
 
-def test_stop_during_bootstrap_skips_python_probe(tmp_path, monkeypatch):
+def test_analysis_probe_does_not_bootstrap_when_python_is_unavailable(tmp_path, monkeypatch):
     manager = environment_manager.EnvironmentManager(tmp_path, ROOT)
-    stop = tmp_path / "stop"
+    monkeypatch.setattr(manager, "bootstrap_micromamba",
+                        lambda: pytest.fail("read-only probe bootstrapped Micromamba"))
+    payload = probe_analysis_environment(manager, "gmx", runner=_gmx_runner)
+    assert not payload["python_ready"] and not payload["core_ready"]
+    assert payload["missing_python_modules"] == []
+    assert "找不到私有环境 Python" in payload["python_probe_error"]
 
-    def bootstrap():
-        stop.touch()
-        return manager.micromamba_path
 
-    monkeypatch.setattr(manager, "bootstrap_micromamba", bootstrap)
-    monkeypatch.setattr(environment_manager, "run_command",
-                        lambda *args, **kwargs: pytest.fail("Python probe started after cancellation"))
-    with pytest.raises(analysis_environment.AnalysisEnvironmentCancelled):
-        probe_analysis_environment(manager, "gmx", cancel_file=stop)
+def test_unexecuted_probe_does_not_trigger_install_even_in_repair_mode(tmp_path, monkeypatch):
+    manager = _Manager(tmp_path)
+    monkeypatch.setattr(manager, "run_environment_python", lambda *_args, **_kwargs:
+                        CommandResult(["python"], 1, "", "The system cannot find the path specified."))
+    payload, _checks = ensure_analysis_environment(manager, "gmx", repair=True, runner=_gmx_runner)
+    assert not payload["core_ready"] and not payload["repair_performed"]
+    assert payload["missing_python_modules"] == []
+    assert "cannot find the path" in payload["python_probe_error"]
+    assert manager.installed == []
 
 
 @pytest.mark.parametrize("stage,installed", [(10, False), (25, False), (82, True), (95, True)])
@@ -282,7 +298,7 @@ def test_stop_at_analysis_environment_stage_keeps_old_record(tmp_path, stage, in
             stop.touch()
 
     with pytest.raises(analysis_environment.AnalysisEnvironmentCancelled):
-        ensure_analysis_environment(manager, "gmx", runner=_gmx_runner, progress=progress,
+        ensure_analysis_environment(manager, "gmx", repair=True, runner=_gmx_runner, progress=progress,
                                     cancel_file=stop)
     assert observed[-1] == stage and bool(manager.installed) == installed
     assert record.read_bytes() == b"older record"
@@ -354,7 +370,7 @@ def test_mmpbsa_is_stopped_for_currently_unsupported_gromacs_2026(tmp_path: Path
     )
 
 
-def test_launcher_and_installers_expose_automatic_analysis_repair() -> None:
+def test_launcher_and_installers_expose_explicit_analysis_repair() -> None:
     launcher = (ROOT / "Start-AutoGMX.ps1").read_bytes()
     launcher.decode("ascii")
     assert b"scipy,pandas,matplotlib,seaborn,plotly,PIL" in launcher
@@ -362,8 +378,8 @@ def test_launcher_and_installers_expose_automatic_analysis_repair() -> None:
     gui = (ROOT / "app" / "gui" / "main_window.py").read_text(encoding="utf-8")
     visual = (ROOT / "visual_installer.py").read_text(encoding="utf-8")
     assert '"analysis-environment"' in install and "ensure_analysis_environment" in install
-    assert "自动下载 / 修复" in gui
-    assert "自动安装缺失分析组件到 AutoGMX 私有环境" in gui
+    assert "下载 / 修复…" in gui
+    assert "确认联网修复分析环境" in gui
     assert "_repair_after_env_check" in gui
     assert "parse_progress_line" in gui
     assert "analysis_env_progress" in gui

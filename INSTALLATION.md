@@ -108,14 +108,13 @@ AutoGMX 0.5.68 获取 Miniforge 的顺序是：SHA256 正确的 `<runtime>\downl
 
 若全部来源失败，日志会显示所需的 `.sh` 文件名和缓存目录。可在其他网络环境下载该同名官方文件，复制到提示的 `<runtime>\downloads` 后重新点击安装；程序会先校验 SHA256，再决定是否执行。此操作不会重装已经正常的 GROMACS、Windows 私有 Python 或分析环境。
 
-Linux/macOS：
+Linux/macOS 桌面：
 
 ```bash
-chmod +x visual-install.sh
-./visual-install.sh
+sh ./AutoGMX.sh
 ```
 
-部分精简 Linux 发行版需要先安装系统的 `python3-tk`。科学计算环境、PySide6 和 GROMACS 仍由界面中的安装流程下载到私有目录。
+首次启动需要可用的图形会话和带 Tk 的 Python。安装向导在你确认后下载组件。终端环境可先运行 `./install.sh plan` 查看方案，再显式运行 `./install.sh install`。
 
 ### 重新构建 Windows EXE
 
@@ -124,7 +123,7 @@ chmod +x visual-install.sh
 ```powershell
 python -m pip install -r .\requirements-build.txt
 powershell.exe -ExecutionPolicy Bypass -File .\build-windows-exe.ps1 `
-  -PythonExecutable C:\Path\To\Python312\python.exe
+  -PythonExecutable [local Windows drive]\Path\To\Python312\python.exe
 ```
 
 脚本会验证所选解释器为 64 位 Python 3.10+ 且 Tcl/Tk 可用，只复制 `payload-manifest.json` 列出的文件到隔离 staging 目录，复核每项大小与 SHA256，再用 `requirements-build.txt` 锁定的 PyInstaller 生成单文件 EXE、SHA256、构建报告及六文件 Windows ZIP。它还会自动运行冻结包自检、全新目录释放和 `check-resources`。构建前应先重算并审阅 payload 清单。Windows EXE 必须在 Windows 上构建，PyInstaller 不是跨平台交叉编译器。
@@ -150,7 +149,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 detect
 Windows 原生的 `auto` 在发现合格 `gmx.exe` 时默认执行核心路线，不会自动追加 WSL，也不会把“有 GROMACS”误判成“有 AmberTools/ACPYPE”。若只允许原生 GROMACS + 导入已审定 ITP/GRO，可显式选择 `existing`。需要自动配体参数化时再添加 `--with-ligand-environment`；尚未安装 Linux 发行版时，第一次启用 WSL 需要管理员权限和可能的重启，安装器只展示计划，确认后显式运行：
 
 ```powershell
-.\install.ps1 install --mode existing --existing-gmx "D:\path\to\gmx.exe" --with-ligand-environment --allow-admin --yes
+.\install.ps1 install --mode existing --existing-gmx "[local Windows drive]\path\to\gmx.exe" --with-ligand-environment --allow-admin --yes
 ```
 
 若已经装好 Ubuntu/WSL2，则不会再次启用系统功能，而是直接在该 Linux 环境中创建私有 Micromamba/GROMACS 环境。
@@ -225,7 +224,7 @@ python install.py scan --full
 只扫描你指定的位置，可以多次提供 `--root`：
 
 ```bash
-python install.py scan --root D:\\software --root E:\\conda --timeout 300
+python install.py scan --root [local Windows drive]\\software --root [local Windows drive]\\conda --timeout 300
 ```
 
 扫描结果保存在 `runtime/install/disk-scan-report.json`。只有实际通过 `gmx --version`、版本为 2020 或更高且具备工作流所需基础子命令的候选项才会被自动复用；2020.x 至当前版本及未来采用年份编号的版本均先按版本识别，再由实际能力探针决定可用功能。扫描器不修改任何被扫描文件。安装前要求自动全盘查找时使用：
@@ -237,7 +236,7 @@ python install.py install --full-scan
 图形安装器发现合格候选后会把它列入可选项；用户选择原生复用时会明确切换到 `existing`，并把候选路径通过 `--existing-gmx`交给安装命令。命令行也可明确指定：
 
 ```powershell
-python install.py install --mode existing --existing-gmx "D:\GROMACS\bin\gmx.exe" --yes
+python install.py install --mode existing --existing-gmx "[local Windows drive]\GROMACS\bin\gmx.exe" --yes
 ```
 
 该路径会重新执行版本与 `mdrun`验证，不能仅凭文件名绕过检查。复用模式不下载 GROMACS，但仍创建 AutoGMX 的私有 Python/GUI/分析环境；原生 Windows 下它只承诺导入参数路线，不承诺 ACPYPE。
@@ -361,7 +360,7 @@ python md_workflow.py resume --config md_project/config/project.yaml
 
 ## 10. 故障排查
 
-- **`Using private bootstrap Python: Using Cached Shard Index ...` 后提示“无法将该项识别为 cmdlet”**：这是 0.5.8 首次创建私有 Python 时的 PowerShell 返回值污染，已在 0.5.9 修复。不要删除已经成功创建的 `C:\Users\<用户>\AppData\Local\AutoGMX\bootstrap\python`；换用 0.5.9 后再次双击 `AutoGMX.bat`，程序会验证并复用它，继续准备完整环境。
+- **`Using private bootstrap Python: Using Cached Shard Index ...` 后提示“无法将该项识别为 cmdlet”**：这是 0.5.8 首次创建私有 Python 时的 PowerShell 返回值污染，已在 0.5.9 修复。不要删除已经成功创建的 `[local Windows user home]\AppData\Local\AutoGMX\bootstrap\python`；换用 0.5.9 后再次双击 `AutoGMX.bat`，程序会验证并复用它，继续准备完整环境。
 - **`Installation passed but the recorded AutoGMX Python environment is not runnable`**：旧版只检查历史 PASS 报告，没有重新执行科学 Python。当前版会实际导入 Tk、PySide6、NumPy/Pandas/Matplotlib 等模块，并重新检查已记录的 GROMACS 2020+；失效后只在 AutoGMX 私有范围修复或重建。进度、耗时和检查结果实时显示，并保存在 `<运行环境目录>\install\install-progress.json`。
 - **`传入的数组无效，应为“,”`，后面跟乱码的 WSL JSON**：这是 PowerShell 5.1 用 GBK/OEM 代码页读取 UTF-8 中文计划时吞掉 JSON 双引号。0.5.10 的 `plan` 机器输出无条件采用 ASCII `\uXXXX` 转义，并恢复普通双击直接打开全程可视化安装器。无需删除已下载的 Python、WSL 或 GROMACS，直接换包重试。
 - **WSL 主界面中文都是方框**：WSLg/Linux 缺少中文字体。0.5.11 会加载 `/mnt/c/Windows/Fonts` 中已安装的中文字体，并把 `font-ttf-noto-cjk=2.004` 纳入 Linux 环境作为后备；GUI 探针会验证真实中文字形。
@@ -382,7 +381,7 @@ python md_workflow.py resume --config md_project/config/project.yaml
 可视化安装器的主要计算环境页直接显示`GROMACS 新安装位置`并预填安全的本机目录；点击`浏览…`可改到其他磁盘。复用已有 GROMACS 时不会移动已有程序。管理员 UAC 重启后仍保留该位置、版本和 CPU/CUDA 选择。命令行等价用法为：
 
 ```powershell
-python install.py install --mode auto --prefix "D:\AutoGMX-runtime" --gromacs-prefix "D:\GROMACS-AutoGMX" --yes
+python install.py install --mode auto --prefix "[local Windows drive]\AutoGMX-runtime" --gromacs-prefix "[local Windows drive]\GROMACS-AutoGMX" --yes
 ```
 
 - **WSL 模式**：自动将 Windows 路径转换为所选 WSL 发行版内的路径。

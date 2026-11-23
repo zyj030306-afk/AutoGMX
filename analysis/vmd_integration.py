@@ -102,6 +102,14 @@ def detect_protein_chain_count(topology: Path) -> ProteinChainDetection:
             str(Path(topology).expanduser().resolve()),
             topology_format="TPR",
         )
+    except Exception as exc:  # noqa: BLE001 - advisory detection must be nonfatal
+        return ProteinChainDetection(None, "unavailable", str(exc))
+    return protein_chains_from_universe(universe)
+
+
+def protein_chains_from_universe(universe) -> ProteinChainDetection:
+    """Compute the chain display default from an already-open topology."""
+    try:
         protein = universe.select_atoms("protein")
         if len(protein) == 0:
             return ProteinChainDetection(0, "protein_segments")

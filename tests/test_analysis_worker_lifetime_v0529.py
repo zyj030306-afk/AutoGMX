@@ -21,7 +21,7 @@ def test_analysis_worker_has_start_handshake_and_watchdog() -> None:
     assert "started = Signal()" in GUI_SOURCE
     assert "self.started.emit()" in GUI_SOURCE
     assert "worker.started.connect(self._on_analysis_worker_started)" in GUI_SOURCE
-    assert "QTimer.singleShot(5000, self._verify_analysis_worker_started)" in GUI_SOURCE
+    assert "QTimer.singleShot(5000, self, lambda: self._verify_analysis_worker_started(thread))" in GUI_SOURCE
     assert "分析工作线程在 5 秒内没有启动" in GUI_SOURCE
 
 

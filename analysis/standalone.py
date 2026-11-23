@@ -1992,6 +1992,12 @@ def _default_standalone_runner(output_dir: Path) -> CommandRunner:
     return CommandRunner(Path(output_dir) / "logs", resume=True)
 
 
+def _write_analysis_sampling(path: Path, sampling: dict[str, Any]) -> None:
+    """Publish a sampling phase without truncating the previous record."""
+    payload = json.dumps(sampling, indent=2, ensure_ascii=False).encode("utf-8")
+    atomic_write_bytes(path, payload)
+
+
 @with_strong_file_identity_scope
 def run_standalone_analysis(
     inputs: AnalysisInputs,
@@ -2251,10 +2257,7 @@ def run_standalone_analysis(
     }
     sampling_warnings: list[str] = []
     sampling_path = output_dir / "analysis_sampling.json"
-    sampling_path.write_text(
-        json.dumps(sampling, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    _write_analysis_sampling(sampling_path, sampling)
     if sampling.get("warning"):
         note(str(sampling["warning"]))
     elif int(sampling.get("frame_stride", 1)) > 1:
@@ -2428,10 +2431,7 @@ def run_standalone_analysis(
         **metric_definitions,
     })
     plan_path = output_dir / "analysis_plan.json"
-    sampling_path.write_text(
-        json.dumps(sampling, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    _write_analysis_sampling(sampling_path, sampling)
     if heavy_sampling.get("shared"):
         note(
             "重型分析共享采样轨迹：PCA、聚类和 DCCM 预计使用 "
@@ -2539,7 +2539,7 @@ def run_standalone_analysis(
             task["capability_status"] = blocked_selection[name]["status"]
             task["capability_reason"] = blocked_selection[name]["reason"]
     plan_path = output_dir / "analysis_plan.json"
-    sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_analysis_sampling(sampling_path, sampling)
     if blocked_selection:
         note("轨迹能力门控：" + "、".join(
             f"{name}({item['reason']})" for name, item in blocked_selection.items()
@@ -3019,8 +3019,9 @@ def run_standalone_analysis(
         trajectory_roles=processed.get("trajectory_roles") or {},
         heavy_sampling=sampling.get("heavy_analyses") or {},
     )
-    from .animation import record_animation_outcome
-    record_animation_outcome(standard, animation, provenance)
+    if "trajectory_animation" in chosen and "trajectory_animation" in realized_selection:
+        from .animation import record_animation_outcome
+        record_animation_outcome(standard, animation, provenance)
     draft = adapt_current_analysis(
         output_dir, chosen, standard=standard, figure_records=figure_records,
         basins=basins, provenance=provenance, report_evidence=report_evidence,

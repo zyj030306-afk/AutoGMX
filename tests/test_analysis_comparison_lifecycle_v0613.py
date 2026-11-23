@@ -243,6 +243,7 @@ def test_main_window_close_suppresses_comparison_retry_and_releases_active_work(
     def close(page):
         # Execute the real closeEvent without constructing unrelated application pages.
         window = SimpleNamespace(
+            prepared_md_page=None,
             analysis_page=page, console_page=SimpleNamespace(has_active_work=lambda: False),
             project_page=SimpleNamespace(
                 _restart_id=None, has_active_workflow=lambda: False,

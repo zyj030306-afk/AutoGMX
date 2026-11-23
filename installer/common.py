@@ -25,6 +25,18 @@ class InstallerError(RuntimeError):
     """Expected, user-facing installer failure."""
 
 
+def replace_with_windows_retry(source: str | os.PathLike[str], target: str | os.PathLike[str]) -> None:
+    """Replace a file or directory, retrying brief Windows access denials."""
+    for attempt in range(5):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                raise
+            time.sleep(0.025 * 2**attempt)
+
+
 class AnalysisEnvironmentCancelled(InstallerError):
     exit_code = 130
 

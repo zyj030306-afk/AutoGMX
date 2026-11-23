@@ -41,12 +41,6 @@ def _python_probe_code(policy: dict[str, Any]) -> str:
         for name, item in policy["python_modules"].items()
     }
     payload = json.dumps(modules, ensure_ascii=True, sort_keys=True)
-    # The multi-statement body (loops + try/except) is embedded in a single
-    # exec() string using ESCAPED newlines, so the whole ``python -c`` argument
-    # stays on ONE physical line. `micromamba run` re-launches the target through
-    # a Windows shell layer that splits on real newlines; a real newline here
-    # made cmd's `for` builtin fail with "module was unexpected at this time.",
-    # marking every package as missing. A single-line payload cannot be split.
     body = (
         "for module,package in specs.items():\n"
         " try:\n"
@@ -75,31 +69,30 @@ def _probe_python_stack(
     manager: EnvironmentManager,
     policy: dict[str, Any],
     *,
-    micromamba: str | Path | None = None,
     cancel_file: Path | None = None,
 ) -> dict[str, Any]:
-    result = manager.run_in_environment(
-        ["python", "-c", _python_probe_code(policy)],
+    result = manager.run_environment_python(
+        ["-c", _python_probe_code(policy)],
         timeout=180,
-        bootstrap=micromamba is None,
-        micromamba=micromamba,
         cancel_file=cancel_file,
     )
-    for line in reversed(result.stdout.splitlines()):
-        if line.startswith(PROBE_MARKER):
+    if result.ok:
+        for line in reversed(result.stdout.splitlines()):
+            if not line.startswith(PROBE_MARKER):
+                continue
             try:
-                return json.loads(line[len(PROBE_MARKER):])
-            except (ValueError, json.JSONDecodeError):
+                payload = json.loads(line[len(PROBE_MARKER):])
+            except ValueError:
                 break
-    detail = (result.stderr or result.stdout or "分析 Python 探针没有输出")[-1600:]
-    return {
-        "modules": {
-            name: {"ok": False, "error": detail}
-            for name in policy["python_modules"]
-        },
-        "tools": {"gmx_MMPBSA": None},
-        "probe_error": detail,
-    }
+            modules = payload.get("modules") if isinstance(payload, dict) else None
+            if (isinstance(modules, dict) and isinstance(payload.get("tools"), dict)
+                    and all(isinstance(modules.get(name), dict)
+                            and isinstance(modules[name].get("ok"), bool)
+                            for name in policy["python_modules"])):
+                return payload
+            break
+    detail = (result.stderr or result.stdout).strip()[-1600:] or "分析 Python 探针没有返回有效结果"
+    return {"modules": {}, "tools": {}, "probe_error": detail}
 
 
 def _gromacs_analysis_ready(
@@ -130,7 +123,8 @@ def probe_analysis_environment(
     """Return import and real ``gmx help`` capability evidence without mutation."""
     policy = load_analysis_policy(manager.project_root / "config" / "analysis_environment.json")
     AnalysisEnvironmentCancelled.check(cancel_file)
-    python = _probe_python_stack(manager, policy, micromamba=micromamba, cancel_file=cancel_file)
+    python = _probe_python_stack(manager, policy, cancel_file=cancel_file)
+    probe_error = python.get("probe_error")
     modules: dict[str, Any] = {}
     missing_python: list[str] = []
     for name, definition in policy["python_modules"].items():
@@ -143,7 +137,7 @@ def probe_analysis_environment(
             "required": required,
         }
         modules[name] = item
-        if required and not item.get("ok"):
+        if required and item.get("ok") is False:
             missing_python.append(str(name))
 
     def run_probe(*args, **kwargs):
@@ -157,17 +151,19 @@ def probe_analysis_environment(
         str(name): bool(capabilities.get("commands", {}).get(str(name), False))
         for name in policy.get("gromacs_optional_commands", [])
     }
-    core_ready = not missing_python and gromacs_ready
+    python_ready = not probe_error and not missing_python
+    if probe_error:
+        python_detail = "Python 探针执行失败：" + probe_error
+    elif missing_python:
+        python_detail = "缺失或无法导入：" + ", ".join(missing_python)
+    else:
+        python_detail = (
+            "NumPy、SciPy、Pandas、Matplotlib、Seaborn、Plotly、Pillow、"
+            "Jinja2、Markdown、MDAnalysis、ImageIO 与私有 FFmpeg 均已真实验证"
+        )
+    core_ready = python_ready and gromacs_ready
     checks = [
-        CheckResult(
-            "分析 Python/绘图环境",
-            not missing_python,
-            (
-                "NumPy、SciPy、Pandas、Matplotlib、Seaborn、Plotly、Pillow、"
-                "Jinja2、Markdown、MDAnalysis、ImageIO 与私有 FFmpeg 均已真实验证"
-                if not missing_python else "缺失或无法导入：" + ", ".join(missing_python)
-            ),
-        ),
+        CheckResult("分析 Python/绘图环境", python_ready, python_detail),
         CheckResult(
             "GROMACS 轨迹分析命令",
             gromacs_ready,
@@ -191,7 +187,8 @@ def probe_analysis_environment(
         "schema_version": 1,
         "checked_utc": datetime.now(timezone.utc).isoformat(),
         "core_ready": core_ready,
-        "python_ready": not missing_python,
+        "python_ready": python_ready,
+        "python_probe_error": probe_error,
         "gromacs_ready": gromacs_ready,
         "environment_prefix": str(manager.env_prefix),
         "gromacs_command": str(gromacs_command or ""),
@@ -244,13 +241,13 @@ def ensure_analysis_environment(
     manager: EnvironmentManager,
     gromacs_command: str | Path | None,
     *,
-    repair: bool = True,
+    repair: bool = False,
     micromamba: str | Path | None = None,
     runner: Runner = run_command,
     progress: Callable[[int, str, str], None] | None = None,
     cancel_file: Path | None = None,
 ) -> tuple[dict[str, Any], list[CheckResult]]:
-    """Automatically install missing core analysis packages, then re-probe."""
+    """Check core analysis packages, and install selected packages when repair is requested."""
     def report(percent: int, stage: str, detail: str = "") -> None:
         AnalysisEnvironmentCancelled.check(cancel_file)
         if progress is not None:
@@ -299,7 +296,7 @@ def ensure_analysis_environment(
         payload = probe_analysis_environment(
             manager, gromacs_command, micromamba=micromamba, runner=runner, cancel_file=cancel_file,
         )
-    elif repair:
+    elif repair and not payload.get("python_probe_error"):
         report(82, "复检分析环境", "所需 Python 组件已存在，正在确认完整性")
     else:
         report(82, "整理检测结果", "只读检测完成")

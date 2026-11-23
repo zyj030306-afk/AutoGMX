@@ -227,6 +227,12 @@ function Get-AutoGMXBootstrapPython {
         return $python
     }
 
+    Write-Host "A private Python environment is required for the installer." -ForegroundColor Yellow
+    Write-Host "Setup may download Micromamba from GitHub and Python/Tcl/Tk from conda-forge."
+    Write-Host "Installation directory: $environmentRoot"
+    if ((Read-Host "Allow download and installation? [y/N]") -notmatch '^(y|yes)$') {
+        return $null
+    }
     New-Item -ItemType Directory -Force -Path $bootstrapRoot | Out-Null
     try {
         Write-AutoGMXJson $record ([ordered]@{
@@ -415,6 +421,10 @@ try {
             $bootstrapResults = @(Get-AutoGMXBootstrapPython)
             $Python = [string]($bootstrapResults | Select-Object -Last 1)
         }
+    }
+    if (-not $Python) {
+        Write-Host "AutoGMX setup was skipped."
+        exit 0
     }
     if (-not (Test-AutoGMXPython $Python $true)) {
         throw "The selected private bootstrap Python path is invalid: $Python"

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .common import replace_with_windows_retry
 
 PROGRESS_MARKER = "@@AUTOGMX_PROGRESS@@"
 
@@ -74,16 +74,7 @@ class InstallProgress:
         try:
             with staged:
                 json.dump(payload, staged, indent=2, ensure_ascii=False)
-            for attempt in range(5):
-                try:
-                    os.replace(staged.name, self.path)
-                    break
-                except PermissionError as exc:
-                    # A Windows reader can briefly deny replacement. Reuse this
-                    # writer's closed file and surface a persistent denial.
-                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
-                        raise
-                    time.sleep(0.025 * 2**attempt)
+            replace_with_windows_retry(staged.name, self.path)
         finally:
             Path(staged.name).unlink(missing_ok=True)
         line = PROGRESS_MARKER + " " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

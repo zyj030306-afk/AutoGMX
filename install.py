@@ -1077,6 +1077,13 @@ def command_analysis_environment(args: argparse.Namespace) -> int:
     progress = InstallProgress(prefix, action="analysis-environment")
     cancel_file = getattr(args, "cancel_file", None)
     try:
+        if getattr(args, "own_windows_process_tree", False):
+            from installer.windows_job import bind_windows_analysis_process_tree
+
+            try:
+                bind_windows_analysis_process_tree()
+            except OSError as exc:
+                raise InstallerError(f"无法为分析环境任务建立 Windows 进程隔离：{exc}") from exc
         AnalysisEnvironmentCancelled.check(cancel_file)
         progress.update(3, "读取 AutoGMX 安装记录", str(prefix))
         config_path = prefix / "install" / "installation.json"
@@ -1437,15 +1444,17 @@ def build_parser() -> argparse.ArgumentParser:
     progress.add_argument("--prefix", default=str(DEFAULT_PREFIX))
     analysis_environment = sub.add_parser(
         "analysis-environment",
-        help="检查或自动修复绘图、统计、报告、轨迹读取及 GROMACS 分析环境",
+        help="检查绘图、统计、报告、轨迹读取及 GROMACS 分析环境；可显式请求修复",
     )
     analysis_environment.add_argument("--prefix", default=str(DEFAULT_PREFIX))
     analysis_environment.add_argument("--proxy")
     analysis_environment.add_argument("--cancel-file", type=Path,
                                       help="出现此文件时，在当前步骤安全结束后停止")
+    analysis_environment.add_argument("--own-windows-process-tree", action="store_true",
+                                      help=argparse.SUPPRESS)
     analysis_environment.add_argument(
         "--repair", action="store_true",
-        help="自动下载缺失的核心分析包到 AutoGMX 私有环境",
+        help="联网下载缺失的核心分析包到 AutoGMX 私有环境",
     )
     gmx_command = sub.add_parser(
         "configure-gmx-command", help="为已有 WSL 安装创建/修复 Windows PowerShell gmx 命令",

@@ -11,7 +11,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="autogmx", description="AutoGMX GROMACS MD Studio")
     parser.add_argument(
         "command", nargs="?", default="gui",
-        choices=["gui", "install", "installer", "workflow", "verify", "analyze", "console"],
+        choices=["gui", "install", "installer", "workflow", "verify", "analyze", "console", "prepared-md"],
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(args)
@@ -21,6 +21,9 @@ def main(argv: list[str] | None = None) -> int:
     if parsed.command == "gui":
         from .main import main as gui_main
         return gui_main(parsed.arguments)
+    if parsed.command == "prepared-md":
+        from workflow.prepared_md import main as prepared_md_main
+        return prepared_md_main(parsed.arguments)
     if parsed.command == "analyze":
         # Standalone trajectory analysis shares the GUI backend.
         from analysis.standalone import main as analyze_main

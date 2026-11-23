@@ -280,7 +280,7 @@ flowchart TD
 安装时进度条会从系统检测、方案选择、私有科学环境、GROMACS 版本/`mdrun`、Python/GUI 一直显示到报告写入；勾选自动配体环境时还会显示 WSL 配体环境阶段。右侧同时显示已用时间。每个检查项会在实时日志中标记“检查通过”或“检查失败”。关闭后仍可查看 `<运行环境目录>\install\install-progress.json`，或运行：
 
 ```powershell
-py install.py progress --prefix "C:\Users\<用户>\AppData\Local\AutoGMX\runtime"
+py install.py progress --prefix "[local Windows user home]\AppData\Local\AutoGMX\runtime"
 ```
 
 ## 3. Windows 可视化安装
@@ -290,7 +290,7 @@ py install.py progress --prefix "C:\Users\<用户>\AppData\Local\AutoGMX\runtime
 1. 解压发布压缩包，保持其中的文件完整；不要直接在压缩包预览窗口内运行。
 2. 默认双击 `AutoGMX.bat`。它会自动校验内置 Micromamba、建立私有 Python 3.12 环境并发现已有 GROMACS；WSL2 配体环境默认不强制安装，只有勾选对应可选项时才配置。
 3. 只有要改变安装位置、代理、安装模式、手工指定 `gmx.exe` 或使用“已有环境只检查”时，才双击 `Start-AutoGMX-Installer.bat` 打开显式图形向导。
-4. 在向导的“选择 AutoGMX 安装位置”窗口中输入或浏览选择专用目录，例如 `F:\AutoGMX`，然后点击“下一步：安装设置”。不要直接选择磁盘根目录；较短路径更适合科学软件包。
+4. 在向导的“选择 AutoGMX 安装位置”窗口中输入或浏览选择专用目录，例如 `[local Windows drive]\AutoGMX`，然后点击“下一步：安装设置”。不要直接选择磁盘根目录；较短路径更适合科学软件包。
 5. 所选“AutoGMX 安装位置”保存私有 Python、安装记录、日志和环境；源码文件仍位于解压目录。安装器会记住该位置，较大的包缓存按安全的短路径策略管理。
 6. 如果使用未签名 EXE 且 SmartScreen 显示“未知发布者”，先核对 SHA256，再选择“更多信息 → 仍要运行”；不要关闭杀毒软件绕过检查。
 
@@ -334,7 +334,7 @@ py install.py progress --prefix "C:\Users\<用户>\AppData\Local\AutoGMX\runtime
 
 其他选项：
 
-- `AutoGMX 安装位置`：保存私有 Python、安装报告、日志和运行环境；拒绝磁盘根目录、用户主目录及其上级目录，建议使用 `F:\AutoGMX` 这类短而独立的位置。
+- `AutoGMX 安装位置`：保存私有 Python、安装报告、日志和运行环境；拒绝磁盘根目录、用户主目录及其上级目录，建议使用 `[local Windows drive]\AutoGMX` 这类短而独立的位置。
 - `GROMACS 新安装位置`：位于主要计算环境页，默认已填写 `<runtime>\gromacs-windows`；点击`浏览…`可以改到其他本机磁盘。复用已有 GROMACS 时不会移动已有程序。
 - `路径、网络与验证`：HTTPS 代理、离线包、全盘扫描、10 ps 烟雾测试、自动启动和管理员许可集中在该页签，不再使用“高级选项”折叠框。
 - `只检查已有环境`：用于复用此前安装。先选择原来的 AutoGMX 位置，再点此按钮；程序只检查现有 Micromamba、Python/PySide6、真实主窗口和 GROMACS，不创建环境、不下载包。检查通过后可直接点击“下一步”。
@@ -366,7 +366,7 @@ py install.py progress --prefix "C:\Users\<用户>\AppData\Local\AutoGMX\runtime
 
 如果启动时弹出黑色 `wsl.exe` 窗口并显示 `Could not find the Qt platform plugin "wayland"`，0.5.11 会用 Windows 无控制台标志后台运行 WSL，并在 WSLg 同时提供 X11 时强制选择 PySide6 已带的 `xcb` 插件。正常情况下只显示 AutoGMX 主界面，不再保留黑色终端框。
 
-如果 AutoGMX 主界面已经打开，但配体参数化、环境扫描或正式工作流期间仍出现标题为 `C:\Windows\system32\wsl.EXE` 的空白黑框，请使用 0.5.18 或更高版本。运行期 WSL、路径转换和工具探测都已改为后台无窗口执行，输出仍显示在 AutoGMX 日志中。只有主动点击“打开 WSL 终端”时才会显示终端窗口。
+如果 AutoGMX 主界面已经打开，但配体参数化、环境扫描或正式工作流期间仍出现标题为 `[local Windows drive]\Windows\system32\wsl.EXE` 的空白黑框，请使用 0.5.18 或更高版本。运行期 WSL、路径转换和工具探测都已改为后台无窗口执行，输出仍显示在 AutoGMX 日志中。只有主动点击“打开 WSL 终端”时才会显示终端窗口。
 
 如果 0.5.13 显示“界面进程退出（代码 2）”，且 `gui.log` 中包含 `NameError: name 'runtime_status' is not defined`，请直接换用 0.5.14 或更高版本。只需解压新源码并双击其中的 `AutoGMX.bat`；原有 GROMACS、运行环境和安装位置会被扫描复用，不要卸载 GROMACS，也不要删除已完成的私有环境。
 
@@ -428,7 +428,7 @@ python md_workflow.py benchmark --config <项目>\config\project.yaml --steps 50
 命令行等价操作：
 
 ```powershell
-python install.py remove-old-environment --prefix C:\Users\<用户名>\AppData\Local\AutoGMX\runtime --yes
+python install.py remove-old-environment --prefix [local Windows user home]\AppData\Local\AutoGMX\runtime --yes
 ```
 
 旧的单用途命令仍只清理 AutoGMX 私有环境。多环境命令先运行 `python install.py list-conda-environments --prefix <runtime>` 取得 `environment_id`，再运行 `python install.py remove-conda-environment --prefix <runtime> --environment-id <ID> --yes`。外部环境须加 `--allow-external`；整个 base 还须加 `--allow-base`。扫描报告与卸载报告分别保存在 `<runtime>\logs\conda-environment-candidates.json` 和 `<runtime>\logs\selected-environment-removal.json`。若提示安装器正在使用待删 Python，请关闭旧程序，必须从新包的 `AutoGMX.bat` 进入安装器后再操作。
@@ -444,17 +444,26 @@ python install.py remove-old-environment --prefix C:\Users\<用户名>\AppData\L
 命令行等价操作：
 
 ```powershell
-python install.py remove-gromacs --prefix C:\Users\<用户名>\AppData\Local\AutoGMX\runtime --yes
+python install.py remove-gromacs --prefix [local Windows user home]\AppData\Local\AutoGMX\runtime --yes
 ```
 
 ## 4. 导入对接产物并识别组分
 
+### 使用 AutoDock Vina 对接
+
+1. 打开「分子对接」，拖入已清理的刚性蛋白受体（PDB 或 PDBQT）和一个有 3D 坐标的小分子配体（SDF、MOL2 或 PDBQT）。先检查受体保留的水、辅因子和金属，以及配体的立体化学与质子化状态。
+2. 在「Vina 程序」选择本机的 Vina 1.2+ 可执行文件。PDBQT 直接进入对接。PDB、SDF 和 MOL2 由选中的 Meeko 或 Open Babel 准备。Meeko 的配体输入需包含显式氢。高级参数中可指定对应的 Python 或 Open Babel 程序路径。
+3. 以 Å 为单位填写盒中心和三轴边长，也可以导入 Vina 盒配置、按同坐标系的参考配体估算，或用留边覆盖整个受体。
+4. 选择搜索精度或自定义搜索强度，设置保留构象数。高级参数提供 Vina/Vinardo、能量窗口、构象最小 RMSD、网格间距、线程数和随机种子。
+5. 点击「开始对接」。结果目录包含 `poses.pdbqt`、`best_pose.pdbqt`、`scores.csv`、`box.txt`、`docking.json` 和运行日志。表中的分数是所选评分函数的预测结果。
+
+图形界面调用已安装的工具。[AutoDock Vina 官方发行页](https://github.com/forlilab/AutoDock-Vina/releases) · [Meeko 配体准备](https://meeko.readthedocs.io/en/develop/lig_prep_basic.html)
+
 ### 第 1 步：选择结构文件
 
-1. 在 `对接复合物` 一行点击 `选择文件…`。
-2. 选择 PDB、GRO、MOL2 或 SDF 文件。
-3. 选择完成后软件会立即开始组分识别；需要重新识别时也可点击 `识别受体和可选 Ligand`。
-4. 在 `项目输出目录` 点击 `选择目录…`，选择一个父目录。程序会在其中建立 `md_project`。
+1. 将一个 PDB、GRO、MOL2 或 SDF 文件拖入 `输入结构`，也可点击 `选择文件…` 浏览。
+2. 软件会立即识别组分。需要重新识别时，点击 `识别组分`。
+3. 在 `项目输出目录` 点击 `选择目录…`，选择一个父目录。程序会在其中建立 `md_project`。
 
 为保护已有结果，输出目录应为空。不要直接选择之前项目中已经包含轨迹和分析数据的目录。
 
@@ -739,8 +748,9 @@ python install.py remove-gromacs --prefix C:\Users\<用户名>\AppData\Local\Aut
 
 ### 独立分析与论文级图文报告
 
-1. 打开主界面的 `分析模块`。页面顶部“分析软件与环境”会自动真实导入 NumPy、SciPy、Pandas、Matplotlib、Seaborn、Plotly、Pillow、MDAnalysis、ImageIO，并检查 ImageIO 附带的私有 FFmpeg 可执行文件及所选 GROMACS 的分析子命令。若任何核心包或动画编码器缺失，页面会自动下载到 AutoGMX 私有环境、显示安装进度并再次验证；不会修改系统 Python。
-2. 若显示缺包，点击 `自动下载 / 修复`。即使自动检测尚未结束，这次点击也会排队并在检测后执行，不会被忽略。环境栏显示检测、下载、复检和保存状态的百分比及已耗时；失败时会在同一区域自动展开红色诊断面板，列出退出码、缺失组件、最近子进程输出、状态记录和完整日志路径。可直接复制、收起或打开完整日志。它只修改 AutoGMX 私有环境。`重新检测`只检查，不下载。
+1. 打开主界面的 `分析模块`。页面顶部「分析软件与环境」会在本地导入 Python 分析库，检查私有 FFmpeg 和 GROMACS 分析命令。打开软件、重新检测和启动分析只进行本地环境检测。
+2. 如需联网安装缺失组件，点击 `下载 / 修复…` 并在确认框选择「是」。若检测正在运行，已确认的修复会等待检测结果。环境栏会显示进度；失败时可查看或复制诊断日志。修复目标为 AutoGMX 私有环境。
+   在 Windows 上，检测或修复卡住时可在环境栏点击 `强制停止` 并确认。关闭窗口时也可选择强制停止。中断安装后先点 `重新检测` 检查本地环境。
 3. 选择这台电脑上的 `.tpr`、`.xtc/.trr/.tng`、可选 `.edr/.gro/.ndx`，或手动选择一个 MD 项目目录。软件只在该目录内最多扫描 4 层，不读取父目录、相邻项目、其他磁盘或 WSL；显式选择的文件优先于目录推荐。
 4. 选择 `基础快速分析`、`标准论文分析`、`酶催化分析`、`蛋白–配体分析`、`蛋白稳定性`或`完整结果（加速执行）`。需要动画时勾选 `整体轨迹动画 MP4`，再设置最大帧数和 FPS；帧从完整时间范围等间隔抽取，不只读取轨迹开头。
 5. 设置起止时间、`重型分析最多帧数`和`分析 CPU 线程`。默认 5000 帧只限制 PCA、聚类、DCCM 及由 PCA 派生的 FEL；设置为 0 时这些重型分析使用全部帧，通常最慢。RMSD、RMSF、SASA、氢键、距离、接触和残基距离矩阵按各自科学轨迹运行，不受这项重型上限统一抽帧。需要给外部工具使用无溶剂轨迹时才勾选 `额外导出仅复合物轨迹`，默认关闭可以少一次大型轨迹读写。CPU 线程默认使用本机逻辑处理器；RMSD、RMSF、mindist 等轨迹分析主要在 CPU 运行，任务管理器里 GPU 很低属于正常现象。重型抽帧可能漏掉短于采样间隔的瞬态事件，最终精细复核应让重型分析使用全部帧。
@@ -857,7 +867,7 @@ python -m analysis.standalone <项目目录> -o <输出目录> --mode standard_p
 可视化安装器的主要计算环境页提供`GROMACS 新安装位置`和`浏览…`按钮，并预填安全默认目录。选择其他盘符后，确认窗口与安装计划都会再次显示最终路径；UAC 重启不会丢失选择。命令行也可使用：
 
 ```powershell
-python install.py install --mode auto --prefix "D:\AutoGMX-runtime" --gromacs-prefix "D:\GROMACS-AutoGMX" --yes
+python install.py install --mode auto --prefix "[local Windows drive]\AutoGMX-runtime" --gromacs-prefix "[local Windows drive]\GROMACS-AutoGMX" --yes
 ```
 
 - **WSL 模式**：自动将 Windows 路径转换为所选 WSL 发行版内的路径。
@@ -873,8 +883,8 @@ python install.py install --mode auto --prefix "D:\AutoGMX-runtime" --gromacs-pr
 PowerShell 也可直接调用：
 
 ```powershell
-autogmx console --config "D:\my project\config\project.yaml" status
-autogmx console --config "D:\my project\config\project.yaml" resume --from md --to md
+autogmx console --config "[local Windows drive]\my project\config\project.yaml" status
+autogmx console --config "[local Windows drive]\my project\config\project.yaml" resume --from md --to md
 ```
 
 控制台不执行任意 PowerShell、管道、重定向、命令替换或多行粘贴。GUI 和 PowerShell 同时操作同一输出目录时，只有获得项目运行锁的一方可以启动写入型工作流。

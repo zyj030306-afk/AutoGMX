@@ -186,6 +186,39 @@ def build_stylesheet() -> str:
     return f"""
     QMainWindow, QDialog, QWizard {{ background-color: {p['bg']}; }}
     QLabel {{ background: transparent; }}
+    QFrame#WorkspaceNavigation {{
+        background: {p['surface_alt']};
+        border-right: 1px solid {p['border']};
+    }}
+    QWidget#WorkspaceSurface {{ background: {p['surface']}; }}
+    QLabel#NavigationBrand {{
+        font-weight: 700;
+        font-size: 16px;
+        color: {p['ink']};
+        padding: 2px 6px;
+    }}
+    QPushButton#NavigationItem {{
+        background: transparent;
+        border-color: transparent;
+        text-align: left;
+        padding: 7px 9px;
+    }}
+    QPushButton#NavigationItem:hover, QPushButton#NavigationItem:focus {{
+        border-color: {p['accent']};
+        color: {p['accent_dk']};
+    }}
+    QPushButton#NavigationItem:checked {{
+        background: {p['accent_soft']};
+        border-left: 3px solid {p['accent']};
+        color: {p['accent_dk']};
+        font-weight: 600;
+    }}
+    QLabel#PageTitle {{ font-weight: 700; font-size: 23px; color: {p['ink']}; }}
+    QToolButton#SectionDisclosure {{
+        text-align: left; border: 1px solid {p['border']}; border-radius: 6px;
+        padding: 6px 10px; background: {p['surface']}; color: {p['ink']};
+    }}
+    QToolButton#SectionDisclosure:focus {{ border-color: {p['accent']}; }}
 
     QLineEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox {{
         background-color: {p['surface']};
@@ -368,6 +401,10 @@ def build_stylesheet() -> str:
         border-bottom-color: {p['surface']};
     }}
     QTabBar::tab:hover {{ color: {p['accent_dk']}; }}
+    QTabWidget#WorkspaceTabs QTabBar::tab {{
+        padding: 7px 7px;
+        margin-right: 0;
+    }}
 
     QProgressBar {{
         border: 1px solid {p['border']};

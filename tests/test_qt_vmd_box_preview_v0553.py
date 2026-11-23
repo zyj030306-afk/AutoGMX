@@ -291,13 +291,27 @@ def test_new_project_accepts_only_legacy_preview_debris(tmp_path: Path) -> None:
     assert project_output_has_blocking_content(project)
 
 
-def test_preview_row_is_after_box_comparison_and_before_temperature() -> None:
-    root = Path(__file__).resolve().parents[1]
-    source = (root / "app" / "gui" / "main_window.py").read_text(encoding="utf-8")
-    comparison = source.index('essential_form.addRow("盒型比较", self.box_summary)')
-    preview = source.index('essential_form.addRow("VMD 盒子预览", vmd_box_buttons)')
-    temperature = source.index('essential_form.addRow("温度", self.temperature)')
-    assert comparison < preview < temperature
+def test_advanced_selection_keeps_box_preview_and_expert_editor_available() -> None:
+    app = QApplication.instance() or QApplication([])
+    page = ProjectPage()
+    page.show()
+    app.processEvents()
+    graph_tab = page.workflow_tabs.indexOf(page.workflow_graph)
+    try:
+        assert page.input.isVisible() and page.temperature.isVisible()
+        assert page.preflight_button.isVisible()
+        assert not page.ligand_settings.isVisible()
+        assert not page.vmd_box_open_button.isVisible()
+        assert not page.workflow_tabs.isTabVisible(graph_tab)
+
+        page.advanced_toggle.click()
+        assert page.box_summary.isVisible() and page.vmd_box_open_button.isVisible()
+        assert page.linux_export_button.isVisible()
+        page.workflow_mode.setCurrentIndex(page.workflow_mode.findData("expert"))
+        assert page.workflow_tabs.isTabVisible(graph_tab)
+        assert page.workflow_tabs.currentWidget() is page.workflow_graph
+    finally:
+        page.close()
 
 
 def test_project_page_applies_measured_preflight_box(

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import faulthandler
 import importlib
 import json
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 
 from installer.models import SystemProfile
@@ -14,6 +16,49 @@ from installer.planner import plan_install
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_gui_fault_log_survives_the_next_clean_launch(tmp_path, monkeypatch):
+    from app import main as gui
+
+    monkeypatch.setenv("AUTOGMX_RUNTIME_PREFIX", str(tmp_path))
+    enable = faulthandler.enable
+    opened_logs = []
+
+    def track_enable(*, file):
+        enable(file=file)
+        if file is not sys.stderr:
+            opened_logs.append(file)
+
+    monkeypatch.setattr(faulthandler, "enable", track_enable)
+    with gui._capture_gui_faults():
+        log = opened_logs[-1]
+        assert faulthandler.is_enabled()
+        faulthandler.dump_traceback(file=log)
+    previous = Path(log.name)
+    assert log.closed
+    evidence = previous.read_bytes()
+    assert b"test_gui_fault_log_survives_the_next_clean_launch" in evidence
+
+    with gui._capture_gui_faults():
+        clean_log = Path(opened_logs[-1].name)
+        assert clean_log != previous
+    assert not clean_log.exists()
+    assert previous.read_bytes() == evidence
+
+
+def test_windowless_gui_startup_error_keeps_traceback(tmp_path, monkeypatch):
+    from app import main as gui
+
+    monkeypatch.setenv("AUTOGMX_RUNTIME_PREFIX", str(tmp_path))
+    monkeypatch.setattr(gui, "_capture_gui_faults", nullcontext)
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", None)
+    monkeypatch.setattr(sys, "stderr", None)
+
+    assert gui.main() == 2
+    text = gui.error_log_path().read_text(encoding="utf-8")
+    assert "ModuleNotFoundError" in text
+    assert "PySide6.QtWidgets" in text
 
 
 class _QtDummy:
@@ -29,10 +74,17 @@ class _QtDummy:
         return _QtDummy()
 
 
+class _QtProcess(_QtDummy):
+    ExitStatus = int
+    ProcessError = int
+
+
 class _QtModule(types.ModuleType):
     def __getattr__(self, name: str):
         if name == "Qt":
             return _QtDummy()
+        if name == "QProcess":
+            return _QtProcess
         if name == "Signal":
             return lambda *_args, **_kwargs: _QtDummy()
         if name == "Slot":
@@ -130,6 +182,13 @@ def test_gui_exposes_resource_limits_and_actual_usage() -> None:
 
 def test_home_page_builds_with_and_without_install_record(monkeypatch, tmp_path: Path) -> None:
     """Execute `_home()` for both machines without needing a display server."""
+    package = importlib.import_module("app.gui")
+    prefix = f"{package.__name__}."
+    original_modules = {name: module for name, module in sys.modules.items() if name.startswith(prefix)}
+    original_attributes = {
+        name: module for name, module in vars(package).items()
+        if isinstance(module, types.ModuleType) and module.__name__.startswith(prefix)
+    }
     pyside = _QtModule("PySide6")
     pyside.__path__ = []
     monkeypatch.setitem(sys.modules, "PySide6", pyside)
@@ -138,8 +197,8 @@ def test_home_page_builds_with_and_without_install_record(monkeypatch, tmp_path:
 
     sys.modules.pop("app.gui.main_window", None)
     sys.modules.pop("app.gui.install_wizard", None)
-    module = importlib.import_module("app.gui.main_window")
     try:
+        module = importlib.import_module("app.gui.main_window")
         # Computer A: no GROMACS/environment has been installed yet.
         module.RUNTIME_PREFIX = tmp_path / "missing-runtime"
         assert "尚无可读取的安装记录" in module._installed_gromacs_summary()
@@ -159,8 +218,14 @@ def test_home_page_builds_with_and_without_install_record(monkeypatch, tmp_path:
         assert "2025.1" in summary and "CUDA" in summary
         module.MainWindow._home(_QtDummy())
     finally:
-        sys.modules.pop("app.gui.main_window", None)
-        sys.modules.pop("app.gui.install_wizard", None)
+        for name in tuple(sys.modules):
+            if name.startswith(prefix) and name not in original_modules:
+                sys.modules.pop(name)
+        sys.modules.update(original_modules)
+        for name, module in tuple(vars(package).items()):
+            if isinstance(module, types.ModuleType) and module.__name__.startswith(prefix):
+                delattr(package, name)
+        vars(package).update(original_attributes)
 
 
 def test_auto_mode_reuses_supported_gromacs_on_preinstalled_computer() -> None:

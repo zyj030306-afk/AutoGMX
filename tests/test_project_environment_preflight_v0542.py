@@ -209,6 +209,18 @@ def test_user_declining_environment_install_restores_actions(
     app.processEvents()
 
 
+def test_verified_wsl_environment_matches_default_home_relative_conda(tmp_path, monkeypatch):
+    cached = SimpleNamespace(
+        ok=True, distribution="Ubuntu", conda_root="/home/test/miniforge3",
+        resolved_home="/home/test", conda_environment="autogmx-ligand",
+    )
+    monkeypatch.setattr(gui, "recent_wsl_ligand_environment", lambda _prefix: cached)
+    setup = {"distribution": "Ubuntu", "conda_root": "~/miniforge3",
+             "conda_environment": "autogmx-ligand"}
+    assert ProjectPage._verified_wsl_environment({"wsl": setup}) is cached
+    assert ProjectPage._verified_wsl_environment({"wsl": {**setup, "conda_root": "~/other"}}) is None
+
+
 def test_failed_to_start_is_visible_and_restores_actions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

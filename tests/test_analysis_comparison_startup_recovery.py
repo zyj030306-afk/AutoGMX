@@ -76,7 +76,8 @@ def context(tmp_path, monkeypatch):
     monkeypatch.setattr(gui.QTimer, "singleShot", lambda _ms, cb: callbacks.append(cb))
     monkeypatch.setattr(gui, "restore_comparison_request",
                         lambda *_a, **_k: SimpleNamespace(state="runnable", message=""))
-    page = gui.AnalysisPage()
+    monkeypatch.setattr(gui.AnalysisPage, "_start_vmd_probe", lambda *_a, **_k: None)
+    page = gui.AnalysisPage(start_background_checks=False)
     callbacks.clear()
     root = tmp_path / "comparison"
     root.mkdir()
@@ -248,6 +249,7 @@ def test_native_start_then_raise_retains_until_exit(context, monkeypatch, kind, 
         warnings = []
         monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: warnings.append(a))
         window = SimpleNamespace(
+            prepared_md_page=None,
             analysis_page=page, console_page=SimpleNamespace(has_active_work=lambda: False),
             project_page=SimpleNamespace(_restart_id=None, has_active_workflow=lambda: False,
                                          has_active_runtime_task=lambda: False),

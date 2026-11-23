@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from analysis.vmd_integration import ProteinChainDetection
+from test_analysis_single_startup_ownership import wait_until
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,19 @@ def test_multimer_checkbox_has_safe_default_and_exact_explanation(analysis_page)
     assert analysis_page.vmd_multimer_status.text() == "尚未检测蛋白链数量。"
 
 
+def _detect_chains(page, monkeypatch, topology, detection):
+    from PySide6.QtWidgets import QApplication
+    from app.gui.analysis_input_reader import TopologyDiscoveryRead, topology_version
+
+    page._inputs = SimpleNamespace(topology=topology, trajectory=None)
+    monkeypatch.setattr(
+        "app.gui.main_window.read_topology_discovery",
+        lambda path, *_: TopologyDiscoveryRead(path, topology_version(path), detection, None, None),
+    )
+    page._refresh_multimer_detection()
+    wait_until(QApplication.instance(), lambda: not page._topology_reader.busy)
+
+
 def test_two_detected_chains_default_on_and_allow_manual_cancel(
     analysis_page,
     monkeypatch: pytest.MonkeyPatch,
@@ -88,13 +102,7 @@ def test_two_detected_chains_default_on_and_allow_manual_cancel(
 ) -> None:
     topology = tmp_path / "md.tpr"
     topology.write_bytes(b"tpr")
-    analysis_page._inputs = SimpleNamespace(topology=topology)
-    monkeypatch.setattr(
-        "analysis.vmd_integration.detect_protein_chain_count",
-        lambda _path: ProteinChainDetection(2, "protein_segments"),
-    )
-
-    analysis_page._refresh_multimer_detection()
+    _detect_chains(analysis_page, monkeypatch, topology, ProteinChainDetection(2, "protein_segments"))
 
     assert analysis_page.vmd_multimer_mode.isChecked() is True
     assert "检测到 2 条蛋白链" in analysis_page.vmd_multimer_status.text()
@@ -121,13 +129,7 @@ def test_single_or_unknown_chain_defaults_off(
 ) -> None:
     topology = tmp_path / "md.tpr"
     topology.write_bytes(b"tpr")
-    analysis_page._inputs = SimpleNamespace(topology=topology)
-    monkeypatch.setattr(
-        "analysis.vmd_integration.detect_protein_chain_count",
-        lambda _path: detection,
-    )
-
-    analysis_page._refresh_multimer_detection()
+    _detect_chains(analysis_page, monkeypatch, topology, detection)
 
     assert analysis_page.vmd_multimer_mode.isChecked() is False
     assert analysis_page.vmd_multimer_status.text() == expected_text

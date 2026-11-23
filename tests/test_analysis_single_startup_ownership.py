@@ -135,6 +135,7 @@ def barriers():
 def assert_close_refused(page, monkeypatch):
     messages = []
     window = SimpleNamespace(
+        prepared_md_page=None,
         project_page=SimpleNamespace(has_active_runtime_task=lambda: False,
                                      _restart_id=None, has_active_workflow=lambda: False),
         analysis_page=page, console_page=SimpleNamespace(has_active_work=lambda: False),

@@ -34,6 +34,10 @@ _NONSCIENTIFIC_KEYS = {
     "status",
     "buffer_parameterization_report",
     "schema_version",
+    # Recovery compares the requested scientific identity and actual topology
+    # files. This provenance digest also depends on transient staging paths
+    # and raw GROMACS comments, which change on an equivalent rebuild.
+    "artifact_scientific_identity",
     # Runtime identity and timing are evidence about one execution, not about
     # the installed molecular system.
     "run_id",
@@ -101,8 +105,8 @@ def _validated_dependencies(value: Mapping[str, Any]) -> None:
 
 def _validate_topology_shape(value: Mapping[str, Any]) -> None:
     _validated_dependencies(value)
-    if "solution_topology" in value and not isinstance(value["solution_topology"], Mapping):
-        raise ValueError("solution_topology must be a mapping")
+    if value.get("solution_topology") is not None and not isinstance(value["solution_topology"], Mapping):
+        raise ValueError("solution_topology must be a mapping or null")
     for key in ("solution_topologies", "buffer_topologies", "ligands"):
         if key not in value:
             continue

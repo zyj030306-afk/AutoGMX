@@ -10,6 +10,7 @@ import pytest
 from workflow.checkpoint import CheckpointStore
 from workflow.components import Component
 from workflow.errors import ValidationError
+from workflow.gaussian import run_gaussian
 from workflow.gaussian_substrate import read_verified_gaussian_preparation
 from workflow.quantum import run_qm_single_point, run_substrate_qm
 from workflow.reporting import generate_report
@@ -130,6 +131,20 @@ def test_gaussian_substrate_job_captures_verifiable_conditions(tmp_path, mode):
     artifact.write_text(content + "\n", encoding="ascii")
     assert read_verified_gaussian_preparation(tmp_path, config) is None
     artifact.write_text(content, encoding="ascii")
+    summary_path = artifact.parent.parent / "qm_summary.json"
+    summary_path.write_text('{"status":', encoding="utf-8")
+    report, _ = generate_report(tmp_path, config)
+    assert "Gaussian Substrate Preparation" not in report.read_text(encoding="utf-8")
+
+    recovered = run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})
+    assert recovered["identity"] == summary["identity"]
+    assert recovered["status"] == summary["status"]
+    assert recovered["input"] != summary["input"]
+    assert artifact.read_text(encoding="ascii") == content
+    assert len(calls) == (2 if mode == "run" else 0)
+    metadata.write_text(json.dumps({"qm": recovered}), encoding="utf-8")
+    assert read_verified_gaussian_preparation(tmp_path, config) == recovered
+
     config["qm"]["gaussian"]["max_cycles"] = 31
     assert read_verified_gaussian_preparation(tmp_path, config) is None
     report, _ = generate_report(tmp_path, config)
@@ -140,3 +155,23 @@ def test_gaussian_substrate_job_captures_verifiable_conditions(tmp_path, mode):
     config["qm"]["multiplicity"] = 2
     with pytest.raises(ValidationError, match="incompatible with multiplicity"):
         run_substrate_qm(target, component, config, tmp_path, runner, checkpoints, {})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Gaussian command-line adapter")
+@pytest.mark.parametrize("exit_code", [0xC0000005, -1073741819])
+def test_gaussian_windows_access_violation_keeps_job_files(tmp_path, exit_code):
+    deck = tmp_path / "substrate.gjf"
+    deck.write_text("test input", encoding="ascii")
+    log = deck.with_suffix(".log")
+
+    class CrashingGaussian:
+        def run(self, argv, *, cwd, **kwargs):
+            log.write_text("partial Gaussian log", encoding="ascii")
+            return CommandResult(tuple(argv), exit_code, "", "", cwd)
+
+    with pytest.raises(ValidationError, match=r"Windows access violation \(0xC0000005\)") as exc:
+        run_gaussian(CrashingGaussian(), tmp_path / "g16.exe", deck)
+
+    assert str(tmp_path) in str(exc.value)
+    assert deck.read_text(encoding="ascii") == "test input"
+    assert log.read_text(encoding="ascii") == "partial Gaussian log"

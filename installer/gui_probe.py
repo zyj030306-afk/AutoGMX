@@ -30,7 +30,9 @@ def main() -> int:
         app.setApplicationName("AutoGMX GUI verification")
         apply_theme(app)
         font_status = cjk_font_status(app)
-        window = MainWindow(open_project=True)
+        # The installer checks analysis dependencies separately. Leave the
+        # startup probes idle so closeEvent can close this verification window.
+        window = MainWindow(open_project=True, start_background_checks=False)
         window.show()
         app.processEvents()
         result = {

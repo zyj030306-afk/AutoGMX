@@ -23,3 +23,18 @@ def test_stop_status_publication_uses_runtime_lock_and_wraps_write_failure(tmp_p
  with pytest.raises(RuntimeStateWriteError,match='disk full'):
   control.update_stop_request_status(path,'ACKNOWLEDGED')
  lock.assert_called_once_with(tmp_path/'.autogmx-control'/'runtime.lock')
+
+
+def test_finished_commands_do_not_mask_safe_stop_state():
+    finished = {"state": "PROCESS_EXITED"}
+    for state in ("RUNNING", "SIGNAL_SENT", "STOPPED_SAFE"):
+        assert aggregate_stop_state([finished, {"state": state}]) == state
+
+
+def test_process_registration_publishes_checkpoint_paths_as_json(tmp_path):
+    checkpoint = tmp_path / "md.cpt"
+    record = ProcessRecord(pid=1, checkpoint_paths=[checkpoint])
+    state = RuntimeStateStore(tmp_path, "run", "project").transition(
+        "RUNNING", processes=[record.to_dict()],
+    )
+    assert state["processes"][0]["checkpoint_paths"] == [str(checkpoint)]

@@ -6,14 +6,13 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QEventLoop, QObject, QTimer, Qt, Signal
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 import shiboken6
 
 from analysis.input_datasets import (
@@ -127,18 +126,14 @@ def assert_residue_controls_enabled(page, expected: bool) -> None:
 def test_input_section_precedes_residue_selection(monkeypatch) -> None:
     page = make_analysis_page(monkeypatch)
 
-    headings = [
-        label.text()
-        for label in page.findChildren(QLabel)
-        if re.match(r"^\d+\. ", label.text())
+    tabs = page.analysis_workspaces
+    assert [tabs.tabText(index) for index in range(4)] == [
+        "数据导入", "分析项目", "残基专题", "执行设置",
     ]
-
-    assert headings[:4] == [
-        "1. 选择输入文件",
-        "2. 选择氨基酸",
-        "3. 选择分析项目",
-        "4. 时间范围与输出",
-    ]
+    assert tabs.scroll_for("inputs").widget().isAncestorOf(page.dataset_panel)
+    assert tabs.scroll_for("residues").widget().isAncestorOf(page.residue_focus_panel)
+    assert tabs.scroll_for("metrics").widget().isAncestorOf(page.analysis_checks_group)
+    assert tabs.scroll_for("execution").widget().isAncestorOf(page.max_analysis_frames)
     assert page.isAncestorOf(page.residue_focus_panel)
     assert not page.vmd_group.isAncestorOf(page.residue_focus_panel)
     page.deleteLater()
@@ -789,12 +784,11 @@ def test_offscreen_batch_acceptance_covers_first_section_independent_drafts_and_
 
     page = make_analysis_page(monkeypatch)
     fake_thread_pages.append(page)
-    headings = [
-        label.text()
-        for label in page.findChildren(QLabel)
-        if re.match(r"^\d+\. ", label.text())
-    ]
-    assert headings[:2] == ["1. 选择输入文件", "2. 选择氨基酸"]
+    page.open_workspace("inputs")
+    assert page.analysis_workspaces.current_key() == "inputs"
+    assert page.analysis_workspaces.currentWidget().isAncestorOf(page.dataset_panel)
+    page.open_workspace("residues")
+    assert page.analysis_workspaces.currentWidget().isAncestorOf(page.residue_focus_panel)
 
     discovery = _two_dataset_discovery(tmp_path)
     _install_discovery_without_workers(page, monkeypatch, discovery)
@@ -1079,6 +1073,7 @@ def test_refresh_detection_lists_all_combinations_without_selecting_first(
     page._paths = [tmp_path]
 
     page._refresh_detection()
+    _wait_for(lambda: not page._input_read_pending())
 
     detail = page.detected.toPlainText()
     assert "发现 2 套完整可分析组合，1 套不完整或有歧义组合" in detail

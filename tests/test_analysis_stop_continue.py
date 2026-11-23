@@ -1,11 +1,14 @@
 """The stopped main action reuses read-only preview and confirmed recovery."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 from PySide6.QtCore import QProcess, QThread
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtTest import QSignalSpy
 from shiboken6 import isValid
 
@@ -26,10 +29,180 @@ def waiting_environment(tmp_path, monkeypatch, app):
                         lambda **kwargs: waiting.append(kwargs))
     page.run_button.click()
     wait_until(app, lambda: bool(waiting))
+    assert waiting == [{"repair": False, "resume_analysis": True}]
     assert page._single_freeze_task is None
     assert page._analysis_output_lease is not None
     assert resume.read_resume_state(tmp_path / 'analysis')['state'] == 'preparing_environment'
     return page
+
+
+@pytest.mark.parametrize("consent", [None, False, True], ids=["startup", "declined", "approved"])
+def test_environment_probe_only_repairs_after_confirmation(
+    tmp_path, monkeypatch, keep_qapplication_alive, consent,
+):
+    app = keep_qapplication_alive
+    page = gui.AnalysisPage(start_background_checks=False)
+    runtime = tmp_path / "runtime"
+    record = runtime / "install" / "analysis-environment.json"
+    record.parent.mkdir(parents=True)
+    monkeypatch.setattr(gui, "RUNTIME_PREFIX", runtime)
+    calls = []
+
+    def command(args):
+        repair = "--repair" in args
+        calls.append(repair)
+        payload = {"core_ready": repair, "missing_python_modules": [] if repair else ["scipy"]}
+        return sys.executable, [
+            "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); "
+                  "raise SystemExit(int(sys.argv[3]))",
+            str(record), json.dumps(payload), "0" if repair else "2",
+        ]
+
+    monkeypatch.setattr(gui, "script_process_command", command)
+    prompts = []
+    def confirm(*args):
+        prompts.append(args)
+        return gui.QMessageBox.Yes if consent else gui.QMessageBox.No
+    monkeypatch.setattr(gui.QMessageBox, "question", confirm)
+    try:
+        page._check_analysis_environment()
+        if consent is not None:
+            page.repair_analysis_env.click()
+        wait_until(app, lambda: len(calls) >= (2 if consent else 1)
+                   and page._analysis_env_process is None)
+        app.processEvents()
+        assert calls == ([False, True] if consent else [False])
+        assert len(prompts) == int(consent is not None)
+        if prompts:
+            assert prompts[0][-1] == gui.QMessageBox.No
+        if not consent:
+            assert "本地分析环境检测未通过" in page.analysis_env_status.text()
+    finally:
+        dispose(page, app)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job containment")
+@pytest.mark.parametrize("entry", ["environment_button", "window_close"])
+def test_force_stop_only_ends_owned_environment_process_tree(
+    tmp_path, monkeypatch, keep_qapplication_alive, entry,
+):
+    app = keep_qapplication_alive
+    runtime = tmp_path / "runtime"
+    (runtime / "install").mkdir(parents=True)
+    (runtime / "install/installation.json").write_text(
+        json.dumps({"environment_prefix": str(tmp_path / "unused-env")}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gui, "RUNTIME_PREFIX", runtime)
+    window = None
+    if entry == "window_close":
+        window = gui.MainWindow(start_background_checks=False)
+        page = window.analysis_page
+    else:
+        page = waiting_environment(tmp_path, monkeypatch, app)
+        launch = gui.AnalysisPage._start_analysis_environment_process.__get__(page)
+        monkeypatch.setattr(page, "_start_analysis_environment_process", launch)
+
+    release = tmp_path / "let-fixtures-exit"
+    owned_pid_file = tmp_path / "owned-child-pid"
+    outside_pid_file = tmp_path / "unrelated-child-pid"
+    held_worker = """
+import os, sys, time
+from pathlib import Path
+pid_file = Path(sys.argv[2])
+staged = pid_file.with_suffix('.staged')
+staged.write_text(str(os.getpid()), encoding='ascii')
+staged.replace(pid_file)
+deadline = time.monotonic() + 20
+while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+"""
+    installer = f"""
+import subprocess, sys
+import install
+
+def simulated_environment_operation(*args, **kwargs):
+    subprocess.run(
+        [sys.executable, '-c', {held_worker!r}, {str(release)!r}, {str(owned_pid_file)!r}],
+        check=True, timeout=23,
+    )
+    return {{'core_ready': False}}, []
+
+install.ensure_analysis_environment = simulated_environment_operation
+raise SystemExit(install.main(sys.argv[1:]))
+"""
+    commands = []
+
+    def command(args):
+        commands.append(args)
+        return sys.executable, ["-c", installer, *args[1:]]
+
+    monkeypatch.setattr(gui, "script_process_command", command)
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", held_worker, str(release), str(outside_pid_file)],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        should_repair = entry == "window_close"
+        page._start_analysis_environment_process(repair=should_repair, resume_analysis=not should_repair)
+        wait_until(app, lambda: owned_pid_file.exists() and outside_pid_file.exists())
+        process = page._analysis_env_process
+        child = psutil.Process(int(owned_pid_file.read_text(encoding="ascii")))
+        assert child.ppid() == process.processId() and page.force_stop_analysis_env.isEnabled()
+        assert "--own-windows-process-tree" in commands[0]
+        # Exercise an already approved repair queued behind this specific check.
+        if not should_repair:
+            monkeypatch.setattr(gui.QMessageBox, "question", lambda *args: gui.QMessageBox.Yes)
+            page.repair_analysis_env.click()
+            assert page._repair_after_env_check
+
+        def request_stop():
+            if window is None:
+                page.force_stop_analysis_env.click()
+            else:
+                close = QCloseEvent()
+                window.closeEvent(close)
+                assert not close.isAccepted()
+
+        prompts = []
+        with monkeypatch.context() as confirmation:
+            def deny(*args):
+                prompts.append(args)
+                return gui.QMessageBox.No
+
+            confirmation.setattr(gui.QMessageBox, "question", deny)
+            request_stop()
+        assert len(prompts) == 1 and prompts[0][-1] == gui.QMessageBox.No
+        assert process.state() == QProcess.Running and child.is_running()
+        assert unrelated.poll() is None
+
+        monkeypatch.setattr(gui.QMessageBox, "question", lambda *args: gui.QMessageBox.Yes)
+        request_stop()
+        wait_until(app, lambda: not page.has_active_work() and not child.is_running())
+        assert unrelated.poll() is None
+        assert len(commands) == 1
+        assert page._analysis_env_process is None and page._analysis_env_ready is False
+        assert not page.force_stop_analysis_env.isEnabled()
+        assert page.repair_analysis_env.isEnabled()
+        assert "已强制停止" in page.analysis_env_status.text()
+        assert not (runtime / "install/analysis-environment.json").exists()
+        if window is None:
+            assert page._analysis_output_lease is None
+            assert resume.read_resume_state(tmp_path / "analysis")["state"] == "cancelled"
+        else:
+            window._window_settings = gui.QSettings(str(tmp_path / "window.ini"), gui.QSettings.IniFormat)
+            close = QCloseEvent()
+            window.closeEvent(close)
+            assert close.isAccepted()
+    finally:
+        release.touch()
+        unrelated.wait(timeout=5)
+        if window is None:
+            dispose(page, app)
+        else:
+            wait_until(app, lambda: not page.has_active_work())
+            window.deleteLater()
+            app.processEvents()
 
 
 def stopped_page(tmp_path, monkeypatch, app):

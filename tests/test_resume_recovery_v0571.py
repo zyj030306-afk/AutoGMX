@@ -125,6 +125,12 @@ def test_topology_tree_recovery_requires_full_staged_match(tmp_path: Path) -> No
     staged = tmp_path / "project" / ".staging" / "candidate"
     _fake_topology(actual)
     _fake_topology(staged)
+    source = actual.parent / "input" / "structure.pdb"
+    for directory in (actual, staged):
+        path = directory / "topology_components.json"
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        metadata["scientific_identity"] = {"payload": {"input_structure": [{"path": str(source)}]}}
+        path.write_text(json.dumps(metadata), encoding="utf-8")
 
     outputs, mismatches = pipeline._compare_topology_trees(actual, staged)
     assert not mismatches

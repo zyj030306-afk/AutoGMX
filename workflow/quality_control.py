@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import csv
 import html
+import io
 import re
 import statistics
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .config import AUTOMATIC_SALTS, salt_definition
+from .state_machine.store import _write_text_atomic
 
 
 PATTERNS = {
@@ -479,9 +481,7 @@ def write_equilibration_diagnostics(
                 "effective_paired_salt_mM": effective_mM,
             })
     salt_json = reports / "effective_salt_concentration.json"
-    salt_json.write_text(
-        json.dumps(effective_salt, indent=2, ensure_ascii=False), encoding="utf-8",
-    )
+    _write_text_atomic(salt_json, json.dumps(effective_salt, indent=2, ensure_ascii=False))
     salt_lines = [
         "# Effective salt concentration", "",
         f"- Requested: {salt if effective_salt['bulk_salt_enabled'] else '无体相盐（0 mM）'}",
@@ -497,36 +497,36 @@ def write_equilibration_diagnostics(
         for item in effective_salt.get("replicas", [])
     )
     salt_lines.extend(["", effective_salt["note"]])
-    (reports / "effective_salt_concentration.md").write_text(
-        "\n".join(salt_lines) + "\n", encoding="utf-8",
-    )
+    _write_text_atomic(reports / "effective_salt_concentration.md", "\n".join(salt_lines) + "\n")
     json_path = reports / "equilibration_diagnostics.json"
-    json_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_text_atomic(json_path, json.dumps(result, indent=2, ensure_ascii=False))
 
     windows_path = reports / "equilibration_windows.csv"
-    with windows_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["replica", "assessable", "stable_candidate", "candidate_start_ps", "reason"])
-        for item in records:
-            writer.writerow([
-                item["replica"], item["assessable"], item["stable_candidate"],
-                item["candidate_start_ps"], item["reason"],
-            ])
+    windows_rows = io.StringIO()
+    writer = csv.writer(windows_rows, lineterminator="\n")
+    writer.writerow(["replica", "assessable", "stable_candidate", "candidate_start_ps", "reason"])
+    for item in records:
+        writer.writerow([
+            item["replica"], item["assessable"], item["stable_candidate"],
+            item["candidate_start_ps"], item["reason"],
+        ])
+    _write_text_atomic(windows_path, windows_rows.getvalue())
 
     ess_path = reports / "effective_sample_size.csv"
-    with ess_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow([
-            "replica", "observable", "sample_count", "effective_sample_size",
-            "mean_previous_window", "mean_final_window", "absolute_change", "threshold", "stable",
-        ])
-        for item in records:
-            for row in item["observables"]:
-                writer.writerow([
-                    item["replica"], row["observable"], row["sample_count"],
-                    f"{row['effective_sample_size']:.6g}", row["mean_previous_window"],
-                    row["mean_final_window"], row["absolute_change"], row["threshold"], row["stable"],
-                ])
+    ess_rows = io.StringIO()
+    writer = csv.writer(ess_rows, lineterminator="\n")
+    writer.writerow([
+        "replica", "observable", "sample_count", "effective_sample_size",
+        "mean_previous_window", "mean_final_window", "absolute_change", "threshold", "stable",
+    ])
+    for item in records:
+        for row in item["observables"]:
+            writer.writerow([
+                item["replica"], row["observable"], row["sample_count"],
+                f"{row['effective_sample_size']:.6g}", row["mean_previous_window"],
+                row["mean_final_window"], row["absolute_change"], row["threshold"], row["stable"],
+            ])
+    _write_text_atomic(ess_path, ess_rows.getvalue())
 
     html_path = reports / "equilibration_report.html"
     rows = "".join(
@@ -536,14 +536,14 @@ def write_equilibration_diagnostics(
         f"<td>{html.escape(str(item['reason']))}</td></tr>"
         for item in records
     )
-    html_path.write_text(
+    _write_text_atomic(
+        html_path,
         "<!doctype html><html lang='zh'><meta charset='utf-8'>"
         "<title>AutoGMX 平衡诊断</title><body><h1>平衡区间候选</h1>"
         f"<p>{html.escape(result['interpretation'])}</p>"
         "<table border='1' cellspacing='0' cellpadding='6'><tr>"
         "<th>重复</th><th>可评估</th><th>稳定候选</th><th>候选起点 (ps)</th><th>说明</th>"
         f"</tr>{rows}</table><p>详细有效样本数见 effective_sample_size.csv。</p></body></html>",
-        encoding="utf-8",
     )
     result["files"] = {
         "json": str(json_path), "windows_csv": str(windows_path),

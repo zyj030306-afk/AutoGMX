@@ -11,7 +11,9 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+from PySide6.QtWidgets import QApplication
 
 import app.gui.main_window as main_window
 from app.gui.main_window import ProjectPage
@@ -141,9 +143,11 @@ def test_md_page_writes_same_multimer_values_to_project_yaml(
 def test_md_multimer_control_is_on_simulation_form_not_vmd_preview(
     project_page: ProjectPage,
 ) -> None:
-    labels = [label.text() for label in project_page.findChildren(QLabel)]
-    assert "多聚体流程" in labels
-    assert "多聚体识别" in labels
+    form = project_page.advanced_container.layout().itemAt(0).layout()
+    assert form.labelForField(project_page.md_multimer_mode).text() == "多聚体流程"
+    mode_row, _ = form.getWidgetPosition(project_page.md_multimer_mode)
+    status_row, _ = form.getWidgetPosition(project_page.md_multimer_status)
+    assert status_row == mode_row + 1
     assert project_page.md_multimer_mode.text() == "多聚体体系（全部蛋白链＋配体聚合）"
     assert "不增加链间约束" in project_page.md_multimer_mode.toolTip()
 
@@ -157,6 +161,70 @@ def _write_single_chain_pdb(path: Path) -> None:
         "END\n",
         encoding="utf-8",
     )
+
+
+def _drop_file_urls(field, urls):
+    mime = QMimeData()
+    mime.setUrls(urls)
+    position = field.rect().center()
+    args = (Qt.MoveAction | Qt.CopyAction, mime, Qt.LeftButton, Qt.ShiftModifier)
+    enter = QDragEnterEvent(position, *args)
+    move = QDragMoveEvent(position, *args)
+    drop = QDropEvent(QPointF(position), *args)
+    QApplication.sendEvent(field, enter)
+    if enter.isAccepted():
+        QApplication.sendEvent(field, move)
+        if move.isAccepted():
+            QApplication.sendEvent(field, drop)
+    QApplication.processEvents()
+    return enter.isAccepted(), move.isAccepted(), drop.isAccepted(), drop.dropAction()
+
+
+def test_md_input_drop_replaces_path_and_runs_component_scan(
+    project_page: ProjectPage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "测试 # structure.PDB"
+    _write_single_chain_pdb(source)
+    project_page.input.setText("old-structure.pdb")
+    result = _drop_file_urls(project_page.input, [QUrl.fromLocalFile(str(source))])
+
+    assert result == (True, True, True, Qt.CopyAction)
+    assert source.is_file() and Path(project_page.input.text()) == source
+    assert project_page._last_successful_scan_input == source.resolve()
+    assert [component.chain for component in project_page.receptor_components] == ["B"]
+
+    browsed = Path(__file__).parents[1] / "examples" / "two_peptide_complex.pdb"
+    monkeypatch.setattr(main_window.QFileDialog, "getOpenFileName", lambda *args: (str(browsed), ""))
+    project_page._choose_input()
+    assert project_page._last_successful_scan_input == browsed.resolve()
+    assert len(project_page.receptor_components) == 2
+
+
+@pytest.mark.parametrize("kind", ["multiple", "unsupported", "directory", "missing", "remote"])
+def test_md_input_ignores_invalid_file_drop(
+    project_page: ProjectPage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    source = tmp_path / "structure.pdb"
+    _write_single_chain_pdb(source)
+    directory = tmp_path / "directory.pdb"
+    directory.mkdir()
+    unsupported = tmp_path / "data.txt"
+    unsupported.touch()
+    urls = {
+        "multiple": [QUrl.fromLocalFile(str(source))] * 2,
+        "unsupported": [QUrl.fromLocalFile(str(unsupported))],
+        "directory": [QUrl.fromLocalFile(str(directory))],
+        "missing": [QUrl.fromLocalFile(str(tmp_path / "missing.pdb"))],
+        "remote": [QUrl("https://example.invalid/structure.pdb")],
+    }[kind]
+    project_page.input.setText(str(source))
+    scans = []
+    monkeypatch.setattr(project_page, "_scan", lambda: scans.append(True))
+
+    _, _, accepted, _ = _drop_file_urls(project_page.input, urls)
+
+    assert not accepted and not scans
+    assert project_page.input.text() == str(source)
 
 
 def test_write_project_rescans_changed_valid_input_and_resets_override(

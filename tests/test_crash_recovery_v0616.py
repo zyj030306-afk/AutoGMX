@@ -54,6 +54,8 @@ def test_identical_multi_component_topology_with_runtime_metadata_is_recoverable
         "run_id": "new-run",
         "generated_at_utc": "2026-09-16T02:03:04+00:00",
     })
+    actual["artifact_scientific_identity"] = {"digest": "old-staging-provenance"}
+    rebuilt["artifact_scientific_identity"] = {"digest": "rebuilt-staging-provenance"}
     rebuilt["solution_topologies"][0]["component_label"] = "Methanol (rebuilt)"
 
     before = (json.dumps(actual, sort_keys=True), json.dumps(rebuilt, sort_keys=True))
@@ -97,6 +99,17 @@ def test_scientific_solvent_count_difference_blocks_recovery(tmp_path: Path) -> 
         "actual": 40,
         "rebuilt": 41,
     }
+
+
+def test_topology_without_extra_solution_component_can_resume(tmp_path: Path) -> None:
+    actual = tmp_path / "project" / "02_topology"
+    rebuilt = tmp_path / "project" / ".staging" / "topology"
+    metadata = {"topology_dependencies": ["topol.top"], "solution_topology": None,
+                "solution_topologies": [], "buffer_topologies": [], "ligands": []}
+    result = classify_topology_recovery(
+        metadata, dict(metadata), actual_topology_root=actual, rebuilt_topology_root=rebuilt,
+    )
+    assert result.recoverable is True
 
 
 @pytest.mark.parametrize(

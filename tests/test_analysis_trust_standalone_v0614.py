@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -259,6 +260,34 @@ def _run(tmp_path, monkeypatch, *, runner=None, output=None, selection=None):
         runner=runner or _TrustRunner(),
         max_analysis_frames=0,
     )
+
+
+def test_sampling_updates_survive_transient_file_access_denial(tmp_path, monkeypatch):
+    sampling = tmp_path / "out" / "analysis_sampling.json"
+    original_open = Path.open
+    original_replace = os.replace
+    observed = []
+
+    def deny_direct_overwrite(path, mode="r", *args, **kwargs):
+        if path == sampling and "w" in mode and path.exists():
+            raise PermissionError(13, "sampling file is in use")
+        return original_open(path, mode, *args, **kwargs)
+
+    def replace_once_denied(source, target):
+        if Path(target) == sampling and sampling.exists() and not observed:
+            observed.append(json.loads(sampling.read_text(encoding="utf-8")))
+            raise PermissionError(13, "sampling file is briefly in use")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "open", deny_direct_overwrite)
+    monkeypatch.setattr(os, "replace", replace_once_denied)
+    _run(tmp_path, monkeypatch)
+
+    assert len(observed) == 1
+    assert "trajectory_capability_realized" not in observed[0]
+    final = json.loads(sampling.read_text(encoding="utf-8"))
+    assert "trajectory_capability_realized" in final
+    assert not list(sampling.parent.glob(".analysis_sampling.json.*.tmp"))
 
 
 def test_success_publishes_three_trust_files_and_one_canonical_digest(tmp_path, monkeypatch):

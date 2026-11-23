@@ -290,6 +290,14 @@ def inspect_tpr_multimer(
 
         resolved = Path(topology).expanduser().resolve()
         universe = mda.Universe(str(resolved), topology_format="TPR")
+    except Exception as exc:  # noqa: BLE001 - topology detection is advisory
+        return MultimerTopology((), (), (), "unavailable", str(exc))
+    return multimer_from_universe(universe, ligand_resnames)
+
+
+def multimer_from_universe(universe, ligand_resnames: Sequence[str]) -> MultimerTopology:
+    """Derive the same contract using a topology already opened by a caller."""
+    try:
         protein = universe.select_atoms("protein")
         protein_groups, backbone_groups = _protein_groups(protein)
         return MultimerTopology(

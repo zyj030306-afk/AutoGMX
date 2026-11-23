@@ -165,14 +165,19 @@ def test_command_resume_hashes_same_size_same_timestamp_input(tmp_path: Path) ->
     assert counter.read_text() == "2"
 
 
-def test_analysis_page_has_responsive_grid_scroll_and_manual_only_copy() -> None:
+def test_analysis_page_has_responsive_grid_scroll_and_manual_only_copy(keep_qapplication_alive) -> None:
     source = (Path(__file__).parents[1] / "app" / "gui" / "main_window.py").read_text(
         encoding="utf-8"
     )
     assert "class ResponsiveAnalysisCheckGroup" in source
     assert "if width >= 1500" in source and "return 4" in source
-    assert "analysis_scroll.setWidgetResizable(True)" in source
-    assert "analysis_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)" in source
+    from app.gui.main_window import AnalysisPage
+
+    page = AnalysisPage(start_background_checks=False)
+    scroll = page.analysis_workspaces.scroll_for("metrics")
+    assert scroll.widgetResizable()
+    assert scroll.widget().isAncestorOf(page.analysis_checks_group)
+    assert scroll.horizontalScrollBar().maximum() == 0
     assert "不会自动扫描桌面、其他磁盘、历史项目或 WSL 文件系统" in source
     assert 'self._apply_preset("all")' in source
     assert "完整结果（加速执行）" in source

@@ -85,6 +85,7 @@ else:
             cmp_box = QGroupBox("Comparators")
             cmp_layout = QVBoxLayout(cmp_box)
             self.comparator_list = QListWidget()
+            self.comparator_list.setMaximumHeight(132)
             self.comparator_list.itemChanged.connect(self._on_comparator_item_changed)
             self.comparator_list.currentItemChanged.connect(self._on_comparator_current_item_changed)
             cmp_layout.addWidget(self.comparator_list)
@@ -96,6 +97,7 @@ else:
             metric_box = QGroupBox("Metrics")
             metric_layout = QVBoxLayout(metric_box)
             self.metrics_list = QListWidget()
+            self.metrics_list.setMaximumHeight(170)
             for key, label in self.METRICS:
                 item = QListWidgetItem(label, self.metrics_list)
                 item.setData(Qt.ItemDataRole.UserRole, key)

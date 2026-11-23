@@ -369,7 +369,7 @@ def test_real_page_freezes_before_environment_and_scientific_start(
 
     def environment(**kwargs):
         observe("environment", "preparing_environment")
-        assert kwargs == {"repair": True, "resume_analysis": True}
+        assert kwargs == {"repair": False, "resume_analysis": True}
         # Only the external environment process is replaced; its completion
         # handler queues the real frozen scientific handoff.
         page._analysis_env_process = SimpleNamespace(deleteLater=lambda: None)
@@ -379,7 +379,7 @@ def test_real_page_freezes_before_environment_and_scientific_start(
         install.mkdir(parents=True)
         (install / "analysis-environment.json").write_text('{"core_ready": true}')
         monkeypatch.setattr(gui, "RUNTIME_PREFIX", tmp_path / "runtime")
-        page._analysis_environment_finished(0, True)
+        page._analysis_environment_finished(0, False)
 
     monkeypatch.setattr(page, "_start_analysis_environment_process", environment)
     monkeypatch.setattr(gui, "StandaloneAnalysisWorker", lambda *a, **k: _ScientificProbe(

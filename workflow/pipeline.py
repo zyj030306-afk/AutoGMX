@@ -448,7 +448,7 @@ def _write_topology_recovery_diff(
                 )
                 new = _scientific_topology_metadata(
                     json.loads(staged.read_text(encoding="utf-8")),
-                    topology_root=Path(staged_dir), project_root=Path(staged_dir).parent,
+                    topology_root=Path(staged_dir), project_root=Path(actual_dir).parent,
                 )
             elif name == "topol.top":
                 old = _canonical_root_topology(
@@ -542,6 +542,7 @@ def _classify_topology_trees(
         staged_metadata,
         actual_topology_root=actual_dir,
         rebuilt_topology_root=staged_dir,
+        rebuilt_project_root=actual_dir.parent,
         artifact_mismatches=mismatches,
     )
     if (

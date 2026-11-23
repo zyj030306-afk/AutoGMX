@@ -8,6 +8,7 @@ import stat
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QHeaderView,
     QLabel,
     QTreeWidget,
@@ -47,6 +48,7 @@ class AnalysisDatasetPanel(QWidget):
         (ENERGY_COLUMN, "energy", "EDR"),
         (INDEX_COLUMN, "index", "NDX"),
     )
+    _DETAIL_COLUMNS = (COORDINATES_COLUMN, ENERGY_COLUMN, INDEX_COLUMN, OUTPUT_COLUMN)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -55,15 +57,20 @@ class AnalysisDatasetPanel(QWidget):
         self._items_by_id: dict[str, QTreeWidgetItem] = {}
         self._output_root: Path | None = None
         self._output_directories: dict[str, Path] = {}
+        self._output_names: dict[str, str] = {}
+        self._rows_loaded = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self.summary_label = QLabel("尚未添加项目文件夹。")
+        self.summary_label = QLabel("尚未导入分析数据。请选择项目文件夹，或手动添加 TPR 和轨迹。")
         self.summary_label.setObjectName("Hint")
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
+        self.show_all_columns = QCheckBox("显示全部文件列")
+        self.show_all_columns.toggled.connect(self._update_column_visibility)
+        layout.addWidget(self.show_all_columns)
 
         self.tree = QTreeWidget()
         self.tree.setObjectName("AnalysisDatasetTree")
@@ -82,13 +89,17 @@ class AnalysisDatasetPanel(QWidget):
             )
         )
         self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
         self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setSortingEnabled(False)
+        self.tree.setTextElideMode(Qt.ElideMiddle)
         header = self.tree.header()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setResizeContentsPrecision(64)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(self.CHECK_COLUMN, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(
             self.NAME_COLUMN, QHeaderView.ResizeMode.Interactive
         )
@@ -98,15 +109,33 @@ class AnalysisDatasetPanel(QWidget):
         header.setSectionResizeMode(
             self.OUTPUT_COLUMN, QHeaderView.ResizeMode.Interactive
         )
-        self.tree.setColumnWidth(self.NAME_COLUMN, 180)
-        self.tree.setColumnWidth(self.OUTPUT_COLUMN, 180)
+        self.tree.setColumnWidth(self.NAME_COLUMN, 130)
+        for column, _attribute, _kind in self._FILE_COLUMNS:
+            self.tree.setColumnWidth(column, 74)
+        self.tree.setColumnWidth(self.OUTPUT_COLUMN, 105)
         self.tree.currentItemChanged.connect(self._on_current_item_changed)
-        self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree)
+        self._update_column_visibility()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_column_visibility()
+
+    def _update_column_visibility(self) -> None:
+        compact = self.width() < 740
+        self.show_all_columns.setVisible(compact)
+        hide_details = compact and not self.show_all_columns.isChecked()
+        for column in self._DETAIL_COLUMNS:
+            self.tree.setColumnHidden(column, hide_details)
 
     def set_discovery(self, discovery: AnalysisDatasetDiscovery) -> None:
         """Replace rows; complete datasets deliberately remain unchecked."""
+        self.begin_discovery(discovery)
+        self.append_discovery_rows(len(discovery.datasets))
+
+    def begin_discovery(self, discovery: AnalysisDatasetDiscovery) -> None:
+        """Replace the discovery and reset the view for incremental insertion."""
         previous = self.tree.blockSignals(True)
         try:
             self.tree.clear()
@@ -114,15 +143,34 @@ class AnalysisDatasetPanel(QWidget):
             self._datasets_by_id.clear()
             self._output_directories.clear()
             self._discovery = discovery
+            self._rows_loaded = 0
+            slugs = unique_output_slugs(discovery.datasets)
+            self._output_names = {
+                item.dataset_id: f"{row:02d}_{slugs[item.dataset_id]}"
+                for row, item in enumerate(discovery.datasets, start=1)
+            }
             self.summary_label.setText(
                 f"发现 {discovery.ready_count} 套完整可分析组合，"
                 f"{discovery.blocked_count} 套不完整或有歧义组合"
             )
-            for dataset in discovery.datasets:
-                self._append_dataset(dataset)
         finally:
             self.tree.blockSignals(previous)
-        self._refresh_output_previews()
+
+    def append_discovery_rows(self, limit: int) -> bool:
+        """Insert at most *limit* rows. Return true when the view is complete."""
+        if self._discovery is None:
+            return True
+        datasets = self._discovery.datasets
+        stop = min(self._rows_loaded + limit, len(datasets))
+        previous = self.tree.blockSignals(True)
+        try:
+            for dataset in datasets[self._rows_loaded:stop]:
+                self._append_dataset(dataset)
+                self._update_output_preview(dataset.dataset_id)
+            self._rows_loaded = stop
+        finally:
+            self.tree.blockSignals(previous)
+        return stop == len(datasets)
 
     def clear(self) -> None:
         """Remove discovery rows and their transient selection/output state."""
@@ -135,7 +183,9 @@ class AnalysisDatasetPanel(QWidget):
             self._datasets_by_id.clear()
             self._items_by_id.clear()
             self._output_directories.clear()
-            self.summary_label.setText("尚未添加项目文件夹。")
+            self._output_names.clear()
+            self._rows_loaded = 0
+            self.summary_label.setText("尚未导入分析数据。请选择项目文件夹，或手动添加 TPR 和轨迹。")
         finally:
             self.tree.blockSignals(previous)
         if old_current is not None:
@@ -193,7 +243,7 @@ class AnalysisDatasetPanel(QWidget):
             self.CHECK_COLUMN, Qt.ItemDataRole.UserRole, dataset.dataset_id
         )
         item.setText(self.NAME_COLUMN, dataset.label)
-        item.setToolTip(self.NAME_COLUMN, str(dataset.directory.resolve()))
+        item.setToolTip(self.NAME_COLUMN, str(dataset.directory))
         item.setCheckState(self.CHECK_COLUMN, Qt.CheckState.Unchecked)
 
         flags = item.flags() | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
@@ -213,7 +263,7 @@ class AnalysisDatasetPanel(QWidget):
                 "; ".join(self._display_path(dataset, path) for path in paths),
             )
             item.setToolTip(
-                column, "\n".join(str(path.resolve()) for path in paths)
+                column, "\n".join(str(path) for path in paths)
             )
 
         item.setText(self.STATUS_COLUMN, self._status_text(dataset))
@@ -230,17 +280,17 @@ class AnalysisDatasetPanel(QWidget):
     ) -> tuple[Path, ...]:
         selected = getattr(dataset.inputs, attribute)
         if selected is not None:
-            return (Path(selected).resolve(),)
+            return (Path(selected),)
         paths = dataset.inputs.candidates.get(candidate_kind, ())
-        return tuple(dict.fromkeys(Path(path).resolve() for path in paths))
+        return tuple(dict.fromkeys(Path(path) for path in paths))
 
     @staticmethod
     def _display_path(dataset: AnalysisDataset, path: Path) -> str:
-        resolved = path.resolve()
+        # Discovery already canonicalizes these paths. Display must not touch disk.
         try:
-            return resolved.relative_to(dataset.source_root.resolve()).as_posix()
+            return path.relative_to(dataset.source_root).as_posix()
         except ValueError:
-            return str(resolved)
+            return str(path)
 
     @staticmethod
     def _status_text(dataset: AnalysisDataset) -> str:
@@ -257,37 +307,28 @@ class AnalysisDatasetPanel(QWidget):
 
     def _refresh_output_previews(self) -> None:
         self._output_directories.clear()
-        datasets = tuple(
-            self._datasets_by_id[
-                self.tree.topLevelItem(row).data(
-                    self.CHECK_COLUMN, Qt.ItemDataRole.UserRole
-                )
-            ]
-            for row in range(self.tree.topLevelItemCount())
-        )
-        slugs = unique_output_slugs(datasets)
         previous = self.tree.blockSignals(True)
         try:
-            for number, dataset in enumerate(datasets, start=1):
-                item = self._items_by_id[dataset.dataset_id]
-                if self._output_root is None:
-                    item.setText(self.OUTPUT_COLUMN, "")
-                    item.setToolTip(self.OUTPUT_COLUMN, "")
-                    continue
-                name = f"{number:02d}_{slugs[dataset.dataset_id]}"
-                output, unsafe_reason = self._safe_output_subdirectory(name)
-                if output is None:
-                    item.setText(self.OUTPUT_COLUMN, "不安全输出路径")
-                    item.setToolTip(
-                        self.OUTPUT_COLUMN,
-                        f"不安全输出路径：{unsafe_reason}",
-                    )
-                    continue
-                self._output_directories[dataset.dataset_id] = output
-                item.setText(self.OUTPUT_COLUMN, name)
-                item.setToolTip(self.OUTPUT_COLUMN, str(output))
+            for dataset_id in self._items_by_id:
+                self._update_output_preview(dataset_id)
         finally:
             self.tree.blockSignals(previous)
+
+    def _update_output_preview(self, dataset_id: str) -> None:
+        item = self._items_by_id[dataset_id]
+        if self._output_root is None:
+            item.setText(self.OUTPUT_COLUMN, "")
+            item.setToolTip(self.OUTPUT_COLUMN, "")
+            return
+        name = self._output_names[dataset_id]
+        output, unsafe_reason = self._safe_output_subdirectory(name)
+        if output is None:
+            item.setText(self.OUTPUT_COLUMN, "不安全输出路径")
+            item.setToolTip(self.OUTPUT_COLUMN, f"不安全输出路径：{unsafe_reason}")
+            return
+        self._output_directories[dataset_id] = output
+        item.setText(self.OUTPUT_COLUMN, name)
+        item.setToolTip(self.OUTPUT_COLUMN, str(output))
 
     def _safe_output_subdirectory(
         self, name: str
@@ -339,17 +380,6 @@ class AnalysisDatasetPanel(QWidget):
             dataset_id if isinstance(dataset_id, str) else ""
         )
 
-    def _on_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
-        if column == self.CHECK_COLUMN:
-            return
-        dataset_id = item.data(self.CHECK_COLUMN, Qt.ItemDataRole.UserRole)
-        dataset = self._datasets_by_id.get(dataset_id)
-        if dataset is None or not dataset.selectable:
-            return
-        if item.checkState(self.CHECK_COLUMN) is Qt.CheckState.Checked:
-            return
-        item.setCheckState(self.CHECK_COLUMN, Qt.CheckState.Checked)
-
     def _on_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if column != self.CHECK_COLUMN:
             return
@@ -367,7 +397,7 @@ class AnalysisDatasetPanel(QWidget):
                 self.tree.blockSignals(previous)
             return
         if item.checkState(self.CHECK_COLUMN) is Qt.CheckState.Checked:
-            # A checkbox edit need not generate a Qt current-item event.
+            # Explicitly checking a row also brings it into focus for per-dataset settings.
             if self.tree.currentItem() is item:
                 self.currentDatasetChanged.emit(dataset_id)
             else:

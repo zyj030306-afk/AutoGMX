@@ -167,7 +167,7 @@ def test_current_row_does_not_imply_batch_check(
         AnalysisDatasetPanel.TRAJECTORY_COLUMN,
     ),
 )
-def test_user_click_on_ready_row_checks_and_selects_dataset(
+def test_user_click_on_ready_row_only_changes_current_dataset(
     panel: AnalysisDatasetPanel,
     discovery: AnalysisDatasetDiscovery,
     keep_qapplication_alive,
@@ -179,12 +179,11 @@ def test_user_click_on_ready_row_checks_and_selects_dataset(
     _click_cell(panel, "ready-1", column, keep_qapplication_alive)
 
     assert panel.current_dataset_id() == "ready-1"
-    assert panel.checked_dataset_ids() == ("ready-1",)
-    assert checked.count() == 1
-    assert checked.at(0) == [("ready-1",)]
+    assert panel.checked_dataset_ids() == ()
+    assert checked.count() == 0
 
 
-def test_repeated_normal_cell_click_keeps_single_check_signal(
+def test_repeated_normal_cell_click_preserves_explicit_batch_selection(
     panel: AnalysisDatasetPanel,
     discovery: AnalysisDatasetDiscovery,
     keep_qapplication_alive,
@@ -192,9 +191,11 @@ def test_repeated_normal_cell_click_keeps_single_check_signal(
     panel.set_discovery(discovery)
     checked = QSignalSpy(panel.checkedDatasetIdsChanged)
 
-    _click_cell(panel, "ready-1", panel.NAME_COLUMN, keep_qapplication_alive)
-    _click_cell(panel, "ready-1", panel.TPR_COLUMN, keep_qapplication_alive)
+    panel.item_for_dataset("ready-1").setCheckState(panel.CHECK_COLUMN, Qt.Checked)
+    _click_cell(panel, "ready-2", panel.NAME_COLUMN, keep_qapplication_alive)
+    _click_cell(panel, "ready-2", panel.TPR_COLUMN, keep_qapplication_alive)
 
+    assert panel.current_dataset_id() == "ready-2"
     assert panel.checked_dataset_ids() == ("ready-1",)
     assert checked.count() == 1
 
@@ -206,6 +207,7 @@ def test_checkbox_click_can_cancel_without_changing_current_dataset(
 ) -> None:
     panel.set_discovery(discovery)
     _click_cell(panel, "ready-1", panel.NAME_COLUMN, keep_qapplication_alive)
+    panel.item_for_dataset("ready-1").setCheckState(panel.CHECK_COLUMN, Qt.Checked)
 
     _click_cell(panel, "ready-1", panel.CHECK_COLUMN, keep_qapplication_alive)
 
@@ -213,7 +215,23 @@ def test_checkbox_click_can_cancel_without_changing_current_dataset(
     assert panel.checked_dataset_ids() == ()
 
     _click_cell(panel, "ready-1", panel.NAME_COLUMN, keep_qapplication_alive)
-    assert panel.checked_dataset_ids() == ("ready-1",)
+    assert panel.checked_dataset_ids() == ()
+
+
+def test_compact_columns_preserve_status_and_restore_all_details(
+    panel: AnalysisDatasetPanel, discovery: AnalysisDatasetDiscovery, keep_qapplication_alive,
+) -> None:
+    panel.set_discovery(discovery)
+    panel.resize(530, 360)
+    panel.show()
+    keep_qapplication_alive.processEvents()
+    assert panel.show_all_columns.isVisible()
+    assert not panel.tree.isColumnHidden(panel.STATUS_COLUMN)
+    assert panel.tree.horizontalScrollBar().maximum() == 0
+    assert all(panel.tree.isColumnHidden(column) for column in panel._DETAIL_COLUMNS)
+    panel.show_all_columns.click()
+    assert not any(panel.tree.isColumnHidden(column) for column in panel._DETAIL_COLUMNS)
+    assert panel.current_dataset_id() is None and panel.checked_dataset_ids() == ()
 
 
 def test_user_click_on_blocked_row_does_not_check_it(

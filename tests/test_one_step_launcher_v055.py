@@ -82,6 +82,7 @@ def test_launcher_reports_not_installed(tmp_path, monkeypatch, capsys):
     # launcher exits 2 with a clear message (so the wrapper triggers install).
     monkeypatch.setenv("AUTOGMX_APP_ROOT", str(tmp_path))
     monkeypatch.setenv("AUTOGMX_RUNTIME_PREFIX", str(tmp_path / "runtime"))
+    monkeypatch.setattr("installer.runtime_pointer.resolve_runtime", lambda _prefix: None)
     import launcher
     launcher = importlib.reload(launcher)
     assert launcher.main(["gui"]) == 2

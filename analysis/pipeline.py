@@ -1425,7 +1425,9 @@ def _analyze_replica(
         len(standard.get("warnings", [])),
     )
     animation: dict[str, Any] = {}
-    if config.get("analysis", {}).get("trajectory_animation", False) and "trajectory_animation" not in blocked_selection:
+    run_animation = (bool(config.get("analysis", {}).get("trajectory_animation", False))
+                     and "trajectory_animation" not in blocked_selection)
+    if run_animation:
         runner.raise_if_cancelled()
         from .animation import generate_trajectory_animation
 
@@ -1737,8 +1739,9 @@ def _analyze_replica(
             else None
         ),
     )
-    from .animation import record_animation_outcome
-    record_animation_outcome(standard, animation, provenance)
+    if run_animation:
+        from .animation import record_animation_outcome
+        record_animation_outcome(standard, animation, provenance)
     realized_payload = {
         "input_identity": {
             "tpr_sha256": provenance.tpr.sha256,

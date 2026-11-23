@@ -2,25 +2,26 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前源码版本为 **0.6.34**（未发行候选）。截至 2026-10-10 Task 2 文档快照，I1 列表索引别名保护修复已获 Task 1 独立规格 PASS / 质量 APPROVED（0 Critical、0 Important、3 Minor），**最终整合复审待完成**；后续独立结论见本机 `D:\autogmx\tmp\sdd\2026-10-10-i1-pointer-protection\final-integration-review.md`。新 RED 01：53 failed / 16 passed / 19 deselected / 11.80 s（含一项后来修正的控制测试断言）；RED 02：52 failed / 17 passed / 19 deselected / 10.26 s；二者 exit 1、无 warnings/skips/xfails。新 focused：119 passed / 20.03 s / exit 0，无 warnings/skips/xfails；17 文件 covering：524 passed / 3 Windows symlink 权限 skips / 157 未抑制 XTCReader warnings / 585.92 s / exit 0，无 failures/xfails/subtests。三项 Minor 是 reader 清理告警、独立日志的 172 TPR CRITICAL 加 1 netCDF4 warning、4 条 Git LF-to-CRLF 提示，继续单独跟踪；M1 fixture/JUnit 债务未豁免。此前独立复审的 **I2–I6 ADDRESSED / I1 NOT ADDRESSED（5/6）**与别名诊断 1 failed / 0.83 s / exit 1 保留为修复前历史。既有 v0.6.33 UU 仍为 45 项：27 SUCCESS / 12 SUSPECT / 4 INVALID / 2 BLOCKED，18 项解释抑制；科学数值、身份及 digest 未变。旧 43 项派生校验、52 页 PDF 视觉 PASS、97-pass 定向和 556-pass 覆盖均为本次 I1 修复前证据；本次仅重核原文件/PDF 哈希，没有重新渲染。原全量 4722 passed / 2 failed / 46 skipped / 2 xfailed / 220 warnings / 12 subtests / 1986.97 s、旧 533 passed / 3 skipped / 162 warnings / 923.85 s、fixture-only 的 5 passed / 1 warning / 7.08 s 和 121 passed / 13 warnings / 21.89 s、版本/打包契约 186 passed / 7 skipped / 118.71 s 均保留且不相加，不宣称 all-full GREEN。只读版本检查仍为 0.6.34；29 份历史说明与五处 live 身份不变。未提交、打包、推送或执行新的 UU/GROMACS/Linux/HPC/远程 GUI 运行；源码闭合与部署验证分开。详见[更新说明索引](docs/updates/README.md)、[本版记录](docs/updates/v0.6.34.md)及[I1 设计](docs/updates/2026-10-10-i1-list-pointer-protection-design.md)和[计划](docs/updates/2026-10-10-i1-list-pointer-protection-plan.md)。
+> 当前版本为 **0.6.35 GUI V18 预发布**。可从 GitHub Releases 获取 Windows 启动源码 ZIP 和 Linux 桌面 TAR.GZ。查看[发布说明](docs/updates/v0.6.35.md)、[界面截图](docs/updates/gui-v18/)和[验证结果](docs/updates/GUI_V18_REGRESSION_REPORT.md)。
 
 ## Release version synchronization
 
 正式发行前先准备匹配的发布记录，再按以下顺序执行：
 
 ```text
-python packaging/versioning.py set 0.6.34
+python packaging/versioning.py set 0.6.35
 python packaging/versioning.py check
-python packaging/build_release_archives.py --source-only --output-dir D:\autogmx\releases\v0.6.34
-python packaging/build_server_release.py --linux-only --output-dir D:\autogmx\releases\v0.6.34 --release-version 0.6.34
+python packaging/build_release_archives.py --source-only --output-dir D:\autogmx\releases\v0.6.35
+python packaging/build_server_release.py --linux-only --output-dir D:\autogmx\releases\v0.6.35 --release-version 0.6.35
 ```
 
-版本契约测试仍检查通用 `dist/v0.6.34` 命令文本；本机实际生成请使用上面的 `D:\autogmx\releases` 路径，避免把新归档写回 C:。本次未执行打包命令。
-`python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.34 --release-version 0.6.34`
+也可将 Linux 服务端归档输出到项目内的发行目录。
+
+`python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.35 --release-version 0.6.35`
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。
 
-Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.34` 传入，包装器会原样交给 Python 发行入口。源码测试、源码 ZIP、Linux TAR.GZ 和真实远程复测分别记录，不互相替代。
+Windows 成对发行可直接双击 `Build-AutoGMX-Releases.bat`；无参数时保留现有的当前版本路径，也可将显式版本通过 `-ReleaseVersion 0.6.35` 传入，包装器会原样交给 Python 发行入口。源码测试、源码 ZIP、Linux TAR.GZ 和真实远程复测分别记录，不互相替代。
 
 ## 0.6.34 Analysis Narrative, Metadata and Diagnostics Closure（Task 2 快照：待最终整合复审，未发行）
 

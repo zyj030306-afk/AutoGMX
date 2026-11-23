@@ -45,7 +45,11 @@ def test_three_route_cards_show_tradeoffs_status_and_eta() -> None:
 def test_route_specific_configuration_round_trips() -> None:
     app, panel = _panel()
     panel.route_cards["mcpb"].button.click()
-    panel.mcpb_engine.setCurrentIndex(panel.mcpb_engine.findData("manual"))
+    assert not panel.mcpb_executable.isEnabled()
+    assert not panel.mcpb_gaussian.isEnabled()
+    panel.mcpb_engine.setCurrentIndex(panel.mcpb_engine.findData("gaussian"))
+    assert panel.mcpb_executable.isEnabled()
+    assert panel.mcpb_gaussian.isEnabled()
     panel.mcpb_gaussian.method.setText("PBE0")
     panel.mcpb_gaussian.basis.setText("def2SVP")
     panel.mcpb_gaussian.resources["cores"].setValue(4)
@@ -55,7 +59,7 @@ def test_route_specific_configuration_round_trips() -> None:
     assert center["route"] == "mcpb"
     assert center["confirmed_ph"] == 7.4
     assert center["multiplicity"] == 2
-    assert center["mcpb"]["qm_engine"] == "manual"
+    assert center["mcpb"]["qm_engine"] == "gaussian"
     assert center["mcpb"]["method"] == "PBE0"
     assert center["mcpb"]["basis"] == "def2SVP"
     assert center["mcpb"]["cores"] == 4
