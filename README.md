@@ -1,8 +1,35 @@
-# AutoGMX：Python + GROMACS 自动分子动力学工作流
+# AutoGMX
+
+基于 GROMACS 的图形化分子动力学工作台，提供分子对接、MD 模拟、轨迹分析和批量比较。
+
+## V20 下载
+
+当前预览为 **v0.6.35 · GUI V20**。仓库为私有，请先登录有访问权限的 GitHub 账号。
+
+| 平台 | 下载 | 校验 |
+| --- | --- | --- |
+| Windows | [源码包（ZIP）](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.35/AutoGMX-Source-v0.6.35-GUI-V20.zip) | [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.35/AutoGMX-Source-v0.6.35-GUI-V20.zip.sha256) |
+| Linux | [桌面版（TAR.GZ）](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.35/AutoGMX-Linux-Desktop-v0.6.35-GUI-V20.tar.gz) | [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.35/AutoGMX-Linux-Desktop-v0.6.35-GUI-V20.tar.gz.sha256) |
+
+[查看全部发布附件](https://github.com/zyj030306-afk/AutoGMX/releases/tag/v0.6.35)
+
+## 第一次启动
+
+1. 下载对应平台的压缩包，完整解压到独立文件夹。
+2. **Windows** 进入解压后的文件夹，双击 `AutoGMX.bat`。这个源码包通过批处理文件启动。
+3. **Linux** 在图形桌面的终端进入解压后的文件夹，运行 `./AutoGMX.sh`。
+4. 启动器会检查运行环境。需要安装依赖时，先核对安装向导中的下载项目，再确认继续。
+
+进入工作台后，可选择分子对接、已有结构直接 MD、轨迹分析、批量比较或继续已有项目。V20 压缩包内的 `docs/updates/GUI_V20_IMPLEMENTATION_REPORT.md` 和 `docs/updates/gui-v20/` 分别提供实施说明和界面截图。
+
+## 历史版本与进阶文档
+
+<details>
+<summary>展开历史版本、配置说明和命令行示例</summary>
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前版本为 **0.6.10**（2026-09-07 整合版，含界面文字换行修复）。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
+> **历史版本 0.6.10**（2026-09-07 整合版，含界面文字换行修复）。默认“标准结构 MD”是 EM 后分叉的 3 个独立 100 ns 重复；普通模板和专家图形状态机共用同一工作流定义，并提供分级 EM、升温、NPT 质量门、断点续跑、逐重复分析及等权联合分析。
 
 ## 0.6.10 整合版
 
@@ -802,3 +829,5 @@ autogmx console --config "D:\my project\config\project.yaml" stop
 ```
 
 GUI 的“控制台”标签页提供同样的项目级命令和实时输出。`stop` 只表示安全停止请求已发送；请用 `status` 查询退出情况。
+
+</details>
