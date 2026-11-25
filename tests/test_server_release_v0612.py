@@ -36,6 +36,10 @@ def test_linux_release_has_platform_name_checksum_and_no_zip(tmp_path: Path) -> 
     prefix = f"AutoGMX-Linux-v{VERSION}/"
     with tarfile.open(result.tarball, "r:gz") as archive:
         names = archive.getnames()
+        for launcher in ("AutoGMX.sh", "install.sh", "run-autogmx.sh"):
+            member = archive.getmember(prefix + launcher)
+            assert member.mode & 0o111
+        assert prefix + "USER_GUIDE.md" in names
         assert prefix + f"docs/updates/v{VERSION}.md" in names
         assert {
             prefix + "docs/updates/GUI_CONTRACT_V13_PRE_REPAIR_AUDIT.md",

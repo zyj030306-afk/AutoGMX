@@ -50,11 +50,13 @@ DIRECTORIES = (
     "environment", "examples", "installer", "packaging", "server",
     "templates", "tests", "vendor", "virtualization", "workflow",
 )
+DESKTOP_SHELL_LAUNCHERS = ("AutoGMX.sh", "install.sh", "run-autogmx.sh")
 ROOT_FILES = (
-    "autogmx_wsl.py", "Dockerfile", "docker-compose.yml", "environment-python.yml",
+    *DESKTOP_SHELL_LAUNCHERS,
+    "AGENTS.md", "autogmx_wsl.py", "Dockerfile", "docker-compose.yml", "environment-python.yml",
     "environment.yml", "install.py", "INSTALLATION.md", "launcher.py",
     "md_workflow.py", "docs/updates/MODIFICATION_NOTES.md", "docs/updates/MODIFIED_FILES_V0612.md",
-    "pyproject.toml", "README.md", "requirements.txt", "uninstall.py",
+    "pyproject.toml", "README.md", "requirements.txt", "uninstall.py", "USER_GUIDE.md",
     "version.py", "visual_installer.py", "WSL_COMPATIBILITY.md",
     "docs/updates/ANALYSIS_V9_PRE_REPAIR_AUDIT.md",
     "docs/updates/ANALYSIS_SCIENTIFIC_CORRECTNESS_V9_REPORT.md",
@@ -211,13 +213,20 @@ def _linux_archive_entries(root: Path, prefix: str) -> list[tuple[Path, str]]:
     ]
 
 
+def _archive_mode(source: Path) -> int:
+    if source.name in DESKTOP_SHELL_LAUNCHERS or (
+        source.parent.name in {"server", "slurm"} and source.suffix in {"", ".sh", ".slurm"}
+    ):
+        return 0o755
+    return 0o644
+
+
 def _write_zip(path: Path, entries: list[tuple[Path, str]], notes_name: str, notes: bytes) -> None:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for source, target in entries:
             info = zipfile.ZipInfo(target, FIXED_ZIP_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
-            mode = 0o755 if source.parent.name in {"server", "slurm"} and source.suffix in {"", ".sh", ".slurm"} else 0o644
-            info.external_attr = (mode & 0xFFFF) << 16
+            info.external_attr = _archive_mode(source) << 16
             archive.writestr(
                 info,
                 sanitized_archive_payload(source) or source.read_bytes(),
@@ -237,10 +246,7 @@ def _write_tar_gz(path: Path, entries: list[tuple[Path, str]], notes_name: str, 
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     info.mtime = 0
-                    if source.parent.name in {"server", "slurm"} and source.suffix in {"", ".sh", ".slurm"}:
-                        info.mode = 0o755
-                    else:
-                        info.mode = 0o644
+                    info.mode = _archive_mode(source)
                     payload = sanitized_archive_payload(source)
                     if payload is not None:
                         info.size = len(payload)
