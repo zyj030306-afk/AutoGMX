@@ -40,7 +40,8 @@ SOURCE_DIRS = (
     "packaging", "runtime", "server", "templates", "tests", "vendor", "virtualization", "workflow",
 )
 SOURCE_FILES = (
-    ".dockerignore", "AGENTS.md", "Dockerfile", "docker-compose.yml", "autogmx_wsl.py", "environment-python.yml",
+    ".dockerignore", ".gitattributes", "AGENTS.md", "Dockerfile", "docker-compose.yml", "autogmx_wsl.py",
+    "environment-python.yml",
     "environment-python-win.yml", "environment.yml", "exe_bootstrap.py",
     "build-windows-exe.ps1", "Build-AutoGMX-Windows.bat", "Build-AutoGMX-Releases.bat", "install.py",
     "install.ps1", "install.sh", "INSTALLATION.md", "launcher.py", "md_workflow.py", "uninstall.py",
