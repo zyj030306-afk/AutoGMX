@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 from shiboken6 import delete, isValid
 
 from analysis.comparison import ComparisonRequest
+from analysis.standalone import AnalysisInputs
 from app.gui import main_window as gui
 
 
@@ -74,8 +75,10 @@ def spin_until(predicate):
 def context(tmp_path, monkeypatch):
     callbacks = []
     monkeypatch.setattr(gui.QTimer, "singleShot", lambda _ms, cb: callbacks.append(cb))
-    monkeypatch.setattr(gui, "restore_comparison_request",
-                        lambda *_a, **_k: SimpleNamespace(state="runnable", message=""))
+    from app.gui import comparison_worker
+
+    monkeypatch.setattr(comparison_worker, "restore_comparison_request",
+                        lambda *_a, **_k: SimpleNamespace(state="runnable", publications={}))
     monkeypatch.setattr(gui.AnalysisPage, "_start_vmd_probe", lambda *_a, **_k: None)
     page = gui.AnalysisPage(start_background_checks=False)
     callbacks.clear()
@@ -85,6 +88,11 @@ def context(tmp_path, monkeypatch):
     report.write_bytes(b"original completed report")
     source = tmp_path / "scientific-source.dat"
     source.write_bytes(b"1.0 2.0 3.0\n")
+    monkeypatch.setattr(page, "_queue_analysis_start_refresh", lambda *_: page._refresh_analysis_start())
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
+    page._inputs = AnalysisInputs(topology=source, coordinates=source)
+    page._analysis_env_ready = True
+    page.output.setText(str(tmp_path / "analysis"))
     request = ComparisonRequest("ref", ("cmp",), ("rmsd",), root,
                                 system_colors=(("ref", "#111111"), ("cmp", "#222222")))
     results = (object(),)

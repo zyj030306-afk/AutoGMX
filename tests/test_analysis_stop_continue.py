@@ -23,11 +23,18 @@ from test_analysis_single_startup_ownership import admission_page, wait_until
 def waiting_environment(tmp_path, monkeypatch, app):
     page = admission_page(tmp_path, monkeypatch)
     page.start_ns.setValue(1.25)
-    page._analysis_env_ready = False
+    initialize = page._initialize_single_freeze
+
+    def expire_environment(*args):
+        page._analysis_env_ready = False
+        initialize(*args)
+
+    with monkeypatch.context() as dispatch:
+        dispatch.setattr(page, "_initialize_single_freeze", expire_environment)
+        page.run_button.click()
     waiting = []
     monkeypatch.setattr(page, '_start_analysis_environment_process',
                         lambda **kwargs: waiting.append(kwargs))
-    page.run_button.click()
     wait_until(app, lambda: bool(waiting))
     assert waiting == [{"repair": False, "resume_analysis": True}]
     assert page._single_freeze_task is None
@@ -334,6 +341,7 @@ def test_changed_output_starts_fresh_request(tmp_path, monkeypatch, keep_qapplic
     page.output.setText(str(fresh))
     page.start_ns.setValue(2.5)
     page._analysis_env_ready = True
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     launched = []
     monkeypatch.setattr(gui, 'StandaloneAnalysisWorker',
                         lambda *a, **k: _ScientificProbe(lambda: launched.append(a)))
@@ -382,7 +390,11 @@ def test_batch_entry_keeps_existing_dispatch(tmp_path, monkeypatch, keep_qapplic
     before = snapshot(tmp_path / 'analysis')
     page._dataset_discovery = object()
     page._analysis_env_ready = True
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     plan, comparison, started = object(), object(), []
+    from workflow.task_readiness import TaskReadiness
+    monkeypatch.setattr(page, "_analysis_start_readiness", lambda **_: TaskReadiness())
+    page._refresh_analysis_start()
     monkeypatch.setattr(page, '_build_batch_plan', lambda: plan)
     monkeypatch.setattr(page, '_build_comparison_request', lambda value: comparison)
     monkeypatch.setattr(page, '_start_batch', lambda *args: started.append(args))
@@ -563,7 +575,12 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
     root = tmp_path / 'analysis'
     request_bytes = (root / 'request.json').read_bytes()
     runtime = tmp_path / 'runtime'
-    (runtime / 'install').mkdir(parents=True)
+    install_dir = runtime / 'install'
+    install_dir.mkdir(parents=True)
+    python_prefix = Path(sys.executable).parent if sys.platform == "win32" else Path(sys.executable).parent.parent
+    (install_dir / "installation.json").write_text(json.dumps({
+        "environment_prefix": str(python_prefix), "gromacs_command": sys.executable,
+    }))
     monkeypatch.setattr(gui, 'RUNTIME_PREFIX', runtime)
     launch = gui.AnalysisPage._start_analysis_environment_process.__get__(page)
     monkeypatch.setattr(page, '_start_analysis_environment_process', launch)
@@ -620,7 +637,9 @@ def test_environment_stop_accepts_only_owned_exit_and_allows_retry(tmp_path, mon
         old.started.emit()
         assert page._analysis_env_process is new and new.state() == QProcess.Running
         assert before == (page.analysis_env_status.text(), page.log.toPlainText())
-        (runtime / 'install/analysis-environment.json').write_text('{"core_ready":true}')
+        (runtime / 'install/analysis-environment.json').write_text(json.dumps({
+            "core_ready": True, "environment_prefix": str(python_prefix), "gromacs_command": sys.executable,
+        }))
         gates[1][1].touch()
         wait_until(app, lambda: page._analysis_env_process is None)
         assert not stop_files[1].parent.exists()

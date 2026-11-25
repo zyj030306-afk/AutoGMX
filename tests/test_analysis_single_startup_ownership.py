@@ -33,8 +33,10 @@ def admission_page(tmp_path, monkeypatch):
     page._inputs = _page(tmp_path)._inputs
     page.output.setText(str(tmp_path / 'analysis'))
     page._analysis_env_ready = True
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     monkeypatch.setattr(page, '_selected_flags', lambda: ['rmsd'])
     monkeypatch.setattr(page, '_selected_residue_workflow_request', lambda *a, **k: None)
+    page._refresh_analysis_start()
     monkeypatch.setattr(standalone, 'choose_analysis_sampling',
                         lambda *a, **k: {'selected_interval_frames': 100})
     monkeypatch.setattr(gui.QMessageBox, 'critical', lambda *a: None)
@@ -272,7 +274,6 @@ def test_post_freeze_state_save_failure_finalizes_without_rewriting_evidence(
 ):
     app = keep_qapplication_alive
     page = admission_page(tmp_path, monkeypatch)
-    page._analysis_env_ready = False
     held = barriers()
     callbacks, transitions, errors = [], [], []
     original_transition = gui.transition_resume_state
@@ -328,6 +329,7 @@ def test_post_freeze_state_save_failure_finalizes_without_rewriting_evidence(
         assert {name: (root / name).read_bytes() for name in before} == before
         monkeypatch.setattr(gui, 'transition_resume_state', original_transition)
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page.output.setText(str(tmp_path / 'fresh-retry'))
         explicit_retry(page, monkeypatch, app)
         assert {name: (root / name).read_bytes() for name in before} == before

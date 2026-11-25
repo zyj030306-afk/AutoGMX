@@ -154,6 +154,42 @@ def test_project_without_auto_parameterization_starts_validate_directly(
     app.processEvents()
 
 
+@pytest.mark.parametrize("windows,backend,missing", [
+    (True, "windows", ()),
+    (True, "windows", ("antechamber",)),
+    (False, "auto", ()),
+    (False, "auto", ("antechamber",)),
+    (True, "auto", ()),
+])
+def test_native_ligand_preflight_uses_cli_without_wsl_prompt(
+    tmp_path, monkeypatch, windows, backend, missing,
+):
+    from workflow import environment, wsl_backend
+
+    app, page = _page()
+    config_path = tmp_path / "project.yaml"
+    config = {"execution": {"ligand_backend": backend}, "ligand": {"parameterization": "acpype"}}
+    monkeypatch.setattr(gui, "should_use_wsl_for_ligand",
+                        lambda config: wsl_backend.should_use_wsl_for_ligand(config, windows=windows))
+    monkeypatch.setattr(environment, "find_optional_tools",
+                        lambda names: {name: None if name in missing else name for name in names})
+    monkeypatch.setattr(gui, "recent_wsl_ligand_environment",
+                        lambda *_: pytest.fail("native route should not read WSL evidence"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: pytest.fail("unexpected install prompt"))
+    calls = []
+    monkeypatch.setattr(page, "_start_workflow_process", lambda *args: calls.append(args))
+
+    page._begin_saved_preflight(config_path, config)
+
+    assert calls and calls[0][1] == "validate"
+    assert page.can_start_project_task("parameterize", config) is not bool(missing)
+    assert page.can_start_project_task("validate", config)
+    if missing:
+        assert "原生环境缺少命令：antechamber" in page.log.toPlainText()
+    page.deleteLater()
+    app.processEvents()
+
+
 def test_recent_verified_ligand_environment_skips_install_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

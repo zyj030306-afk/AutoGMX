@@ -35,7 +35,14 @@ PALETTE: dict[str, str] = {
     "console_bg": "#0E1D26",    # signature: instrument console panel
     "console_fg": "#BFE3DF",    # console text
     "danger": "#B23A2E",        # reserved for errors only
+    "success": "#256548",
+    "warning": "#855819",
+    "danger_surface": "#FFF1EE",
 }
+
+SPACING = {"micro": 4, "control": 8, "form": 12, "panel": 16, "section": 24, "page": 32}
+TYPOGRAPHY = {"page": "17pt", "section": "11pt", "label": "10pt", "hint": "9pt"}
+RADIUS = {"control": 6, "panel": 8}
 
 # Font stack that stays legible for a Chinese-language scientific UI.
 _FONT_FAMILIES = [
@@ -213,7 +220,60 @@ def build_stylesheet() -> str:
         color: {p['accent_dk']};
         font-weight: 600;
     }}
-    QLabel#PageTitle {{ font-weight: 700; font-size: 23px; color: {p['ink']}; }}
+    QFrame#WorkspaceHeader {{
+        background: {p['surface']}; border-bottom: 1px solid {p['border']};
+    }}
+    QLabel#WorkspaceProduct {{ font-weight: 700; font-size: {TYPOGRAPHY['section']}; }}
+    QLabel#WorkspaceContext, QLabel#NavigationGroup {{
+        color: {p['muted']}; font-size: {TYPOGRAPHY['hint']};
+    }}
+    QLabel#WorkspaceContext[environmentState="ready"] {{ color: {p['success']}; }}
+    QLabel#WorkspaceContext[environmentState="warning"] {{ color: {p['warning']}; }}
+    QLabel#NavigationGroup {{ padding: {SPACING['control']}px 6px 2px 6px; font-weight: 600; }}
+    QFrame#WorkflowNavigation {{
+        background: {p['surface_alt']}; border: 1px solid {p['border']};
+        border-radius: {RADIUS['panel']}px;
+    }}
+    QPushButton#WorkflowStep {{
+        background: transparent; border: 1px solid transparent;
+        border-radius: {RADIUS['control']}px; min-width: 0; padding: 5px 4px;
+    }}
+    QPushButton#WorkflowStep:hover {{ background: {p['surface']}; }}
+    QPushButton#WorkflowStep:checked {{
+        background: {p['accent_soft']}; color: {p['accent_dk']};
+        border-color: {p['accent_soft']}; font-weight: 700;
+    }}
+    QPushButton#WorkflowStep:focus {{ border-color: {p['accent']}; }}
+    QPushButton#Tertiary {{
+        background: transparent; color: {p['accent_dk']}; border-color: {p['border']};
+    }}
+    QPushButton#Tertiary:hover {{ background: {p['accent_soft']}; }}
+    QPushButton#Tertiary:disabled {{ color: {p['muted']}; background: transparent; }}
+    QLabel#LiveSummary {{
+        background: {p['surface_alt']}; border: 1px solid {p['border']};
+        border-radius: {RADIUS['panel']}px; padding: {SPACING['control']}px;
+    }}
+    QPushButton#TaskTile {{
+        text-align: left; padding: 12px 16px; min-height: 40px;
+        font-weight: 600; border-color: {p['border']}; background: {p['surface']};
+        border-radius: {RADIUS['panel']}px;
+    }}
+    QPushButton#TaskTile:hover, QPushButton#TaskTile:focus {{
+        background: {p['accent_soft']}; border-color: {p['accent']};
+    }}
+    QPushButton#DangerCritical {{
+        background: {p['danger']}; color: white; border-color: {p['danger']};
+        font-weight: 700;
+    }}
+    QPushButton#DangerCritical:focus {{ border-color: {p['ink']}; }}
+    QPushButton#DangerCritical:hover {{ background: #923026; }}
+    QToolButton[popupMode="2"] {{
+        border: 1px solid {p['border']}; border-radius: {RADIUS['control']}px;
+        background: {p['surface']}; padding: 5px 14px 5px 6px;
+    }}
+    QToolButton[popupMode="2"]:focus {{ border-color: {p['accent']}; }}
+    QPushButton#DangerCritical:disabled {{ background: {p['surface_alt']}; color: {p['muted']}; }}
+    QLabel#PageTitle {{ font-weight: 700; font-size: {TYPOGRAPHY['page']}; color: {p['ink']}; }}
     QToolButton#SectionDisclosure {{
         text-align: left; border: 1px solid {p['border']}; border-radius: 6px;
         padding: 6px 10px; background: {p['surface']}; color: {p['ink']};

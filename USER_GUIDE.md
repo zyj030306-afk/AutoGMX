@@ -451,13 +451,33 @@ python install.py remove-gromacs --prefix [local Windows user home]\AppData\Loca
 
 ### 使用 AutoDock Vina 对接
 
-1. 打开「分子对接」，拖入已清理的刚性蛋白受体（PDB 或 PDBQT）和一个有 3D 坐标的小分子配体（SDF、MOL2 或 PDBQT）。先检查受体保留的水、辅因子和金属，以及配体的立体化学与质子化状态。
-2. 在「Vina 程序」选择本机的 Vina 1.2+ 可执行文件。PDBQT 直接进入对接。PDB、SDF 和 MOL2 由选中的 Meeko 或 Open Babel 准备。Meeko 的配体输入需包含显式氢。高级参数中可指定对应的 Python 或 Open Babel 程序路径。
+1. 打开「分子对接」，拖入已清理的刚性蛋白受体（PDB 或 PDBQT）和一个有 3D 坐标的小分子配体（PDB、SDF、MOL2 或 PDBQT）。先检查受体保留的水、辅因子和金属，以及配体的立体化学与质子化状态。
+2. 在「Vina 程序」选择本机的 Vina 1.2+ 可执行文件。PDBQT 直接进入对接。受体 PDB 与配体 SDF/MOL2 按所选方式准备，Meeko 的配体输入需包含显式氢。PDB 配体由 Open Babel 转为 PDBQT，请核对转换前后的键级和质子化状态。高级参数中可指定对应的 Python 或 Open Babel 程序路径。
 3. 以 Å 为单位填写盒中心和三轴边长，也可以导入 Vina 盒配置、按同坐标系的参考配体估算，或用留边覆盖整个受体。
 4. 选择搜索精度或自定义搜索强度，设置保留构象数。高级参数提供 Vina/Vinardo、能量窗口、构象最小 RMSD、网格间距、线程数和随机种子。
 5. 点击「开始对接」。结果目录包含 `poses.pdbqt`、`best_pose.pdbqt`、`scores.csv`、`box.txt`、`docking.json` 和运行日志。表中的分数是所选评分函数的预测结果。
 
 图形界面调用已安装的工具。[AutoDock Vina 官方发行页](https://github.com/forlilab/AutoDock-Vina/releases) · [Meeko 配体准备](https://meeko.readthedocs.io/en/develop/lig_prep_basic.html)
+
+### 选择其他对接引擎
+
+在「分子对接」顶部选择引擎。指定本机已安装的可执行文件，或留空由软件在 PATH 中查找。需要许可证的引擎由其原厂程序检查授权。每个引擎使用自己的结合位点和评分设置。
+
+| 引擎 | 准备的输入 | 原生结果 |
+| --- | --- | --- |
+| [AutoDock 4 / AutoGrid 4](https://autodock.scripps.edu/wp-content/uploads/sites/56/2021/10/AutoDock4.2.6_UserGuide.pdf) | DPF 和已有网格。也可在同一目录提供 GPF 并先生成网格 | DLG 构象及评分 |
+| [UCSF DOCK 6](https://dock.compbio.ucsf.edu/DOCK_6/dock6_manual.htm) | 批处理 IN 和其引用的球体、网格、蛋白及配体 | 通常是 配置前缀_scored.mol2 |
+| [3D-DOCK](https://www.sbg.bio.ic.ac.uk/docking/download.html) | FTDock 用两份已预处理蛋白，RPScore 用 FTDock 候选和矩阵，MultiDock 用已准备复合物、控制及侧链能量文件 | 候选 DAT、重评分 DAT、精修 PDB |
+| [OpenEye FRED](https://docs.eyesopen.com/applications/oedocking/tutorial/fred_tutorial.html) | 含位点的受体和三维配体库，可设置搜索分辨率和每个配体的构象数 | SDF、原生评分文本 |
+| [Surflex-Dock](https://optibrium.com/wp-content/uploads/2025/04/Surflex-Manual.pdf) | forcegen 生成的 SFDB、protomol、corevox、蛋白 MOL2，可选几何、筛选或高精度预设 | MOL2 和原生打分日志 |
+| [BioSolveIT FlexX](https://www.biosolveit.de/wp-content/themes/biosolveit/downloads/FlexX-UserGuide.pdf) | PDB 受体、三维待对接配体、同坐标系位点参考配体，可设置构象数 | SDF |
+| [Schrödinger Glide](https://learn.schrodinger.com/public/python_api/2026-1/api/schrodinger.application.glide_ws.nodes.html) | Maestro 导出的对接 IN、受体网格和配体 | MAE、MAEGZ 或 SDF |
+| [CCDC GOLD](https://www.ccdc.cam.ac.uk/media/gold-1.pdf) | Hermes 导出的 gold.conf 和其依赖 | MOL2 或 SDF |
+| [Molegro Virtual Docker](https://molexus.io/molegro-virtual-docker/) | Docking Wizard 导出的 mvdscript 与工作区，设置构象导出 | MOL2 或 SDF |
+
+DOCK 6、Glide、GOLD 和 MVD 需要填写本次作业将生成的一个原生文件相对路径。使用专用的本地作业目录，保持配置和引用文件的位置关系。AutoGMX 在原配置目录运行引擎，保存调用参数及实时日志到所选输出父目录下的新任务目录。若预期文件已存在，或执行后未得到可识别的原生记录，界面会给出对应提示。
+
+Glide 通过本机 Job Control 执行，可在 Maestro Job Monitor 停止。原生结果行可双击打开文件所在目录。各引擎评分的单位、方向和含义以各自手册为准。
 
 ### 第 1 步：选择结构文件
 

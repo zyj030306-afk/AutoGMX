@@ -64,9 +64,18 @@ def test_another_runner_disables_start_without_claiming_a_checkpoint(tmp_path, m
     run = tmp_path / 'run'
     run.mkdir()
     (run / 'md_100ns.mdp').write_text(' dt = 0.002\n nsteps = 50000000 ; comment\n')
+    (tmp_path / 'prepared-md.json').write_text(
+        '{"schema":"autogmx.prepared-md.v1","backend":"local-wsl-cuda-2026.3"}'
+    )
+    for stage, *_ in prepared_md.STAGES:
+        if stage != 'md_100ns':
+            (run / f'{stage}.mdp').write_text('nsteps = 1')
+    for filename in ('ionized.gro', 'system-restrained.top'):
+        (run / filename).write_text('fixture')
     prepared_md.status_update(tmp_path, 'md_100ns', 'running')
     page = prepared_md_page.PreparedMdPage()
     page.root = tmp_path
+    monkeypatch.setattr(page, '_runtime_ready', lambda: True)
     monkeypatch.setattr(prepared_md_page, 'runner_active', lambda _root: True)
     page._refresh()
     assert '运行中' in page.stage.text()

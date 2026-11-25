@@ -15,8 +15,8 @@ from workflow.components import identify_components
 
 
 RECEPTOR_SUFFIXES = (".pdb", ".pdbqt")
-LIGAND_SUFFIXES = (".sdf", ".mol2", ".pdbqt")
-REFERENCE_SUFFIXES = (*LIGAND_SUFFIXES, ".pdb", ".gro")
+LIGAND_SUFFIXES = (".pdb", ".sdf", ".mol2", ".pdbqt")
+REFERENCE_SUFFIXES = (*LIGAND_SUFFIXES, ".gro")
 AXES = "xyz"
 BOX_KEYS = tuple(f"{kind}_{axis}" for kind in ("center", "size") for axis in AXES)
 
@@ -173,24 +173,40 @@ def validate_prepared_input(path: Path, *, ligand: bool) -> None:
         raise ValueError("受体 PDBQT 含扭转树。请提供刚性受体。")
 
 
-def create_docking_job(
-    receptor: Path, ligand: Path, output: Path, box: DockingBox, options: VinaOptions,
-    *, vina: str, preparation: str, preparation_program: str,
-) -> DockingJob:
+def validate_vina_inputs(receptor: Path, ligand: Path) -> tuple[Path, Path]:
     receptor = _structure_file(receptor, RECEPTOR_SUFFIXES, "受体")
     ligand = _structure_file(ligand, LIGAND_SUFFIXES, "配体")
     for structure, is_ligand in ((receptor, False), (ligand, True)):
         _require_single_structure(structure)
         if structure.suffix.lower() == ".pdbqt":
             validate_prepared_input(structure, ligand=is_ligand)
-    vina_path = find_executable(vina, "vina", " AutoDock Vina 1.2+")
-    needs_preparation = any(path.suffix.lower() != ".pdbqt" for path in (receptor, ligand))
-    if preparation not in {"meeko", "openbabel"}:
+    return receptor, ligand
+
+
+def vina_preparation_methods(receptor: Path, ligand: Path, preference: str) -> dict[str, str]:
+    """Select the converter for each input that needs PDBQT preparation."""
+    if preference not in {"meeko", "openbabel"}:
         raise ValueError("请选择一种 PDBQT 转换方法。")
-    prep = ""
-    if needs_preparation:
-        default, label = ("obabel", " Open Babel") if preparation == "openbabel" else ("", " Meeko Python")
-        prep = find_executable(preparation_program, default, label)
+    return {
+        role: "openbabel" if role == "ligand" and path.suffix.lower() == ".pdb" else preference
+        for role, path in (("receptor", receptor), ("ligand", ligand))
+        if path.suffix and path.suffix.lower() != ".pdbqt"
+    }
+
+
+def create_docking_job(
+    receptor: Path, ligand: Path, output: Path, box: DockingBox, options: VinaOptions,
+    *, vina: str, preparation: str, preparation_program: str, openbabel_program: str = "",
+) -> DockingJob:
+    receptor, ligand = validate_vina_inputs(receptor, ligand)
+    vina_path = find_executable(vina, "vina", " AutoDock Vina 1.2+")
+    methods = vina_preparation_methods(receptor, ligand, preparation)
+    converters = {}
+    if "meeko" in methods.values():
+        converters["meeko"] = find_executable(preparation_program, "", " Meeko Python")
+    if "openbabel" in methods.values():
+        program = preparation_program if preparation == "openbabel" else openbabel_program
+        converters["openbabel"] = find_executable(program, "obabel", " Open Babel")
 
     output = output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -203,7 +219,9 @@ def create_docking_job(
             continue
         staged = f"input-{role}{source.suffix.lower()}"
         shutil.copyfile(source, directory / staged)
-        if preparation == "openbabel":
+        method = methods[role]
+        prep = converters[method]
+        if method == "openbabel":
             rigid = ("-xr", "-xc") if role == "receptor" else ()
             command = (prep, staged, "-O", target, "-h", *rigid)
         elif role == "receptor":
@@ -218,7 +236,8 @@ def create_docking_job(
     steps.append(DockingStep("Vina 对接", command, "poses.pdbqt"))
     record = {
         "receptor": str(receptor), "ligand": str(ligand),
-        "preparation": preparation if needs_preparation else "pdbqt",
+        "preparation": "mixed" if len(converters) > 1 else next(iter(converters), "pdbqt"),
+        "preparation_by_role": methods,
         "box": asdict(box), "options": asdict(options), "steps": [asdict(step) for step in steps],
     }
     (directory / "docking.json").write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -233,14 +252,12 @@ class DockingPose:
     rmsd_upper: float
 
 
-def save_docking_results(directory: Path) -> list[DockingPose]:
-    """Validate Vina MODEL blocks and export the top pose and ranking."""
-    target = directory / "poses.pdbqt"
+def _read_pose_blocks(target: Path) -> list[tuple[DockingPose, str]]:
+    """Validate Vina MODEL blocks for publication and selected pose export."""
     if not target.is_file():
         raise ValueError("Vina 没有生成 poses.pdbqt。")
-    poses: list[DockingPose] = []
+    poses: list[tuple[DockingPose, str]] = []
     block: list[str] = []
-    top: list[str] = []
     with target.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             if line.startswith("MODEL "):
@@ -259,15 +276,27 @@ def save_docking_results(directory: Path) -> list[DockingPose]:
                 values = tuple(float(value) for value in scores[0])
                 if not all(math.isfinite(value) for value in values):
                     raise ValueError("Vina 构象包含无效评分。")
-                poses.append(DockingPose(len(poses) + 1, *values))
-                if not top:
-                    top = block
+                poses.append((DockingPose(len(poses) + 1, *values), "".join(block)))
                 block = []
     if block or not poses:
         raise ValueError("Vina 没有输出完整的构象。")
+    return poses
+
+
+def selected_docking_pose(directory: Path, rank: int) -> str:
+    poses = _read_pose_blocks(directory / "poses.pdbqt")
+    if not 1 <= rank <= len(poses):
+        raise ValueError("所选构象不存在。")
+    return poses[rank - 1][1]
+
+
+def save_docking_results(directory: Path) -> list[DockingPose]:
+    """Validate Vina MODEL blocks and export the top pose and ranking."""
+    blocks = _read_pose_blocks(directory / "poses.pdbqt")
+    poses = [pose for pose, _ in blocks]
     with (directory / "scores.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(("rank", "affinity_kcal_mol", "rmsd_lb_angstrom", "rmsd_ub_angstrom"))
         writer.writerows((p.rank, p.affinity, p.rmsd_lower, p.rmsd_upper) for p in poses)
-    (directory / "best_pose.pdbqt").write_text("".join(top), encoding="utf-8")
+    (directory / "best_pose.pdbqt").write_text(blocks[0][1], encoding="utf-8")
     return poses

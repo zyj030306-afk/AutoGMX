@@ -72,7 +72,7 @@ else:
             self.reason_label.setWordWrap(True)
             layout.addWidget(self.reason_label)
 
-            ref_box = QGroupBox("Reference")
+            ref_box = QGroupBox("参考体系（Reference）")
             ref_layout = QVBoxLayout(ref_box)
             self.reference_combo = WheelSafeComboBox()
             self.reference_combo.currentIndexChanged.connect(self._on_reference_changed)
@@ -82,7 +82,7 @@ else:
             ref_layout.addWidget(self.reference_color_button)
             layout.addWidget(ref_box)
 
-            cmp_box = QGroupBox("Comparators")
+            cmp_box = QGroupBox("比较体系（Comparators）")
             cmp_layout = QVBoxLayout(cmp_box)
             self.comparator_list = QListWidget()
             self.comparator_list.setMaximumHeight(132)
@@ -94,7 +94,7 @@ else:
             cmp_layout.addWidget(self.comparator_color_button)
             layout.addWidget(cmp_box)
 
-            metric_box = QGroupBox("Metrics")
+            metric_box = QGroupBox("比较指标")
             metric_layout = QVBoxLayout(metric_box)
             self.metrics_list = QListWidget()
             self.metrics_list.setMaximumHeight(170)
@@ -111,6 +111,7 @@ else:
             self.auto_compare_checkbox.setChecked(False)
             layout.addWidget(self.auto_compare_checkbox)
             self.run_comparison_button = QPushButton("立即运行比较")
+            self.run_comparison_button.setObjectName("Primary")
             self.run_comparison_button.setEnabled(False)
             self.run_comparison_button.clicked.connect(self.runComparisonRequested.emit)
             layout.addWidget(self.run_comparison_button)

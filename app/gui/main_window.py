@@ -22,8 +22,8 @@ from collections.abc import Mapping
 from PySide6.QtCore import QByteArray, QObject, QProcess, QSettings, QSignalBlocker, QThread, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
-    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
     QTabWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
 from .install_wizard import InstallWizard
 from .safe_inputs import StructurePathEdit, WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
 from .docking_page import DockingPage
-from .workspace import ActionGrid, WorkspaceNavigation, WorkspaceTabs, scrollable
+from .workspace import (
+    ActionGrid, PageHeader, StepState, WorkflowNavigation, WorkspaceNavigation, WorkspaceTabs, scrollable,
+)
 from .restart_support import (
     RESTART_FIELDS, OwnedWorkflowProcess, RestartWorker,
     force_registered_project_process_tree,
@@ -45,11 +47,13 @@ from .explicit_buffer_panel import ExplicitBufferPanel
 from .analysis_dataset_panel import AnalysisDatasetPanel
 from .analysis_input_reader import (
     LatestAnalysisInputRead, TopologyCatalogIdentity,
-    dataset_input_fingerprints, read_dataset_discovery, read_topology_discovery,
+    dataset_input_fingerprints, read_completed_md_discovery, read_dataset_discovery, read_topology_discovery,
     topology_version,
 )
 from .analysis_comparison_panel import AnalysisComparisonPanel
-from .comparison_worker import ComparisonColorRerenderWorker, ComparisonWorker, restore_comparison_request
+from .comparison_worker import (
+    ComparisonColorRerenderWorker, ComparisonWorker, read_completed_comparison_batch,
+)
 from .analysis_resume_worker import (
     AnalysisResumeIOWorker, PreparedSingleAnalysis, SingleFrameDecision,
     decode_verified_execution_request,
@@ -80,6 +84,7 @@ from .console_page import ConsolePage
 from analysis.input_datasets import (
     AnalysisDataset,
     AnalysisDatasetDiscovery,
+    DatasetStatus,
 )
 from analysis.batch_analysis import (
     AnalysisBatchState,
@@ -96,7 +101,7 @@ from analysis.resume import (
     adopt_legacy_resume_under_lease,
     inspect_resume, confirm_resume_state, copy_resume_request_as_new,
     transition_resume_state,
-    selected_residue_request_json, big_thesis_request_json, comparison_request_json,
+    selected_residue_request_json, big_thesis_request_json,
 )
 from analysis.residue_selection import ResidueCatalog
 from workflow.charge import ChargeResult, charge_from_itp, estimate_component_charge_automatically
@@ -137,7 +142,7 @@ from workflow.md_restart import (
 )
 from workflow.errors import WorkflowCancelled
 from workflow.heme import HEME_RESIDUES, embedded_heme_components, inspect_heme_centers
-from workflow.heme_plan import heme_route_capabilities
+from workflow.heme_plan import MCPB_REQUIRED_COMMANDS, heme_route_capabilities
 from workflow.progress import (
     LiveEtaTracker, SimulationProgress, collect_heme_route_progress,
     collect_historical_throughput, collect_preparation_activity,
@@ -155,6 +160,8 @@ from workflow.resource_control import (
     memory_limit_gib_from_request, total_memory_gib,
 )
 from workflow.project_requirements import project_environment_requirements
+from workflow.wsl_backend import ligand_backend_mode, should_use_wsl_for_ligand
+from workflow.task_readiness import TaskReadiness, executable_stamp, file_stamp, usable_output_parent
 from workflow.project_catalog import scan_projects
 from workflow.solvent_selection import (
     BUFFER_NAMES, SYSTEM_TYPES, WATER_MODEL_INFO, buffer_preset, compatible_water_models,
@@ -643,6 +650,8 @@ class SmilesLigandWorker(QObject):
 
 
 class ProjectPage(QWidget):
+    analysis_requested = Signal(object)
+
     """Create a project, launch the full pipeline and monitor its progress."""
 
     def __init__(self, parent=None) -> None:
@@ -1457,7 +1466,8 @@ class ProjectPage(QWidget):
 
         essential_form = _configure(QFormLayout())
         self._essential_form = essential_form
-        essential_form.addRow(self._section("结构与组分"))
+        structure_heading = self._section("结构与组分")
+        essential_form.addRow(structure_heading)
         essential_form.addRow("输入结构", input_row)
         essential_form.addRow("项目输出目录", output_row)
         essential_form.addRow("", self.scan_button)
@@ -1467,7 +1477,8 @@ class ProjectPage(QWidget):
         essential_form.addRow(self.ligand_details)
         essential_form.addRow("主配体", self.primary_ligand)
 
-        essential_form.addRow(self._section("体系条件"))
+        system_heading = self._section("体系条件")
+        essential_form.addRow(system_heading)
         essential_form.addRow("模拟模板", self.workflow_template)
         essential_form.addRow("目标 pH（固定质子化状态）", self.ph)
         for label, left, right in (
@@ -1484,7 +1495,12 @@ class ProjectPage(QWidget):
 
         self._ligand_form = ligand_form = _configure(QFormLayout())
         ligand_form.setContentsMargins(0, 0, 0, 0)
-        ligand_form.addRow(self._section("配体参数"))
+        ligand_heading = self._section("配体参数")
+        essential_form.addRow(ligand_heading)
+        self.ligand_empty_hint = QLabel("识别结构并选择配体后可设置参数来源和净电荷。")
+        self.ligand_empty_hint.setObjectName("Hint")
+        self.ligand_empty_hint.setWordWrap(True)
+        essential_form.addRow(self.ligand_empty_hint)
         ligand_form.addRow("当前配体", self.ligand_parameter_target)
         ligand_form.addRow("参数来源", self.ligand_method)
         ligand_charge_row = QHBoxLayout()
@@ -1514,7 +1530,8 @@ class ProjectPage(QWidget):
         smiles_layout.addWidget(self.smiles_charge)
         smiles_layout.addWidget(self.smiles_button)
 
-        essential_form.addRow(self._section("生产模拟"))
+        production_heading = self._section("生产模拟")
+        essential_form.addRow(production_heading)
         essential_form.addRow("生产期时长", duration_row)
         essential_form.addRow(self.duration_summary)
         essential_form.addRow("独立重复数", self.replicas)
@@ -1558,7 +1575,7 @@ class ProjectPage(QWidget):
         advanced_form.addRow("VMD 盒子预览", vmd_box_buttons)
         advanced_form.addRow(self.vmd_box_status)
         advanced_form.addRow(self.vmd_box_geometry)
-        self._advanced_section(advanced_form, "resources", "计算资源与性能")
+        resources_heading = self._advanced_section(advanced_form, "resources", "计算资源与性能")
         advanced_form.addRow("CPU 使用上限", cpu_resource_row)
         advanced_form.addRow("内存软上限", memory_resource_row)
         advanced_form.addRow("GPU 卸载强度", gpu_resource_row)
@@ -1657,7 +1674,7 @@ class ProjectPage(QWidget):
         self.advanced_toggle.toggled.connect(self._toggle_advanced)
         self._toggle_advanced(False)
 
-        self.preflight_button = QPushButton("下一步：保存配置并预检 →")
+        self.preflight_button = QPushButton("保存配置并预检")
         self.preflight_button.setObjectName("Primary")
         self.preflight_button.clicked.connect(self._preflight_clicked)
         self.restart_preview_button = QPushButton("生成重启预览")
@@ -1683,12 +1700,15 @@ class ProjectPage(QWidget):
         )
         self.linux_export_button.setEnabled(False)
         self.linux_export_button.clicked.connect(self._export_linux_hpc)
-        self._advanced_section(advanced_form, "export", "预检与 HPC 导出")
+        export_heading = self._advanced_section(advanced_form, "export", "预检与 HPC 导出")
         advanced_form.addRow(self.linux_export_button)
         self._restore_advanced_sections(advanced_form)
-        self.start_button = QPushButton("下一步：开始完整模拟 →")
+        self.start_button = QPushButton("开始完整模拟")
         self.start_button.setObjectName("Primary")
         self.start_button.setEnabled(False)
+        self._md_preflight_ticket = None
+        self._md_preflight_dispatch = None
+        self._pending_preflight_draft = None
         self.start_button.clicked.connect(self._full_run_clicked)
         parameter_navigation = ActionGrid(
             self.advanced_toggle, self.preflight_button, self.parameterize_button,
@@ -1719,7 +1739,7 @@ class ProjectPage(QWidget):
         self.safe_stop_retry_button = QPushButton("重试安全停止")
         self.safe_stop_retry_button.clicked.connect(self._retry_safe_stop)
         self.safe_stop_force_button = QPushButton("强制结束当前项目进程树")
-        self.safe_stop_force_button.setObjectName("Danger")
+        self.safe_stop_force_button.setObjectName("DangerCritical")
         self.safe_stop_force_button.clicked.connect(self._force_stop_workflow_parent)
         for button in (
             self.safe_stop_wait_button, self.safe_stop_retry_button,
@@ -1785,6 +1805,9 @@ class ProjectPage(QWidget):
         self.open_equilibration_button = QPushButton("打开平衡诊断")
         self.open_equilibration_button.setEnabled(False)
         self.open_equilibration_button.clicked.connect(self._open_equilibration_report)
+        self.analyze_md_button = QPushButton("分析生成的轨迹…")
+        self.analyze_md_button.setEnabled(False)
+        self.analyze_md_button.clicked.connect(self._request_md_analysis)
         result_row = ActionGrid(
             self.open_output_button, self.open_report_button, self.open_md_plan_button,
             self.open_equilibration_button, self.open_benchmark_button, columns=3,
@@ -1817,9 +1840,36 @@ class ProjectPage(QWidget):
         parameter_page = QWidget()
         parameter_layout = QVBoxLayout(parameter_page)
         parameter_layout.setContentsMargins(16, 16, 16, 16)
-        parameter_layout.setSpacing(12)
+        parameter_layout.setSpacing(8)
+        structure_step = QHBoxLayout()
+        self.md_section_buttons = {}
+        for name, section in (
+            ("结构", structure_heading), ("体系", system_heading),
+            ("配体", ligand_heading), ("生产", production_heading),
+        ):
+            shortcut = QPushButton(name)
+            shortcut.setObjectName("Tertiary")
+            shortcut.setToolTip(section.text())
+            shortcut.clicked.connect(lambda _checked, target=section: self._show_md_section(target))
+            self.md_section_buttons[name] = shortcut
+            structure_step.addWidget(shortcut, 1)
+        section_tools = QToolButton()
+        section_tools.setText("配置工具")
+        section_tools.setPopupMode(QToolButton.InstantPopup)
+        section_menu = QMenu(section_tools)
+        section_menu.addAction("定位高级配置", lambda: self._show_md_section(advanced_heading, advanced=True))
+        section_menu.addAction("计算资源", lambda: self._show_md_section(resources_heading, advanced=True, expand=True))
+        section_menu.addAction("预检与 HPC 导出", lambda: self._show_md_section(export_heading, advanced=True, expand=True))
+        section_tools.setMenu(section_menu)
+        structure_step.addWidget(section_tools)
+        parameter_layout.addLayout(structure_step)
         parameter_layout.addWidget(parameter_scroll, 1)
         # Navigation stays visible while the longer component/QM form scrolls.
+        self.md_readiness = QLabel()
+        self.md_readiness.setObjectName("Hint")
+        self.md_readiness.setTextFormat(Qt.PlainText)
+        self.md_readiness.setWordWrap(True)
+        parameter_layout.addWidget(self.md_readiness)
         parameter_layout.addLayout(parameter_navigation)
 
         run_page = QWidget()
@@ -1832,7 +1882,13 @@ class ProjectPage(QWidget):
         telemetry_layout.setSizeConstraint(QLayout.SetMinAndMaxSize)
         telemetry_layout.setContentsMargins(0, 0, 0, 4)
         telemetry_layout.setSpacing(10)
-        telemetry_layout.addWidget(self._section("运行进度与实时日志"))
+        telemetry_layout.addWidget(self._section("状态与进度"))
+        self.md_config_summary = QLabel("项目配置尚未保存")
+        self.md_config_summary.setObjectName("Hint")
+        self.md_config_summary.setTextFormat(Qt.PlainText)
+        self.md_config_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.md_config_summary.setWordWrap(True)
+        telemetry_layout.addWidget(self.md_config_summary)
         telemetry_layout.addWidget(self.stage_label)
         telemetry_layout.addWidget(self.attempt_label)
         telemetry_layout.addWidget(self.progress)
@@ -1861,7 +1917,13 @@ class ProjectPage(QWidget):
         telemetry_controls_layout.addWidget(self.telemetry_scroll, 1)
         # Stop/restart remain reachable even while long diagnostics scroll.
         telemetry_controls_layout.addLayout(result_row)
+        telemetry_controls_layout.addWidget(self.analyze_md_button)
         telemetry_controls_layout.addWidget(self.safe_stop_status)
+        self.md_run_readiness = QLabel()
+        self.md_run_readiness.setObjectName("Hint")
+        self.md_run_readiness.setTextFormat(Qt.PlainText)
+        self.md_run_readiness.setWordWrap(True)
+        run_layout.addWidget(self.md_run_readiness)
         run_layout.addLayout(run_navigation)
         run_layout.addLayout(stop_recovery)
 
@@ -1916,6 +1978,11 @@ class ProjectPage(QWidget):
         self._apply_selected_workflow_template(reset_expert=True)
         self._update_duration_summary()
         self._update_box_recommendation()
+        for widget, signal in self._md_configuration_controls():
+            signal.connect(self._queue_md_start_refresh)
+        self.workflow_graph.definitionChanged.connect(self._queue_md_start_refresh)
+        self.workflow_tabs.currentChanged.connect(self._queue_md_start_refresh)
+        self._refresh_md_start()
 
     def _selected_workflow_template_id(self) -> str:
         return str(self.workflow_template.currentData() or "standard_md")
@@ -2292,6 +2359,16 @@ class ProjectPage(QWidget):
         label = QLabel(text)
         label.setObjectName("SectionHeader")
         return label
+
+    def _show_md_section(self, section: QWidget, *, advanced: bool = False, expand: bool = False) -> None:
+        if advanced:
+            self.advanced_toggle.setChecked(True)
+        if expand:
+            section.setChecked(True)
+        scroll = self._parameter_scroll
+        QTimer.singleShot(0, scroll, lambda: scroll.verticalScrollBar().setValue(
+            section.mapTo(self._parameter_content, section.rect().topLeft()).y(),
+        ))
 
     def _advanced_section(self, form: QFormLayout, key: str, title: str) -> QToolButton:
         button = QToolButton()
@@ -3765,6 +3842,7 @@ class ProjectPage(QWidget):
         return ok
 
     def _component_selection_changed(self, _index: int = 0) -> None:
+        self._queue_md_start_refresh()
         self._refresh_primary_ligand_targets()
         self._refresh_qm_targets()
         self._refresh_ligand_parameter_targets()
@@ -3773,7 +3851,9 @@ class ProjectPage(QWidget):
         self._essential_form.setRowVisible(self.ligand_details, bool(self.all_components))
         self._essential_form.setRowVisible(self.ligand_component, bool(ligand_candidate_components(self.components)))
         self._essential_form.setRowVisible(self.primary_ligand, self.primary_ligand.count() > 1)
-        self._essential_form.setRowVisible(self.ligand_settings, self.ligand_parameter_target.count() > 0)
+        has_ligand = self.ligand_parameter_target.count() > 0
+        self._essential_form.setRowVisible(self.ligand_settings, has_ligand)
+        self._essential_form.setRowVisible(self.ligand_empty_hint, not has_ligand)
         has_ligand = bool(self._ligand_ids())
         self.mmgbsa.setEnabled(has_ligand)
         if not has_ligand:
@@ -4362,8 +4442,7 @@ class ProjectPage(QWidget):
             QMessageBox.information(self, "任务运行中", "当前任务运行时不能返回修改参数。")
             return
         self.workflow_tabs.setCurrentIndex(0)
-        self.start_button.setEnabled(False)
-        self.stage_label.setText("参数可能已修改；请点击“下一步：保存配置并预检”。")
+        self._queue_md_start_refresh()
 
     def _workflow_tab_changed(self, index: int) -> None:
         if self._restart_id or self._restart_thread:
@@ -4375,8 +4454,7 @@ class ProjectPage(QWidget):
             return
         if self.process and self.process.state() != QProcess.NotRunning:
             return
-        self.start_button.setEnabled(False)
-        self.stage_label.setText("返回了参数页；继续模拟前请重新点击“下一步：保存配置并预检”。")
+        self._queue_md_start_refresh()
 
     def _write_project(self, *, topology_only: bool = False) -> tuple[Path, dict] | None:
         if not self.can_edit_project():
@@ -4965,6 +5043,94 @@ class ProjectPage(QWidget):
         )
         return config_path, config
 
+    def _md_configuration_controls(self):
+        for widget in self._parameter_content.findChildren(QWidget):
+            if isinstance(widget, QComboBox):
+                yield widget, widget.currentTextChanged
+            elif isinstance(widget, (QDoubleSpinBox, QSpinBox)):
+                yield widget, widget.valueChanged
+            elif isinstance(widget, QCheckBox):
+                yield widget, widget.toggled
+            elif isinstance(widget, QLineEdit) and not isinstance(
+                widget.parent(), (QComboBox, QDoubleSpinBox, QSpinBox)
+            ):
+                yield widget, widget.textChanged
+
+    def _md_draft_identity(self):
+        values = []
+        for widget, _ in self._md_configuration_controls():
+            if isinstance(widget, QComboBox):
+                values.append((widget.currentText(), widget.currentData()))
+            elif isinstance(widget, (QDoubleSpinBox, QSpinBox)):
+                values.append(widget.value())
+            elif isinstance(widget, QCheckBox):
+                values.append(widget.isChecked())
+            else:
+                values.append(widget.text())
+        graph = self._expert_workflow_definition if self.workflow_mode.currentData() == "expert" else None
+        return (
+            tuple(values), file_stamp(self.input.text()), tuple(self._selected_ids()),
+            json.dumps(self.ligand_parameter_configs, sort_keys=True, default=str),
+            json.dumps(graph, sort_keys=True, default=str),
+        )
+
+    def _md_preflight_identity(self, config, path):
+        from workflow.environment import find_gromacs
+        from workflow.pipeline import _validation_input_paths
+
+        preferred = config.get("hardware", {}).get("gmx_executable")
+        gmx = find_gromacs(str(preferred)) if preferred else find_gromacs()
+        required = project_environment_requirements(config)
+        install = RUNTIME_PREFIX / "install"
+        project_tools = None
+        if required.needs_ligand_toolchain:
+            use_wsl, _, tools = self._project_ligand_environment(config, required)
+            project_tools = (
+                file_stamp(install / "wsl-ligand-environment.json") if use_wsl else None,
+                tuple((name, executable_stamp(path or "")) for name, path in tools.items()),
+            )
+        return (
+            self._md_draft_identity(), file_stamp(path), executable_stamp(gmx or ""),
+            file_stamp(install / "installation.json"), project_tools,
+            tuple(file_stamp(Path(path).parent / value) for value in _validation_input_paths(config)),
+            tuple((key, os.environ.get(key)) for key in ("GMXLIB", "GMXDATA", "CONDA_PREFIX", "WSL_DISTRO_NAME")),
+        )
+
+    def _md_start_readiness(self):
+        evidence = self._md_preflight_ticket
+        current = None
+        if evidence is not None and self.active_config is not None and self.config_path:
+            try:
+                current = self._md_preflight_identity(self.active_config, self.config_path)
+            except (OSError, ValueError, KeyError, TypeError, WorkflowError):
+                pass
+        return TaskReadiness.evaluate(
+            (not self.has_active_workflow() and not self.has_active_runtime_task() and not self._restart_id,
+             "请等待当前项目任务或安装结束。"),
+            (self._protein_ids() and file_stamp(self.input.text()), "请选择包含受体的结构并确认组分。"),
+            (usable_output_parent(self.output.text()), "请选择可写的项目输出目录。"),
+            (evidence is not None and evidence == current and current[1] and current[2],
+             "请对当前结构、参数和运行环境执行“保存配置并预检”。"),
+        )
+
+    def _queue_md_start_refresh(self, *_):
+        if not hasattr(self, "md_run_readiness") or getattr(self, "_md_refresh_queued", False):
+            return
+        self._md_refresh_queued = True
+        QTimer.singleShot(0, self._apply_queued_md_refresh)
+
+    def _apply_queued_md_refresh(self):
+        self._md_refresh_queued = False
+        self._refresh_md_start()
+
+    def _refresh_md_start(self):
+        readiness = self._md_start_readiness()
+        self.start_button.setEnabled(readiness.allowed)
+        note = readiness.describe("当前配置及运行环境已通过预检。")
+        self.start_button.setToolTip(note)
+        self.md_readiness.setText(note)
+        self.md_run_readiness.setText(note)
+
     @Slot()
     def _preflight_clicked(self) -> None:
         self._guarded_create_and_launch(False)
@@ -5023,6 +5189,7 @@ class ProjectPage(QWidget):
         self.stop_button.setEnabled(False)
         self.restart_button.setEnabled(bool(self.project_root and self.config_path and not self._restart_id))
         self._update_parameterization_action_state()
+        self._queue_md_start_refresh()
 
     def _append_preflight_gui_log(self, event: str, detail: str) -> None:
         """Persist GUI-side transitions that happen before workflow logging starts."""
@@ -5042,11 +5209,17 @@ class ProjectPage(QWidget):
             LOG.warning("无法写入项目预检 GUI 日志 %s：%s", path, exc)
 
     def _launch_saved_preflight(self, config_path: Path) -> None:
-        self.stage_label.setText("项目环境已就绪，正在启动结构与 GROMACS 预检…")
-        self.log.appendPlainText("\n项目环境已就绪，开始预检…")
+        if self._pending_preflight_draft is not None and self._pending_preflight_draft != (
+            self._md_draft_identity(), file_stamp(config_path),
+        ):
+            self.stage_label.setText("保存后参数或输入已变化，请重新保存配置并预检。")
+            self._restore_project_actions()
+            return
+        self.stage_label.setText("正在启动结构、GROMACS 与项目工具预检…")
+        self.log.appendPlainText("\n开始项目预检，检查结构、GROMACS 与项目所需工具…")
         self._append_preflight_gui_log("validate_start", str(config_path))
         self._start_workflow_process(
-            [str(ROOT / "md_workflow.py"), "validate", "--config", str(config_path)],
+            [str(ROOT / "md_workflow.py"), "validate", "--config", str(config_path), "--force-recheck"],
             "validate",
             "正在执行环境和结构预检…",
             "正在启动预检子进程…",
@@ -5078,14 +5251,37 @@ class ProjectPage(QWidget):
         )
 
     def _launch_heme_or_preflight(self, config_path: Path, config: dict) -> None:
+        if self._pending_preflight_draft is not None and self._pending_preflight_draft != (
+            self._md_draft_identity(), file_stamp(config_path),
+        ):
+            self.stage_label.setText("环境处理结束。当前配置已修改，请重新保存配置并预检。")
+            self._restore_project_actions()
+            return
         if self._project_has_active_heme_route(config):
             self._launch_heme_preparation(config_path)
         else:
             self._launch_saved_preflight(config_path)
 
+    @staticmethod
+    def _project_ligand_environment(config, requirements):
+        from workflow.environment import find_optional_tools
+        from workflow.ligand import ACPYPE_REQUIRED_COMMANDS
+
+        groups = {}
+        if requirements.needs_acpype_toolchain:
+            groups["ACPYPE_GAFF2"] = ACPYPE_REQUIRED_COMMANDS
+        if requirements.needs_mcpb_toolchain:
+            groups["MCPB"] = MCPB_REQUIRED_COMMANDS
+        tools = find_optional_tools(dict.fromkeys(name for group in groups.values() for name in group))
+        use_wsl = should_use_wsl_for_ligand(config) and (
+            ligand_backend_mode(config) == "wsl" or not all(tools.values())
+        )
+        return use_wsl, groups, tools
+
     def _begin_saved_preflight(self, config_path: Path, config: dict) -> None:
         """Install only capabilities required by this saved project, then validate."""
         self._pending_preflight_config = (Path(config_path), config)
+        self._pending_preflight_draft = self._md_draft_identity(), file_stamp(config_path)
         requirements = project_environment_requirements(config)
         reasons = "、".join(requirements.reasons) or "无额外项目环境"
         self.stage_label.setText("配置已保存，正在检查本项目所需环境…")
@@ -5100,11 +5296,22 @@ class ProjectPage(QWidget):
             self._restore_project_actions()
             return
 
+        use_wsl, groups, tools = self._project_ligand_environment(config, requirements)
+        if not use_wsl:
+            missing = [name for name, path in tools.items() if not path]
+            detail = "原生配体环境已检测。" if not missing else "原生环境缺少命令：" + "、".join(missing)
+            self.log.appendPlainText(detail)
+            self._append_preflight_gui_log("ligand_environment_native", detail)
+            if any(not tools[name] for name in groups.get("MCPB", ())):
+                self.stage_label.setText(detail)
+                self._restore_project_actions()
+                return
+            self._launch_heme_or_preflight(Path(config_path), config)
+            return
+
         cached = self._verified_wsl_environment(config)
         if cached is not None:
-            from workflow.runtime_capabilities import CapabilityStatus
-            for name in ("WSL2", "AMBERTOOLS", "ACPYPE_GAFF2", "MCPB"):
-                self.runtime_capabilities.capabilities[name] = CapabilityStatus.READY
+            self._publish_wsl_tool_evidence(cached)
             self.log.appendPlainText(
                 f"复用已验证的 WSL 配体环境：{cached.distribution or '自动选择发行版'}。"
             )
@@ -5173,18 +5380,16 @@ class ProjectPage(QWidget):
     def _verified_wsl_environment(config: Mapping):
         from posixpath import normpath
 
+        if not should_use_wsl_for_ligand(config):
+            return None
         cached = recent_wsl_ligand_environment(RUNTIME_PREFIX)
         if cached is None or not cached.ok:
             return None
         wsl = config.get("wsl", {})
         wsl = wsl if isinstance(wsl, Mapping) else {}
-        execution = config.get("execution", {})
-        execution = execution if isinstance(execution, Mapping) else {}
-        backend = execution.get("ligand_backend", "auto")
-        if (backend in {"windows", "disabled"} or (backend != "wsl" and not wsl.get("enabled", True))
-                or not wsl.get("conda_enabled", True) or wsl.get("executable_paths")):
+        if not wsl.get("conda_enabled", True) or wsl.get("executable_paths"):
             return None
-        for key in ("distribution", "conda_environment"):
+        for key in ("distribution", "linux_user", "conda_environment"):
             if wsl.get(key) and wsl[key] != getattr(cached, key, None):
                 return None
         conda_root = wsl.get("conda_root")
@@ -5195,6 +5400,22 @@ class ProjectPage(QWidget):
             if normpath(conda_root) != normpath(cached.conda_root):
                 return None
         return cached
+
+    def _publish_wsl_tool_evidence(self, verified) -> None:
+        from workflow.runtime_capabilities import CapabilityStatus
+
+        tools = getattr(verified, "tools", {}) if verified is not None and verified.ok else {}
+        requirements = {
+            "WSL2": ("acpype",),
+            "AMBERTOOLS": ("antechamber", "parmchk2", "tleap"),
+            "ACPYPE_GAFF2": ("acpype", "antechamber", "parmchk2", "tleap", "obabel"),
+            "MCPB": MCPB_REQUIRED_COMMANDS,
+        }
+        for name, required in requirements.items():
+            self.runtime_capabilities.capabilities[name] = (
+                CapabilityStatus.READY if all(tools.get(tool) for tool in required)
+                else CapabilityStatus.FAILED
+            )
 
     def can_start_project_task(self, run_mode: str, config: dict) -> bool:
         """Gate chemistry execution separately from editing and diagnostic preflight."""
@@ -5209,7 +5430,7 @@ class ProjectPage(QWidget):
         self._runtime_admission_key = environment_key
         requirements = project_environment_requirements(config)
         required = []
-        if requirements.needs_ligand_toolchain:
+        if requirements.needs_acpype_toolchain:
             required.append("ACPYPE_GAFF2")
         if requirements.needs_mcpb_toolchain:
             required.append("MCPB")
@@ -5220,10 +5441,19 @@ class ProjectPage(QWidget):
             return True
         if run_mode not in {"full", "parameterize", "heme-prepare"}:
             return False
-        if (required and any(self.runtime_capabilities.status(name) != CapabilityStatus.READY for name in required)
-                and self._verified_wsl_environment(config) is not None):
-            for name in ("WSL2", "AMBERTOOLS", "ACPYPE_GAFF2", "MCPB"):
-                self.runtime_capabilities.capabilities[name] = CapabilityStatus.READY
+        if required:
+            use_wsl, groups, tools = self._project_ligand_environment(config, requirements)
+            if not use_wsl:
+                for name, commands in groups.items():
+                    self.runtime_capabilities.capabilities[name] = (
+                        CapabilityStatus.READY if all(tools[command] for command in commands)
+                        else CapabilityStatus.FAILED
+                    )
+            elif (verified := self._verified_wsl_environment(config)) is not None:
+                self._publish_wsl_tool_evidence(verified)
+            elif previous_key is not None:
+                for name in required:
+                    self.runtime_capabilities.invalidate(name)
         return can_start_task(self.runtime_capabilities, run_mode, {run_mode: tuple(required)})
 
     def _read_runtime_output(self) -> None:
@@ -5245,8 +5475,14 @@ class ProjectPage(QWidget):
         process.deleteLater()
         cached = recent_wsl_ligand_environment(RUNTIME_PREFIX) if code == 0 else None
         status = CapabilityStatus.READY if cached is not None and cached.ok else CapabilityStatus.FAILED
-        for name in ("WSL2", "AMBERTOOLS", "ACPYPE_GAFF2", "MCPB"):
-            self.runtime_capabilities.capabilities[name] = status
+        pending = self._pending_preflight_config
+        if pending is None or self._pending_preflight_draft is None:
+            self._publish_wsl_tool_evidence(cached)
+        elif self._pending_preflight_draft == (self._md_draft_identity(), file_stamp(pending[0])):
+            self._publish_wsl_tool_evidence(self._verified_wsl_environment(pending[1]) if cached else None)
+        else:
+            for name in ("WSL2", "AMBERTOOLS", "ACPYPE_GAFF2", "MCPB"):
+                self.runtime_capabilities.invalidate(name)
         if self.has_active_workflow():
             self.log.appendPlainText("Runtime 已结束；现有项目任务不受影响，请随后重新预检。")
             return
@@ -5290,7 +5526,12 @@ class ProjectPage(QWidget):
         if self.process and self.process.state() != QProcess.NotRunning:
             QMessageBox.information(self, "任务运行中", "请等待当前任务完成。")
             return
+        if full_run and not self._md_start_readiness().allowed:
+            self._refresh_md_start()
+            return
         if not full_run:
+            self._md_preflight_ticket = None
+            self._queue_md_start_refresh()
             self._environment_install_continuations = 0
             self.preflight_button.setEnabled(False)
             self.parameterize_button.setEnabled(False)
@@ -5316,32 +5557,21 @@ class ProjectPage(QWidget):
                 + "确认开始吗？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
-            if confirm != QMessageBox.Yes:
+            if confirm != QMessageBox.Yes or not self._md_start_readiness().allowed:
+                self._refresh_md_start()
                 return
+            args = [str(ROOT / "md_workflow.py"), "resume", "--config", str(self.config_path)]
+            if not self.active_config.get("free_energy", {}).get("enabled", False):
+                args.append("--skip-free-energy")
+            self._start_workflow_process(
+                args, "full", "正在准备体系、拓扑、溶剂和离子…", "\n开始完整模拟工作流…",
+            )
+            return
         written = self._write_project()
         if written is None:
-            if not full_run:
-                self._restore_project_actions()
-            return
-        config_path, config = written
-        if self.has_active_runtime_task() and project_environment_requirements(config).needs_ligand_toolchain:
-            self._pending_preflight_config = (Path(config_path), config)
-            self.stage_label.setText("配置已保存；依赖环境仍在安装，未启动项目任务。")
             self._restore_project_actions()
             return
-        if not full_run:
-            self._begin_saved_preflight(config_path, config)
-            return
-        command = "resume" if full_run else "validate"
-        args = [str(ROOT / "md_workflow.py"), command, "--config", str(config_path)]
-        if full_run and not self.mmgbsa.isChecked():
-            args.append("--skip-free-energy")
-        self._start_workflow_process(
-            args,
-            "full" if full_run else "validate",
-            "正在准备体系、拓扑、溶剂和离子…" if full_run else "正在执行环境和结构预检…",
-            "\n开始完整模拟工作流…" if full_run else "\n开始预检…",
-        )
+        self._begin_saved_preflight(*written)
 
     def _parameterize_selected(self) -> None:
         if self.process and self.process.state() != QProcess.NotRunning:
@@ -5362,8 +5592,11 @@ class ProjectPage(QWidget):
 
     def _start_workflow_process(
         self, args: list[str], run_mode: str, stage_text: str, log_text: str,
-        *, stoppable: bool = True,
+        *, stoppable: bool = True, resume_existing: bool = False,
     ) -> None:
+        if run_mode == "full" and not resume_existing and not self._md_start_readiness().allowed:
+            self._refresh_md_start()
+            return
         if run_mode in {"full", "parameterize", "heme-prepare", "validate"}:
             try:
                 pending_config = load_config(self.config_path) if self.config_path else {}
@@ -5372,6 +5605,13 @@ class ProjectPage(QWidget):
                 return
             if not self.can_start_project_task(run_mode, pending_config):
                 self.stage_label.setText("PROJECT_EXECUTION_WAITING_FOR_RUNTIME：配置可保存，请先完成环境预检。")
+                return
+            try:
+                requested_path = Path(args[args.index("--config") + 1]).resolve()
+            except (ValueError, IndexError, OSError):
+                return
+            if self.config_path is None or requested_path != Path(self.config_path).resolve():
+                self.stage_label.setText("启动请求与当前已保存项目不一致。")
                 return
         if self.project_root is not None and not self._ensure_restart_recovered(self.project_root):
             self._restore_project_actions()
@@ -5386,6 +5626,10 @@ class ProjectPage(QWidget):
         self._process_start_failed = False
         self._process_stoppable = bool(stoppable)
         self.run_mode = run_mode
+        self.analyze_md_button.setEnabled(False)
+        if run_mode == "validate":
+            self._md_preflight_ticket = None
+            self._md_preflight_dispatch = self._md_preflight_identity(pending_config, self.config_path)
         self._diagnosed_causes = set()
         self.workflow_tabs.setCurrentIndex(1)
         self.process = QProcess(self)
@@ -6037,7 +6281,10 @@ class ProjectPage(QWidget):
             args += ["--from", earliest_stage]
         if not self.active_config.get("free_energy", {}).get("enabled", False):
             args.append("--skip-free-energy")
-        self._start_workflow_process(args, "full", f"正在从 {earliest_stage} 重新开始…", "\n开始新的 MD 尝试…")
+        self._start_workflow_process(
+            args, "full", f"正在从 {earliest_stage} 重新开始…", "\n开始新的 MD 尝试…",
+            resume_existing=True,
+        )
 
     def _cancel_md_restart(self) -> None:
         if self._restart_thread:
@@ -6128,6 +6375,7 @@ class ProjectPage(QWidget):
             "full",
             "正在从已验证输出和 GROMACS 检查点继续…",
             "\n从断点继续：不会重新初始化项目，已完成命令将自动复用…",
+            resume_existing=True,
         )
 
     def _read_process_output(self) -> None:
@@ -6720,7 +6968,8 @@ class ProjectPage(QWidget):
             QTimer.singleShot(0, lambda: self._launch_saved_preflight(config_path))
             return
         if safe_stop_confirmed:
-            self.start_button.setEnabled(False)
+            self._md_preflight_ticket = None
+            self._queue_md_start_refresh()
             self.resume_current_button.setEnabled(
                 bool(self.config_path and self.config_path.is_file())
             )
@@ -6732,10 +6981,10 @@ class ProjectPage(QWidget):
             return
         self.resume_current_button.setEnabled(False)
         if self.run_mode == "full":
-            self.start_button.setEnabled(True)
             self._update_progress()
         self._refresh_benchmark_status()
-        if code == 0:
+        self._queue_md_start_refresh()
+        if code == 0 and _status in (None, QProcess.NormalExit):
             if self.run_mode == "full":
                 self.progress.setRange(0, 1000)
                 self.progress.setValue(1000)
@@ -6743,6 +6992,7 @@ class ProjectPage(QWidget):
                 self.open_report_button.setEnabled(
                     bool(self.project_root and (self.project_root / "reports" / "final_report.html").is_file())
                 )
+                self.analyze_md_button.setEnabled(bool(self._completed_md_project()))
                 QMessageBox.information(self, "任务完成", "分子动力学模拟和分析已完成。")
             elif self.run_mode == "parameterize":
                 self.start_button.setEnabled(False)
@@ -6755,11 +7005,12 @@ class ProjectPage(QWidget):
                     "parameterization/run_XXX/structure 中检查分离结构与电荷证据，"
                     "在 topology 中检查拓扑。",
                 )
-            else:
-                if finished_mode == "validate":
-                    self._apply_measured_box_preview()
-                self.start_button.setEnabled(True)
-                self.stage_label.setText("预检通过，请点击“下一步：开始完整模拟”。")
+            elif finished_mode == "validate":
+                self._apply_measured_box_preview()
+                if self._accept_md_preflight():
+                    self.stage_label.setText("预检通过，请点击“开始完整模拟”。")
+                else:
+                    self.stage_label.setText("预检结果与当前输入或环境不匹配，请重新预检。")
         else:
             self.start_button.setEnabled(False)
             self.stage_label.setText(f"任务失败（退出码 {code}），请查看下方日志与错误报告。")
@@ -6773,6 +7024,54 @@ class ProjectPage(QWidget):
                     QDesktopServices.openUrl(QUrl.fromLocalFile(str(report)))
             else:
                 QMessageBox.critical(self, "任务失败", "工作流未完成。请查看下方日志中的明确错误信息。")
+
+    def _completed_md_project(self):
+        from workflow.state_machine.store import WorkflowStore
+
+        if self.project_root is None or self.has_active_workflow():
+            return None
+        try:
+            store = WorkflowStore(self.project_root)
+            graph = store.read_definition()
+            state = store.read_state()
+            production = [node.id for node in graph.nodes if node.kind == "production_md"]
+            if production and all(state["nodes"][node]["status"] == "passed" for node in production):
+                return self.project_root
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pass
+        return None
+
+    def _request_md_analysis(self):
+        if root := self._completed_md_project():
+            self.analysis_requested.emit(root)
+
+    def _accept_md_preflight(self) -> bool:
+        dispatch, self._md_preflight_dispatch = self._md_preflight_dispatch, None
+        if dispatch is None or self.project_root is None or self.active_config is None or self.config_path is None:
+            return False
+        try:
+            current = self._md_preflight_identity(self.active_config, self.config_path)
+            if dispatch != current or current[2] is None:
+                fields = ("draft", "saved_config", "gromacs", "installation", "ligand_environment",
+                          "validated_inputs", "runtime_variables")
+                changed = [name for name, old, new in zip(fields, dispatch, current) if old != new]
+                self._append_preflight_gui_log("validation_stale", ", ".join(changed) or "gromacs identity unavailable")
+                return False
+            config_dir = self.project_root / "config"
+            result = json.loads((config_dir / "validation.json").read_text(encoding="utf-8"))
+            environment = load_yaml(config_dir / "environment.yaml")
+            checks = result.get("checks") or []
+            names = {item["name"] for item in checks if item.get("status") == "PASS"}
+            if not {"environment", "component_roles", "structure"}.issubset(names):
+                return False
+            if current[2] != executable_stamp(str(environment.get("gromacs_executable") or "")):
+                self._append_preflight_gui_log("validation_stale", "gromacs report identity mismatch")
+                return False
+        except (OSError, ValueError, TypeError, KeyError, WorkflowError) as exc:
+            self._append_preflight_gui_log("validation_stale", str(exc))
+            return False
+        self._md_preflight_ticket = current
+        return True
 
     def _open_output(self) -> None:
         if self.project_root and self.project_root.is_dir():
@@ -8298,6 +8597,10 @@ class AnalysisPage(QWidget):
         self.destroyed.connect(self._on_analysis_page_destroyed)
         self._dataset_input_fingerprints: dict[str, dict[str, tuple[int, int]]] = {}
         self._discovery_reader = LatestAnalysisInputRead(self)
+        self._analysis_input_error = ""
+        self._comparison_batch_reader = LatestAnalysisInputRead(self)
+        self._comparison_batch_reader.completed.connect(self._on_comparison_batch_read)
+        self._imported_comparison_batch = None
         self._discovery_reader.completed.connect(self._on_dataset_discovery_read)
         self._topology_reader = LatestAnalysisInputRead(self)
         self._topology_reader.completed.connect(self._on_topology_discovery_read)
@@ -8309,6 +8612,10 @@ class AnalysisPage(QWidget):
         self._analysis_env_process: QProcess | None = None
         self._analysis_env_control: tempfile.TemporaryDirectory | None = None
         self._analysis_env_ready: bool | None = None
+        self._analysis_env_request_identity = None
+        self._analysis_env_verified_identity = None
+        self._analysis_environment_payload: dict = {}
+        self._analysis_environment_record_stamp = None
         self._run_after_env_repair = False
         self._repair_after_env_check = False
         self._analysis_env_current_repair = False
@@ -8387,9 +8694,20 @@ class AnalysisPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 10)
         outer.setSpacing(8)
-        heading = QLabel("轨迹分析")
-        heading.setObjectName("PageTitle")
-        outer.addWidget(heading)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(PageHeader("轨迹分析"), 1)
+        tools = QToolButton()
+        tools.setText("分析工具")
+        tools.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(tools)
+        for key, title in (
+            ("residues", "残基专题"), ("comparison", "批量与比较"),
+            ("vmd", "VMD 可视化"), ("environment", "分析环境"),
+        ):
+            menu.addAction(title, lambda target=key: self.open_workspace(target))
+        tools.setMenu(menu)
+        heading_row.addWidget(tools, alignment=Qt.AlignRight)
+        outer.addLayout(heading_row)
         self.analysis_workspaces = WorkspaceTabs()
         inputs_layout = self.analysis_workspaces.add_workspace("inputs", "数据导入")
         metrics_layout = self.analysis_workspaces.add_workspace("metrics", "分析项目")
@@ -8400,6 +8718,16 @@ class AnalysisPage(QWidget):
         run_layout = self.analysis_workspaces.add_workspace("run", "运行")
         results_layout = self.analysis_workspaces.add_workspace("results", "结果")
         environment_layout = self.analysis_workspaces.add_workspace("environment", "分析环境")
+        self.analysis_steps = WorkflowNavigation(self.analysis_workspaces, (
+            ("inputs", "数据导入"), ("metrics", "分析项目"), ("execution", "执行设置"),
+            ("run", "运行"), ("results", "结果"),
+        ))
+        outer.addWidget(self.analysis_steps)
+        self.analysis_context = QLabel()
+        self.analysis_context.setObjectName("SectionHeader")
+        self.analysis_context.setVisible(False)
+        outer.addWidget(self.analysis_context)
+        self.analysis_workspaces.currentChanged.connect(self._update_analysis_context_title)
         outer.addWidget(self.analysis_workspaces, 1)
         manual_only = QLabel(
             "隐私与性能说明：只有点击下方按钮并明确选择文件或项目文件夹后才会识别；"
@@ -8416,11 +8744,12 @@ class AnalysisPage(QWidget):
         analysis_env_top = QHBoxLayout()
         self.analysis_env_status = QLabel("分析环境待检测")
         self.analysis_env_status.setWordWrap(True)
-        check_analysis_env = QPushButton("重新检测")
+        self.check_analysis_env = check_analysis_env = QPushButton("重新检测")
         check_analysis_env.clicked.connect(self._check_analysis_environment)
         self.repair_analysis_env = QPushButton("下载 / 修复…")
         self.repair_analysis_env.clicked.connect(self._repair_analysis_environment)
         self.force_stop_analysis_env = QPushButton("强制停止")
+        self.force_stop_analysis_env.setObjectName("Danger")
         self.force_stop_analysis_env.setEnabled(False)
         self.force_stop_analysis_env.setVisible(os.name == "nt")
         self.force_stop_analysis_env.setToolTip("立即停止当前分析环境检测或下载修复")
@@ -8492,6 +8821,7 @@ class AnalysisPage(QWidget):
             self._on_checked_dataset_ids_changed
         )
         inputs_layout.addWidget(self.dataset_panel)
+        inputs_layout.addWidget(ProjectPage._section("当前数据详情"))
         self.comparison_panel = AnalysisComparisonPanel()
         self.comparison_panel.colorsChanged.connect(self._on_comparison_colors_changed)
         self.comparison_panel.runComparisonRequested.connect(self._run_manual_comparison)
@@ -8505,10 +8835,14 @@ class AnalysisPage(QWidget):
         self.comparison_availability = QLabel()
         self.comparison_availability.setObjectName("Hint")
         self.comparison_availability.setWordWrap(True)
+        comparison_layout.addWidget(ProjectPage._section("批量分析数据"))
         comparison_layout.addWidget(self.comparison_availability)
         choose_batch_data = QPushButton("前往数据导入，勾选批量数据集")
         choose_batch_data.clicked.connect(lambda: self.open_workspace("inputs"))
-        comparison_layout.addWidget(choose_batch_data, alignment=Qt.AlignLeft)
+        self.import_comparison_batch = QPushButton("验证并载入已有批量结果…")
+        self.import_comparison_batch.clicked.connect(self._choose_comparison_batch)
+        comparison_layout.addLayout(ActionGrid(choose_batch_data, self.import_comparison_batch, columns=2))
+        comparison_layout.addWidget(self.comparison_panel.run_comparison_button)
         comparison_layout.addWidget(self.comparison_panel)
         self.comparison_panel.hide()
         self.detected = QPlainTextEdit(readOnly=True)
@@ -8518,6 +8852,14 @@ class AnalysisPage(QWidget):
         self.detected.setMinimumHeight(110)
         self.detected.setMaximumHeight(150)
         inputs_layout.addWidget(self.detected)
+        copy_details = QPushButton("复制识别详情")
+        copy_details.setObjectName("Tertiary")
+        copy_details.setEnabled(False)
+        copy_details.clicked.connect(lambda: QApplication.clipboard().setText(self.detected.toPlainText()))
+        self.detected.textChanged.connect(lambda: copy_details.setEnabled(bool(self.detected.toPlainText())))
+        next_metrics = QPushButton("选择分析项目 →")
+        next_metrics.clicked.connect(lambda: self.open_workspace("metrics"))
+        inputs_layout.addLayout(ActionGrid(copy_details, next_metrics))
         primary_ligand_row = QFormLayout()
         self.analysis_primary_ligand = WheelSafeComboBox()
         self.analysis_primary_ligand.setEnabled(False)
@@ -8569,6 +8911,7 @@ class AnalysisPage(QWidget):
         self.vmd_multimer_status = QLabel("尚未检测蛋白链数量。")
         self.vmd_multimer_status.setObjectName("Hint")
         self.vmd_multimer_status.setWordWrap(True)
+        vmd_layout.addWidget(ProjectPage._section("显示设置"))
         vmd_options = QFormLayout()
         vmd_options.addRow("VMD 加载步长", self.vmd_frame_step)
         vmd_options.addRow("初始显示", self.vmd_show_solvent_ions)
@@ -8593,7 +8936,7 @@ class AnalysisPage(QWidget):
             )
         )
         self.open_residue_vmd_button = QPushButton("按所选残基打开 VMD")
-        self.open_residue_vmd_button.setObjectName("Primary")
+        self.open_residue_vmd_button.setObjectName("Secondary")
         self.open_residue_vmd_button.clicked.connect(
             lambda: self._open_vmd_with_residue_focus(
                 self._selected_residue_snapshot_for_vmd()
@@ -8631,17 +8974,18 @@ class AnalysisPage(QWidget):
         self.open_vmd_session_button.clicked.connect(self._open_vmd_session_dir)
         self.open_vmd_log_button = QPushButton("查看 VMD/转换日志")
         self.open_vmd_log_button.clicked.connect(self._open_vmd_launch_log)
-        vmd_buttons = (
-            self.prepare_vmd_button,
-            self.open_raw_vmd_button,
-            self.stop_vmd_button,
-            self.rescan_vmd_button,
-            self.choose_vmd_button,
-            self.download_vmd_button,
-            self.open_vmd_session_button,
-            self.open_vmd_log_button,
-        )
-        vmd_layout.addLayout(ActionGrid(*vmd_buttons))
+        vmd_layout.insertWidget(1, ProjectPage._section("轨迹来源与会话"))
+        vmd_layout.insertLayout(2, ActionGrid(
+            self.prepare_vmd_button, self.open_raw_vmd_button,
+            self.stop_vmd_button, self.open_vmd_session_button,
+        ))
+        vmd_layout.addWidget(ProjectPage._section("环境与诊断"))
+        for tool in (self.download_vmd_button, self.open_vmd_log_button):
+            tool.setObjectName("Tertiary")
+        vmd_layout.addLayout(ActionGrid(
+            self.rescan_vmd_button, self.choose_vmd_button,
+            self.download_vmd_button, self.open_vmd_log_button,
+        ))
         self.vmd_progress = QProgressBar()
         self.vmd_progress.setRange(0, 1000)
         self.vmd_progress.setValue(0)
@@ -8661,6 +9005,10 @@ class AnalysisPage(QWidget):
         vmd_layout.addWidget(self.vmd_timing)
         vmd_layout.addWidget(vmd_hint)
         visualization_layout.addWidget(vmd_group)
+        self.vmd_readiness = QLabel()
+        self.vmd_readiness.setObjectName("Hint")
+        self.vmd_readiness.setWordWrap(True)
+        visualization_layout.addWidget(self.vmd_readiness)
         self.stop_vmd_button.setEnabled(False)
         self.open_vmd_session_button.setEnabled(False)
         self.open_vmd_log_button.setEnabled(False)
@@ -8716,6 +9064,12 @@ class AnalysisPage(QWidget):
             "逐原子位置 RMSF。"
         )
         metrics_layout.addWidget(self.analysis_checks_group)
+        select_residues = QPushButton("配置残基与参考帧…")
+        select_residues.setObjectName("Tertiary")
+        select_residues.clicked.connect(lambda: self.open_workspace("residues"))
+        next_settings = QPushButton("查看执行设置 →")
+        next_settings.clicked.connect(lambda: self.open_workspace("execution"))
+        metrics_layout.addLayout(ActionGrid(select_residues, next_settings))
         self._apply_preset("all")
 
         self.big_thesis_settings_group = QGroupBox("大论文图设置")
@@ -8880,6 +9234,26 @@ class AnalysisPage(QWidget):
         execution_layout.addLayout(output_row)
         self.output.textChanged.connect(self._update_dataset_output_preview)
         self._refresh_output_mode_contract()
+        execution_layout.addWidget(ProjectPage._section("本次分析摘要"))
+        self.analysis_setup_summary = QLabel()
+        self.analysis_setup_summary.setObjectName("LiveSummary")
+        self.analysis_setup_summary.setTextFormat(Qt.PlainText)
+        self.analysis_setup_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.analysis_setup_summary.setWordWrap(True)
+        execution_layout.addWidget(self.analysis_setup_summary)
+        execution_layout.addWidget(QLabel("多聚体流程由 VMD 页面中的共享设置控制。"))
+        shared_multimer = QPushButton("查看共享多聚体设置…")
+        shared_multimer.setObjectName("Tertiary")
+        shared_multimer.clicked.connect(lambda: self.open_workspace("vmd"))
+        execution_layout.addWidget(shared_multimer, alignment=Qt.AlignLeft)
+        for signal in (
+            self.dataset_panel.currentDatasetChanged, self.dataset_panel.checkedDatasetIdsChanged,
+            self.start_ns.valueChanged, self.end_ns.valueChanged, self.use_end.toggled, self.max_analysis_frames.valueChanged,
+            self.output.textChanged, self.multimer_mode.toggled,
+            *(check.toggled for check in self._checks.values()),
+        ):
+            signal.connect(self._refresh_analysis_setup_summary)
+        self._refresh_analysis_setup_summary()
 
         self.run_button = QPushButton("开始分析")
         self.run_button.setObjectName("Primary")
@@ -8937,22 +9311,35 @@ class AnalysisPage(QWidget):
         self.copy_analysis_runtime_log_button.clicked.connect(
             self._copy_analysis_runtime_log,
         )
+        self.analysis_readiness = QLabel()
+        self.analysis_readiness.setObjectName("Hint")
+        self.analysis_readiness.setTextFormat(Qt.PlainText)
+        self.analysis_readiness.setWordWrap(True)
+        outer.addWidget(self.analysis_readiness)
+        analysis_environment_action = QPushButton("分析环境…")
+        analysis_environment_action.clicked.connect(lambda: self.open_workspace("environment"))
         outer.addLayout(ActionGrid(
-            self.run_button, self.resume_analysis_button, self.stop_analysis_button,
-            columns=3,
+            self.run_button, self.resume_analysis_button, self.stop_analysis_button, analysis_environment_action,
+            columns=4,
         ))
         self.run_button.clicked.connect(self._show_analysis_run_if_busy)
-        results_layout.addWidget(ProjectPage._section("分析报告"))
+        results_layout.addWidget(ProjectPage._section("主要报告"))
+        result_hint = QLabel("报告和图表生成后，对应入口才会启用。")
+        result_hint.setObjectName("Hint")
+        results_layout.addWidget(result_hint)
         self.open_analysis_report_button.setObjectName("Primary")
         results_layout.addLayout(ActionGrid(
             self.open_analysis_report_button, self.open_current_dataset_report_button,
-            self.open_batch_report_button, self.open_comparison_report_button,
         ))
-        results_layout.addWidget(ProjectPage._section("图表与输出"))
-        results_layout.addLayout(ActionGrid(
-            self.open_selected_residue_plots_button, self.open_big_thesis_plots_button,
-            self.open_output_button,
-        ))
+        results_layout.addWidget(ProjectPage._section("批量与比较"))
+        results_layout.addLayout(ActionGrid(self.open_batch_report_button, self.open_comparison_report_button))
+        results_layout.addWidget(ProjectPage._section("专题图表"))
+        results_layout.addLayout(ActionGrid(self.open_selected_residue_plots_button, self.open_big_thesis_plots_button))
+        results_layout.addWidget(ProjectPage._section("文件与诊断"))
+        logs = QPushButton("查看运行与失败日志")
+        logs.setObjectName("Tertiary")
+        logs.clicked.connect(lambda: self.open_workspace("run"))
+        results_layout.addLayout(ActionGrid(self.open_output_button, logs))
         results_link = QPushButton("打开分析结果入口")
         results_link.clicked.connect(lambda: self.open_workspace("results"))
         comparison_layout.addWidget(results_link, alignment=Qt.AlignLeft)
@@ -9019,17 +9406,73 @@ class AnalysisPage(QWidget):
         saved_workspace = self._ui_settings.value("ui/v18_analysis_workspace", "inputs")
         if isinstance(saved_workspace, str):
             self.open_workspace(saved_workspace)
+        self._update_analysis_context_title()
         self.analysis_workspaces.currentChanged.connect(
             lambda _index: self._ui_settings.setValue(
                 "ui/v18_analysis_workspace", self.analysis_workspaces.current_key(),
             )
         )
+        for signal in (
+            self.dataset_panel.checkedDatasetIdsChanged, self.dataset_panel.currentDatasetChanged,
+            self.output.textChanged, self.start_ns.valueChanged, self.end_ns.valueChanged,
+            self.use_end.toggled, self.residue_focus_panel.interaction_checkbox.toggled,
+            self.analysis_workspaces.currentChanged,
+            *(check.toggled for check in self._checks.values()),
+        ):
+            signal.connect(self._queue_analysis_start_refresh)
+        self._refresh_analysis_start()
         if start_background_checks:
             for delay, check in ((400, self._check_analysis_environment), (700, self._scan_vmd)):
                 timer = QTimer(self)
                 timer.setSingleShot(True)
                 timer.timeout.connect(lambda action=check: self._run_startup_probe(action))
                 timer.start(delay)
+
+    def _update_analysis_context_title(self, _index: int = -1) -> None:
+        key = self.analysis_workspaces.current_key()
+        title = self.analysis_workspaces.tabText(self.analysis_workspaces.currentIndex())
+        is_tool = key not in self.analysis_steps.steps
+        self.analysis_context.setText(title if is_tool else "")
+        self.analysis_context.setVisible(is_tool)
+        if hasattr(self, "analysis_readiness"):
+            show_analysis_start = key not in {"comparison", "vmd", "environment"}
+            self.run_button.setVisible(show_analysis_start)
+            self.analysis_readiness.setVisible(show_analysis_start)
+        if hasattr(self, "analysis_setup_summary") and key == "execution":
+            self._refresh_analysis_setup_summary()
+
+    def _refresh_analysis_setup_summary(self, *_args) -> None:
+        count = sum(check.isChecked() for check in self._checks.values())
+        end = f"{self.end_ns.value():g} ns" if self.use_end.isChecked() else "轨迹结束"
+        cap = self.max_analysis_frames.value()
+        sampling = f"最多 {cap} 帧" if cap else "全部帧"
+        details = []
+        if self._dataset_discovery is not None:
+            selected = [self._datasets_by_id[key] for key in self.dataset_panel.checked_dataset_ids()
+                        if key in self._datasets_by_id]
+            names = [dataset.label for dataset in selected]
+            sources = [(dataset.label, dataset.inputs) for dataset in selected]
+            output = self.output.text().strip() or "待选择"
+        else:
+            sources = [("手动输入", self._inputs)] if self._inputs is not None else []
+            names = [Path(self._inputs.topology).name] if getattr(self._inputs, "topology", None) else []
+            try:
+                output = self.output.text().strip() or str(self._resolved_analysis_output_dir())
+            except (OSError, ValueError):
+                output = "待选择"
+        for label, inputs in sources:
+            rows = ((field.title(), getattr(inputs, field, None))
+                    for field in ("topology", "trajectory", "coordinates", "energy"))
+            details.append(label + "\n" + "\n".join(f"{key} {value or '—'}" for key, value in rows))
+        selected_text = "、".join(names[:3]) if names else "尚未选择执行对象"
+        if len(names) > 3:
+            selected_text += f" 等 {len(names)} 套"
+        self.analysis_setup_summary.setText(
+            f"{selected_text} · 已选 {count} 项\n"
+            f"时间范围 {self.start_ns.value():g} ns → {end} · 重型项目 {sampling}\n"
+            f"输出目录 {output}"
+        )
+        self.analysis_setup_summary.setToolTip("\n\n".join(details))
 
     def _run_startup_probe(self, action) -> None:
         if self.window().isVisible() and not self._closing:
@@ -9385,6 +9828,12 @@ class AnalysisPage(QWidget):
 
     @Slot(object)
     def _on_checked_dataset_ids_changed(self, ids: object) -> None:
+        if self._imported_comparison_batch is not None:
+            self._imported_comparison_batch = None
+            self.comparison_panel.set_datasets(tuple(self._datasets_by_id.values()))
+        self._comparison_batch_reader.invalidate()
+        if hasattr(self, "import_comparison_batch"):
+            self.import_comparison_batch.setEnabled(True)
         self.comparison_panel.set_checked_dataset_ids(tuple(str(v) for v in (ids or ())))
         self._update_manual_comparison_button()
 
@@ -9420,6 +9869,7 @@ class AnalysisPage(QWidget):
             )
             return
         self._paths.clear()
+        self._analysis_input_error = ""
         self._vmd_session_dir = None
         self._vmd_launch_log = None
         self._vmd_protein_chain_detection = None
@@ -9432,20 +9882,27 @@ class AnalysisPage(QWidget):
         self.vmd_multimer_status.setToolTip("")
         self._update_vmd_buttons()
 
-    def _refresh_detection(self) -> None:
+    def _refresh_detection(self, *, completed_md_project: Path | None = None) -> None:
         self._vmd_session_dir = None
         self._vmd_launch_log = None
         self.dataset_panel.tree.setEnabled(False)
         self.detected.setPlainText("正在后台扫描输入文件…")
-        self._discovery_reader.submit(read_dataset_discovery, tuple(self._paths))
+        if completed_md_project is None:
+            self._discovery_reader.submit(read_dataset_discovery, tuple(self._paths))
+        else:
+            self._discovery_reader.submit(read_completed_md_discovery, completed_md_project)
+        self._queue_analysis_start_refresh()
 
     @Slot(object, str)
     def _on_dataset_discovery_read(self, result, error: str) -> None:
         if result is None:
-            self.detected.setPlainText("无法扫描输入文件：" + error)
+            self._analysis_input_error = error or "无法验证所选输入。"
+            self.detected.setPlainText("无法扫描输入文件：" + self._analysis_input_error)
+            self._queue_analysis_start_refresh()
             if not self._discovery_render_timer.isActive():
                 self.dataset_panel.tree.setEnabled(True)
             return
+        self._analysis_input_error = ""
         self._install_dataset_discovery(
             result.discovery, fingerprints=result.fingerprints, incremental=True,
         )
@@ -10016,9 +10473,132 @@ class AnalysisPage(QWidget):
     def _vmd_record_path() -> Path:
         return RUNTIME_PREFIX / "install" / "vmd.json"
 
+    def _analysis_environment_identity(self):
+        try:
+            record = RUNTIME_PREFIX / "install" / "installation.json"
+            payload = json.loads(record.read_text(encoding="utf-8"))
+            gmx = str(payload["gromacs_command"])
+            prefix = Path(str(payload["environment_prefix"])).resolve()
+            python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+            return (file_stamp(record), str(prefix), executable_stamp(gmx), file_stamp(python))
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def _current_analysis_environment(self):
+        identity = self._analysis_env_verified_identity
+        record = RUNTIME_PREFIX / "install" / "analysis-environment.json"
+        return (identity is not None and identity == self._analysis_environment_identity() and
+                self._analysis_environment_record_stamp == file_stamp(record))
+
+    def _analysis_start_readiness(self, *, admitted=False):
+        ready_env = self._analysis_env_ready is True and self._current_analysis_environment()
+        checks = [
+            (not self._analysis_env_process, "分析环境正在检测或修复。"),
+            (not self._analysis_input_error, self._analysis_input_error),
+            (ready_env, "请在分析环境页验证 GROMACS 分析命令和 Python 环境。"),
+            (not self.has_active_work(ignore_admission=admitted) and not self._batch_active
+             and self._analysis_output_lease is None and not self._resume_preview_displaying,
+             "请等待输入检查或当前分析任务结束。"),
+            (not self.use_end.isChecked() or self.end_ns.value() > self.start_ns.value(),
+             "结束时间必须大于开始时间。"),
+        ]
+        flags = self._selected_flags()
+        interact = self.residue_focus_panel.interaction_checkbox.isChecked()
+        if self._dataset_discovery is not None:
+            checked = self.dataset_panel.checked_dataset_ids()
+            checks.append((bool(checked), "请勾选本次要运行的数据集。"))
+            for dataset_id in checked:
+                dataset = self._datasets_by_id.get(dataset_id)
+                if dataset is None or not dataset.selectable:
+                    checks.append((False, "有勾选的数据集不完整或存在歧义。"))
+                    continue
+                expected = self._dataset_input_fingerprints.get(dataset_id, {})
+                current = dataset_input_fingerprints(dataset)
+                checks.append((bool(expected) and all(current.get(path) == stamp for path, stamp in expected.items()),
+                               f"{dataset.label} 的输入已变化，请重新扫描。"))
+            local_flags = any(
+                draft.selected_residue_flags or draft.residue.analyze_interactions
+                for dataset_id in checked if (draft := self._dataset_drafts.get(dataset_id)) is not None
+            )
+            current_selected = self._current_dataset_id in checked
+            flags = [flag for flag in flags if flag not in SELECTED_RESIDUE_ANALYSIS_FLAGS or current_selected]
+            output = self.output.text().strip()
+            checks.append((bool(flags or local_flags or (current_selected and interact)), "请选择至少一个分析项目。"))
+        else:
+            inputs = self._inputs
+            if inputs is None:
+                checks.append((False, "请选择明确的分析输入。"))
+            else:
+                _, problems = inputs.runnable()
+                checks.extend((False, problem) for problem in problems)
+                for field in ("topology", "trajectory", "coordinates", "energy", "index"):
+                    source = getattr(inputs, field, None)
+                    if source is not None and file_stamp(source) is None:
+                        checks.append((False, f"文件不可用：{source}"))
+            checks.append((bool(flags or interact), "请选择至少一个分析项目。"))
+            try:
+                output = str(self._resolved_analysis_output_dir())
+            except (OSError, ValueError):
+                output = ""
+        checks.append((usable_output_parent(output), "请选择可写的分析输出目录。"))
+        return TaskReadiness.evaluate(*checks)
+
+    def _queue_analysis_start_refresh(self, *_):
+        if not getattr(self, "_analysis_refresh_queued", False):
+            self._analysis_refresh_queued = True
+            QTimer.singleShot(0, self._apply_queued_analysis_refresh)
+
+    def _apply_queued_analysis_refresh(self):
+        self._analysis_refresh_queued = False
+        self._refresh_analysis_start()
+
+    def _refresh_analysis_start(self):
+        if not hasattr(self, "analysis_readiness") or not hasattr(self, "_analysis_env_timer"):
+            return
+        readiness = self._analysis_start_readiness()
+        resume_root = self._existing_analysis_preview_root()
+        self.run_button.setEnabled(readiness.allowed or resume_root is not None)
+        note = ("可查看此输出目录的续分析请求。" if resume_root is not None else
+                readiness.describe("当前分析输入及环境已通过启动检查。"))
+        self.analysis_readiness.setText(note)
+        self.run_button.setToolTip(note)
+        source = self._inputs
+        selected = self.dataset_panel.checked_dataset_ids()
+        have_inputs = bool(selected if self._dataset_discovery is not None else (
+            source is not None and source.runnable()[0]
+            and file_stamp(source.topology) and file_stamp(source.trajectory or source.coordinates)
+        ))
+        self.analysis_steps.set_step_state("inputs", StepState.IN_PROGRESS if self._input_read_pending()
+                                           else StepState.COMPLETED if have_inputs else StepState.BLOCKED, "数据导入")
+        selected_metric = bool(self._selected_flags() or self.residue_focus_panel.interaction_checkbox.isChecked())
+        self.analysis_steps.set_step_state("metrics", StepState.READY if selected_metric else StepState.BLOCKED,
+                                           "分析项目")
+        self.analysis_steps.set_step_state("run", StepState.IN_PROGRESS if self._batch_active or self._thread
+                                           else StepState.READY if readiness.allowed else StepState.BLOCKED, "运行")
+        self.check_analysis_env.setEnabled(self._analysis_env_process is None)
+
     def _set_analysis_busy(self) -> None:
         """Refresh all controls affected by standalone, VMD, or focus workers."""
         self._update_vmd_buttons()
+
+    def _vmd_execution_readiness(self, mode):
+        inputs = self._inputs
+        installation = self._vmd_installation
+        ready_vmd = bool(installation and installation.validated and file_stamp(installation.executable))
+        evidence = self._analysis_environment_payload.get("gromacs") or {}
+        commands = evidence.get("commands") or {}
+        trajectory = getattr(inputs, "trajectory", None)
+        return TaskReadiness.evaluate(
+            (ready_vmd, "请扫描或选择可用的 VMD。"),
+            (bool(inputs and file_stamp(inputs.topology) and file_stamp(trajectory)) and not self._input_read_pending(),
+             "请选择已检查的 TPR 与轨迹。"),
+            (mode != "raw" or bool(trajectory and Path(trajectory).suffix.lower() in {".xtc", ".trr"}),
+             "原始查看支持 XTC 或 TRR。"),
+            (self._current_analysis_environment() and commands.get("trjconv"),
+             "请在分析环境中验证 GROMACS trjconv，用于生成与轨迹匹配的结构。"),
+            (not any((self._vmd_thread, self._thread, self._residue_dynamics_thread, self._batch_active)),
+             "请等待当前轨迹任务结束。"),
+        )
 
     def _update_vmd_buttons(self) -> None:
         if not hasattr(self, "prepare_vmd_button"):
@@ -10030,21 +10610,14 @@ class AnalysisPage(QWidget):
         scientific_busy = busy or analysis_busy
         catalog_busy = self._residue_catalog_thread is not None
         probing = self._vmd_probe_thread is not None
-        input_ready = bool(
-            self._inputs is not None
-            and self._inputs.topology is not None
-            and self._inputs.trajectory is not None
-        )
-        installed = bool(
-            self._vmd_installation is not None
-            and getattr(self._vmd_installation, "validated", False)
-        )
-        self.prepare_vmd_button.setEnabled(
-            installed and input_ready and not busy and not analysis_busy
-        )
-        self.open_raw_vmd_button.setEnabled(
-            installed and input_ready and not busy and not analysis_busy
-        )
+        processed = self._vmd_execution_readiness("processed")
+        raw = self._vmd_execution_readiness("raw")
+        self.prepare_vmd_button.setEnabled(processed.allowed)
+        self.prepare_vmd_button.setToolTip(processed.describe("可以准备完整校正轨迹。"))
+        self.open_raw_vmd_button.setEnabled(raw.allowed)
+        self.open_raw_vmd_button.setToolTip(raw.describe("可以打开原始轨迹。"))
+        if hasattr(self, "vmd_readiness"):
+            self.vmd_readiness.setText(processed.describe("已满足 VMD 轨迹查看条件。"))
         self.stop_vmd_button.setEnabled(busy)
         self.rescan_vmd_button.setEnabled(not busy and not probing)
         self.choose_vmd_button.setEnabled(not busy and not probing)
@@ -10059,16 +10632,12 @@ class AnalysisPage(QWidget):
             and self._current_vmd_focus_controller
         )
         self.open_residue_vmd_button.setEnabled(
-            installed and input_ready and not scientific_busy
+            processed.allowed
         )
         if hasattr(self, "residue_focus_panel"):
             self.residue_focus_panel.set_busy(scientific_busy or catalog_busy)
         self.clear_files_button.setEnabled(not scientific_busy)
-        if hasattr(self, "run_button"):
-            if self._residue_dynamics_thread is not None:
-                self.run_button.setEnabled(False)
-            elif self._thread is None:
-                self.run_button.setEnabled(True)
+        self._queue_analysis_start_refresh()
         self.open_vmd_session_button.setEnabled(
             self._vmd_session_dir is not None and self._vmd_session_dir.is_dir()
         )
@@ -10240,6 +10809,11 @@ class AnalysisPage(QWidget):
         *,
         focus_snapshot: ResidueFocusSelection | None = None,
     ) -> None:
+        readiness = self._vmd_execution_readiness(mode)
+        if not readiness.allowed:
+            self._update_vmd_buttons()
+            self.stage_label.setText(readiness.describe())
+            return
         requested_mode = mode
         raw_focus_refusal = (
             "重点氨基酸的链特异显示仅支持处理后的 VMD 会话。\n\n"
@@ -11026,7 +11600,7 @@ class AnalysisPage(QWidget):
         self.progress.setValue(0)
         self.progress.setFormat("重点残基 · 0.0%")
         self.progress.setVisible(True)
-        self.run_button.setEnabled(False)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(True)
         self.stop_analysis_button.setText("安全停止重点残基分析")
         self._append_analysis_log(
@@ -11170,7 +11744,7 @@ class AnalysisPage(QWidget):
         self._residue_dynamics_output_dir = None
         self.stop_analysis_button.setEnabled(False)
         self.stop_analysis_button.setText("安全停止并保留断点")
-        self.run_button.setEnabled(True)
+        self._queue_analysis_start_refresh()
         self._set_analysis_busy()
 
     # --- private analysis environment ------------------------------------
@@ -11256,6 +11830,11 @@ class AnalysisPage(QWidget):
         if repair:
             self._repair_after_env_check = False
         self._analysis_env_current_repair = repair
+        self._analysis_env_request_identity = self._analysis_environment_identity()
+        self._analysis_env_verified_identity = None
+        self._analysis_env_ready = None
+        self._analysis_environment_payload = {}
+        self._queue_analysis_start_refresh()
         self._analysis_env_output_buffer = ""
         self._analysis_env_transcript = []
         self._hide_analysis_environment_failure_log()
@@ -11517,6 +12096,7 @@ class AnalysisPage(QWidget):
         if stopping and process.state() != QProcess.NotRunning:
             return
         self._analysis_env_process = None
+        self._queue_analysis_start_refresh()
         self._analysis_env_force_requested = False
         self.force_stop_analysis_env.setEnabled(False)
         self._repair_after_env_check = False
@@ -11558,6 +12138,7 @@ class AnalysisPage(QWidget):
             )
         self._analysis_env_output_buffer = ""
         self._analysis_env_process = None
+        self._queue_analysis_start_refresh()
         self._clear_analysis_environment_control()
         process.deleteLater()
         self._analysis_env_timer.stop()
@@ -11603,8 +12184,24 @@ class AnalysisPage(QWidget):
         except (OSError, ValueError, json.JSONDecodeError):
             pass
         self._analysis_env_record_before = None
-        ready = bool(not crashed and code == 0 and payload.get("core_ready"))
+        dispatch_identity = self._analysis_env_request_identity
+        current_identity = self._analysis_environment_identity()
+        # A confirmed repair may install Python into the same captured prefix.
+        same_environment = bool(dispatch_identity and current_identity and (
+            dispatch_identity == current_identity or
+            (was_repair and dispatch_identity[:3] == current_identity[:3])
+        ))
+        ready = bool(same_environment and not crashed and code == 0 and payload.get("core_ready")
+                     and current_identity[2] is not None and current_identity[3] is not None
+                     and current_identity[2] == executable_stamp(str(payload.get("gromacs_command") or ""))
+                     and current_identity[1] == str(Path(str(payload.get("environment_prefix") or "")).resolve()))
+        if same_environment:
+            self._analysis_env_verified_identity = current_identity
+            self._analysis_environment_payload = payload
+            self._analysis_environment_record_stamp = file_stamp(record)
+        self._queue_analysis_start_refresh()
         self._analysis_env_ready = ready
+        self._update_vmd_buttons()
         self.repair_analysis_env.setEnabled(not ready)
         resume_requested = self._run_after_env_repair
         queued_repair = self._repair_after_env_check
@@ -11629,7 +12226,7 @@ class AnalysisPage(QWidget):
                 "MDAnalysis、ImageIO 与私有 FFmpeg 已真实导入验证。"
                 + (" 本次已执行修复并通过复检。" if repaired else "")
             )
-            self.run_button.setEnabled(True)
+            self._queue_analysis_start_refresh()
             if self._run_after_env_repair:
                 self._run_after_env_repair = False
                 if self._frozen_single_request is not None:
@@ -12241,10 +12838,51 @@ class AnalysisPage(QWidget):
         request.validate()
         return request
 
+    def _choose_comparison_batch(self):
+        if self.has_active_work() or self._batch_active:
+            return
+        name, _ = QFileDialog.getOpenFileName(
+            self, "选择已有批量分析摘要", "", "AutoGMX 批量摘要 (batch_analysis_summary.json)",
+        )
+        if not name or self.has_active_work() or self._batch_active:
+            return
+        self.comparison_availability.setText("正在验证已有批量结果的发布记录…")
+        self._comparison_batch_reader.submit(read_completed_comparison_batch, Path(name),
+                                             type(self)._safe_contained_regular_file)
+        self.import_comparison_batch.setEnabled(False)
+        self._update_manual_comparison_button()
+
+    @Slot(object, str)
+    def _on_comparison_batch_read(self, result, error):
+        from analysis.standalone import AnalysisInputs
+
+        self.import_comparison_batch.setEnabled(True)
+        if result is None:
+            self._update_manual_comparison_button()
+            self.comparison_availability.setText(error)
+            return
+        if self.has_active_work() or self._batch_active or self._closing:
+            return
+        root, results = result
+        self._imported_comparison_batch = (root, results)
+        datasets = [
+            AnalysisDataset(
+                dataset_id=item.dataset_id, label=item.label, source_root=root, directory=item.output_dir,
+                relative_directory=item.output_dir.relative_to(root).as_posix(), prefix=item.output_dir.name,
+                inputs=AnalysisInputs(), status=DatasetStatus.READY, reasons=(), output_slug=item.output_dir.name,
+            )
+            for item in results.values()
+        ]
+        self.comparison_panel.set_datasets(datasets)
+        self.comparison_panel.set_checked_dataset_ids(tuple(results))
+        self.comparison_panel.show()
+        self._update_manual_comparison_button()
+
     def _manual_comparison_datasets(self) -> dict[str, ComparisonDatasetResult] | None:
+        imported = self._imported_comparison_batch
         if (
-            self._completed_batch_state is None
-            or self._completed_batch_root is None
+            (imported is None and (self._completed_batch_state is None or self._completed_batch_root is None))
+            or self._comparison_batch_reader.busy
             or self._batch_active
             or self._batch_state is not None
             or self._thread is not None
@@ -12257,7 +12895,7 @@ class AnalysisPage(QWidget):
             return None
         reference = self.comparison_panel.reference_dataset_id()
         comparators = self.comparison_panel.checked_comparator_ids()
-        datasets = self._comparison_datasets
+        datasets = imported[1] if imported is not None else self._comparison_datasets
         if not reference or not comparators or not self.comparison_panel.selected_metrics():
             return None
         selected = (reference, *comparators)
@@ -12277,12 +12915,25 @@ class AnalysisPage(QWidget):
         available = self._manual_comparison_datasets() is not None
         self.comparison_panel.set_manual_run_available(available)
         count = len(self.dataset_panel.checked_dataset_ids())
-        if count < 2:
-            detail = f"已勾选 {count} 套。请在数据导入中勾选至少两套完整数据。"
+        if self._comparison_batch_reader.busy:
+            detail = "正在验证已有批量结果的发布记录…"
         elif available:
-            detail = f"已勾选 {count} 套。现有结果可用于手动比较。"
+            detail = "已选参考组和比较对象具备可用的分析结果。"
+        elif count < 2:
+            detail = f"已勾选 {count} 套。请在数据导入中勾选分析对象，或选择本批次已有结果。"
         else:
-            detail = f"已勾选 {count} 套。可配置自动比较，手动比较需先完成所选数据的分析。"
+            reference = self.comparison_panel.reference_dataset_id()
+            comparators = self.comparison_panel.checked_comparator_ids()
+            selected = [item for item in (reference, *comparators) if item]
+            pending = []
+            for dataset_id in selected:
+                result = self._comparison_datasets.get(dataset_id)
+                if result is None or result.status != BatchItemStatus.SUCCEEDED.value:
+                    dataset = self._datasets_by_id.get(dataset_id)
+                    label = dataset.label if dataset is not None else dataset_id
+                    status = "分析失败" if result and result.status == BatchItemStatus.FAILED.value else "缺少已完成结果"
+                    pending.append(f"{label}（{status}）")
+            detail = " · ".join(pending) if pending else "请指定参考组、比较对象及指标，等待当前任务结束。"
         self.comparison_availability.setText(detail)
 
     def _run_manual_comparison(self) -> None:
@@ -12293,11 +12944,21 @@ class AnalysisPage(QWidget):
         reference = self.comparison_panel.reference_dataset_id()
         comparators = tuple(self.comparison_panel.checked_comparator_ids())
         metrics = tuple(self.comparison_panel.selected_metrics())
+        imported = self._imported_comparison_batch
+        output_root = self._completed_batch_root / "comparison" if imported is None else imported[0] / "comparison"
+        if imported is not None:
+            target = QFileDialog.getExistingDirectory(self, "选择本次比较输出目录", str(imported[0]))
+            current = (self.comparison_panel.reference_dataset_id(),
+                       tuple(self.comparison_panel.checked_comparator_ids()),
+                       tuple(self.comparison_panel.selected_metrics()))
+            if not target or current != (reference, comparators, metrics) or datasets != self._manual_comparison_datasets():
+                return
+            output_root = Path(target) / "comparison"
+            if not usable_output_parent(str(output_root)):
+                self.comparison_availability.setText("请选择可写的比较输出目录。")
+                return
         try:
-            request = self._create_comparison_request(
-                reference, comparators, metrics,
-                self._completed_batch_root / "comparison",
-            )
+            request = self._create_comparison_request(reference, comparators, metrics, output_root)
         except ValueError as exc:
             QMessageBox.warning(self, "比较配置无效", str(exc))
             return
@@ -12351,7 +13012,7 @@ class AnalysisPage(QWidget):
         self._update_manual_comparison_button()
         self.log.clear()
         self._analysis_cancel_requested = False
-        self.run_button.setEnabled(False)
+        self._queue_analysis_start_refresh()
         self.run_button.setText("分析进行中…")
         self.stop_analysis_button.setEnabled(True)
         self.open_output_button.setEnabled(False)
@@ -12761,7 +13422,7 @@ class AnalysisPage(QWidget):
         )
         self._output_dir = completed_root
         self.open_output_button.setEnabled(True)
-        self.run_button.setEnabled(True)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(False)
         self.run_button.setText(
             "从断点继续分析" if state.stop_requested else "重新运行分析"
@@ -12863,43 +13524,26 @@ class AnalysisPage(QWidget):
                     self._batch_generation, self._comparison_schedule_token,
                 )
             return
-        decision = restore_comparison_request(
-            comparison_request_json(request), available_datasets,
-        )
-        if decision.state == "pending":
-            self._pending_comparison_request = request
-            self._comparison_status = "pending"
-            self._comparison_non_start_reason_code = "COMPARISON_PENDING_TRUST"
-            self.stage_label.setText(f"比较待处理：{decision.message}")
-            self._update_batch_report_buttons()
-            return
-        if decision.state == "reused":
-            self._pending_comparison_request = request
-            self._completed_comparison_root = Path(request.output_root)
-            self._completed_comparison_report = Path(request.output_root) / "COMPARISON_REPORT.md"
-            self._comparison_status = "succeeded"
-            self.stage_label.setText("比较已复用已验证的完整结果。")
-            self._update_batch_report_buttons()
-            return
         if self._comparison_cancel_event is not None:
             self._cancel_comparison("替换旧比较任务")
         self._comparison_cancel_event = threading.Event()
         self._comparison_generation += 1
         self._pending_comparison_request = request
         self._comparison_status = "running"
+        self._comparison_non_start_reason_code = None
         self._update_manual_comparison_button()
         self._comparison_terminal_seen = False
         self._completed_comparison_report = None
         self._completed_comparison_root = Path(request.output_root)
         self.open_comparison_report_button.setEnabled(False)
-        self.run_button.setEnabled(False)
         self.stop_analysis_button.setEnabled(True)
-        self.stage_label.setText("正在执行数据集比较…")
+        self.stage_label.setText("正在验证比较数据集与已有报告…")
         self._launch_comparison_producer(
             "comparison", lambda: ComparisonWorker(
                 request, available_datasets, self._comparison_cancel_event,
             ),
         )
+        self._queue_analysis_start_refresh()
 
     def _start_comparison_color_rerender(self, colors: Mapping[str, str]) -> None:
         """Update completed comparison plots without starting analysis or MD."""
@@ -12924,7 +13568,6 @@ class AnalysisPage(QWidget):
         self._comparison_status = "running"
         self._comparison_terminal_seen = False
         self.stage_label.setText("正在仅更新比较图形颜色…")
-        self.run_button.setEnabled(False)
         self.stop_analysis_button.setEnabled(True)
         self._update_manual_comparison_button()
         self._update_batch_report_buttons()
@@ -12935,6 +13578,7 @@ class AnalysisPage(QWidget):
                 dict(frozen_colors), self._comparison_cancel_event,
             ),
         )
+        self._queue_analysis_start_refresh()
 
     def _launch_comparison_producer(self, kind, make_worker) -> None:
         """Contain construction through start, retaining any possible producer."""
@@ -13018,7 +13662,7 @@ class AnalysisPage(QWidget):
              self._completed_comparison_root, self._completed_comparison_report) = task.prior_publication
         self._comparison_status = "succeeded" if task.kind == "color" else "failed"
         self._show_comparison_startup_failure(task)
-        self.run_button.setEnabled(True)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(False)
         self._update_manual_comparison_button()
         self._update_batch_report_buttons()
@@ -13066,8 +13710,8 @@ class AnalysisPage(QWidget):
     def _on_comparison_started(self, generation: int | None = None) -> None:
         if not self._comparison_accepts(generation):
             return
-        if self._comparison_status == "running":
-            self.stage_label.setText("比较工作线程已启动。")
+        if self._comparison_status == "running" and self._comparison_color_worker is None:
+            self.stage_label.setText("正在验证比较数据集与已有报告…")
 
     @Slot(str, float)
     def _on_comparison_progress(self, message: str, percent: float, generation: int | None = None) -> None:
@@ -13088,7 +13732,7 @@ class AnalysisPage(QWidget):
 
     def _comparison_terminal_controls(self) -> None:
         # A terminal payload is not evidence of native producer exit.
-        self.run_button.setEnabled(self._comparison_thread is None)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(self._comparison_thread is not None)
         self._update_manual_comparison_button()
 
@@ -13096,18 +13740,26 @@ class AnalysisPage(QWidget):
     def _on_comparison_finished(self, payload, generation: int | None = None) -> None:
         if not self._comparison_accepts(generation) or self._comparison_status not in {"running", "stopping"} or self._comparison_terminal_seen:
             return
-        self._comparison_terminal_seen = True
         raw_status = (
             payload.get("status") if isinstance(payload, dict)
             else getattr(payload, "status", None)
         )
         payload_status = str(getattr(raw_status, "value", raw_status)).casefold()
+        if payload_status in {"pending", "reused"} and self._comparison_status == "stopping":
+            self._on_comparison_cancelled("已停止比较数据验证。", generation)
+            return
+        self._comparison_terminal_seen = True
+        if payload_status == "pending":
+            self._comparison_status = "pending"
+            self._comparison_non_start_reason_code = "COMPARISON_PENDING_TRUST"
+            self.stage_label.setText(f"比较待处理：{payload.get('message', '')}")
+            self._comparison_terminal_controls()
+            self._update_batch_report_buttons()
+            return
         payload_results = (
             payload.get("results") if isinstance(payload, dict)
             else getattr(payload, "results", None)
         )
-        if payload_results:
-            self._completed_comparison_results = tuple(payload_results)
         report = (
             payload.get("report_path") if isinstance(payload, dict)
             else getattr(payload, "report_path", None)
@@ -13120,7 +13772,7 @@ class AnalysisPage(QWidget):
             )
         except (OSError, TypeError, ValueError):
             safe_report = None
-        if payload_status != "succeeded" or safe_report is None:
+        if payload_status not in {"succeeded", "reused"} or safe_report is None:
             self._completed_comparison_report = None
             self._comparison_status = "failed"
             self.stage_label.setText("数据集比较报告不可用；未添加批量报告入口。")
@@ -13151,7 +13803,9 @@ class AnalysisPage(QWidget):
             self._update_batch_report_buttons()
             return
         self._comparison_status = "succeeded"
-        self.stage_label.setText("数据集比较完成。")
+        if self._comparison_color_worker is None:
+            self._completed_comparison_results = tuple(payload_results or ())
+        self.stage_label.setText("已复用验证通过的比较报告。" if payload_status == "reused" else "数据集比较完成。")
         self._comparison_terminal_controls()
         self._update_batch_report_buttons()
         self._queue_latest_comparison_colors()
@@ -13162,8 +13816,8 @@ class AnalysisPage(QWidget):
         state = self._completed_batch_state
         root = self._completed_batch_root
         request = self._pending_comparison_request
-        if state is None or root is None or request is None:
-            return False
+        if state is None or root is None or request is None or self._imported_comparison_batch is not None:
+            return True
         comparison = {
             "status": "succeeded",
             "reference": request.reference_dataset_id,
@@ -13274,7 +13928,7 @@ class AnalysisPage(QWidget):
         if rerender_pending and self._comparison_status == "succeeded":
             self._queue_latest_comparison_colors()
         self._comparison_cancel_event = None
-        self.run_button.setEnabled(True)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(False)
         self._update_manual_comparison_button()
         self._update_batch_report_buttons()
@@ -13390,7 +14044,7 @@ class AnalysisPage(QWidget):
         self._preparation_error = None
         self._preparation_exited = False
         self._preparation_dialog = dialog
-        self.run_button.setEnabled(False)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(True)
         self.resume_analysis_button.setEnabled(False)
         self._set_resume_scientific_controls_locked(True)
@@ -13668,6 +14322,24 @@ class AnalysisPage(QWidget):
             if dialog is not None:
                 dialog.rerun_button.setEnabled(not launched)
 
+    def _existing_analysis_preview_root(self):
+        run = self._analysis_log_run
+        if (self._dataset_discovery is not None or self._batch_active or self._resume_preview_displaying
+                or self.has_active_work() or self._analysis_output_lease is not None
+                or run is None or run.owned_lease is not None or not run.finish_requested
+                or not run.cleanup_started or not run.worker_finished or not run.presentation_finished
+                or run.producer_threads or run.terminal_pending or run.launch_recovery is not None
+                or run.completion_job is not None or getattr(self, "_output_dir", None) != run.root):
+            return None
+        try:
+            if self._resolved_analysis_output_dir() == run.root and any(
+                (run.root / name).exists() for name in ("request.json", "state.json")
+            ):
+                return run.root
+        except (OSError, ValueError):
+            pass
+        return None
+
     def _run(self) -> None:
         if self._input_read_pending():
             self.stage_label.setText("正在读取输入，请等扫描和拓扑检测完成。")
@@ -13675,59 +14347,23 @@ class AnalysisPage(QWidget):
         if (self._resume_preview_displaying or self.has_active_work() or self._analysis_output_lease is not None
                 or (self._analysis_log_run is not None and self._analysis_log_run.owned_lease is not None)):
             return
-        run = self._analysis_log_run
-        if (self._dataset_discovery is None and not self._batch_active
-                and run is not None and run.finish_requested and run.cleanup_started
-                and run.worker_finished and run.presentation_finished and not run.producer_threads
-                and not run.terminal_pending and run.launch_recovery is None and run.completion_job is None
-                and getattr(self, '_output_dir', None) == run.root):
-            try:
-                same_output = self._resolved_analysis_output_dir() == run.root
-            except (OSError, ValueError):
-                same_output = False
-            if same_output and any((run.root / name).exists() for name in ('request.json', 'state.json')):
-                # Existing evidence selects inspection only; the dialog and
-                # preparation job still establish trust under the original digest.
-                self._show_analysis_resume_preview(run.root)
-                return
+        if resume_root := self._existing_analysis_preview_root():
+            self._show_analysis_resume_preview(resume_root)
+            return
         self._single_admission_pending = True
         try:
             self._run_admitted()
         finally:
             self._single_admission_pending = False
+            self._refresh_analysis_start()
 
     def _run_admitted(self) -> None:
-        if self._comparison_thread is not None:
-            return
-        if self._preparation_active():
-            return
-        if self._completion_validation_job is not None:
-            return
-        if self._analysis_log_run is not None and self._analysis_log_run.finish_requested and not self._analysis_log_run.cleanup_started:
-            return
-        if self._residue_dynamics_thread is not None:
-            QMessageBox.information(
-                self,
-                "重点残基分析进行中",
-                "请等待重点残基分析完成或安全停止后再启动完整分析。",
-            )
-            return
-        if self._thread is not None:
-            QMessageBox.information(self, "分析进行中", "请等待当前分析完成。")
-            return
-        if self._vmd_thread is not None:
-            QMessageBox.information(
-                self, "完整轨迹正在准备",
-                "为避免同时读取大型轨迹，请先等待 VMD 轨迹准备完成或将其停止。",
-            )
+        readiness = self._analysis_start_readiness(admitted=True)
+        if not readiness.allowed:
+            self.stage_label.setText(readiness.describe())
+            self._queue_analysis_start_refresh()
             return
         if self._dataset_discovery is not None:
-            if self._analysis_env_ready is not True:
-                self.stage_label.setText("正在执行本地分析环境检测")
-                self._start_analysis_environment_process(
-                    repair=False, resume_analysis=True,
-                )
-                return
             try:
                 plan = self._build_batch_plan()
             except ValueError as exc:
@@ -13871,7 +14507,7 @@ class AnalysisPage(QWidget):
         )
         self.analysis_timing.setVisible(True)
         self._analysis_eta_timer.start()
-        self.run_button.setEnabled(False)
+        self._queue_analysis_start_refresh()
         self.run_button.setText("分析进行中…")
         self.stop_analysis_button.setEnabled(True)
         self.open_output_button.setEnabled(False)
@@ -14006,7 +14642,7 @@ class AnalysisPage(QWidget):
         except Exception as exc:
             self._on_single_freeze_failed(str(exc))
             return
-        if self._analysis_env_ready is not True:
+        if self._analysis_env_ready is not True or not self._current_analysis_environment():
             self.stage_label.setText("正在执行本地分析环境检测")
             self._start_analysis_environment_process(repair=False, resume_analysis=True)
         else:
@@ -14722,7 +15358,7 @@ class AnalysisPage(QWidget):
         run = self._analysis_log_run
         run.terminal_pending = True
         context = CompletionValidationContext(run.token, root, request.get("request_digest"))
-        self.run_button.setEnabled(False)
+        self._queue_analysis_start_refresh()
         self.stop_analysis_button.setEnabled(True)
         self._set_resume_scientific_controls_locked(True)
         self.stage_label.setText("正在校验分析结果…")
@@ -15038,7 +15674,7 @@ class AnalysisPage(QWidget):
                 run.cleanup_error = str(exc)
                 self.stage_label.setText("分析资源释放失败；点击安全停止重试")
                 self._append_analysis_log(f"输出租约释放失败，保留占用：{exc}")
-                self.run_button.setEnabled(False)
+                self._queue_analysis_start_refresh()
                 self.stop_analysis_button.setEnabled(True)
                 return
             run.cleanup_error = None
@@ -15057,7 +15693,7 @@ class AnalysisPage(QWidget):
             self._update_batch_report_buttons()
             QTimer.singleShot(0, self._start_next_batch_job)
             return
-        self.run_button.setEnabled(True)
+        self._refresh_analysis_start()
         self.resume_analysis_button.setEnabled(True)
         self.stop_analysis_button.setEnabled(False)
         if self._analysis_cancel_requested:
@@ -15392,7 +16028,7 @@ class AnalysisPage(QWidget):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
-    def has_active_work(self) -> bool:
+    def has_active_work(self, *, ignore_admission: bool = False) -> bool:
         """Protect QObject workers; an already launched external VMD is not owned."""
         environment_busy = bool(
             self._analysis_env_process is not None
@@ -15400,9 +16036,10 @@ class AnalysisPage(QWidget):
         )
         return bool(
             environment_busy
+            or self._comparison_batch_reader.busy
             or self._input_read_pending()
             or (self._analysis_log_run is not None and self._analysis_log_run.stopping_environment is not None)
-            or self._single_admission_pending
+            or (self._single_admission_pending and not ignore_admission)
             or self._single_freeze_task is not None
             or self._preparation_active()
             or self._completion_validation_job is not None
@@ -15514,16 +16151,7 @@ class EnvironmentPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 20, 24, 20)
         outer.setSpacing(10)
-        title = QLabel("环境与工具")
-        title.setObjectName("Title")
-        subtitle = QLabel(
-            "原生 Windows 上 GROMACS/GPU 保持本机运行，AmberTools/ACPYPE 等 Linux 工具在 WSL2 中调用。"
-            "这里检测各组件状态，并可一键创建或修复配体参数化所需的 Conda 环境。"
-        )
-        subtitle.setObjectName("Subtitle")
-        subtitle.setWordWrap(True)
-        outer.addWidget(title)
-        outer.addWidget(subtitle)
+        outer.addWidget(PageHeader("环境管理", "检测 GROMACS、WSL2 与配体工具链，查看可用版本及修复入口。"))
 
         self.table = QTreeWidget()
         self.table.setColumnCount(4)
@@ -15570,6 +16198,16 @@ class EnvironmentPage(QWidget):
         operations_layout.setContentsMargins(0, 0, 0, 0)
         operations_layout.addLayout(button_row)
         operations_layout.addWidget(self.progress)
+        log_toggle = QToolButton()
+        log_toggle.setText("展开诊断日志")
+        log_toggle.setCheckable(True)
+        self.log.hide()
+        log_toggle.toggled.connect(self.log.setVisible)
+        log_toggle.toggled.connect(lambda expanded: log_toggle.setText(
+            "收起诊断日志" if expanded else "展开诊断日志"
+        ))
+        self.log.textChanged.connect(lambda: log_toggle.setChecked(True) if self.log.toPlainText() else None)
+        operations_layout.addWidget(log_toggle, alignment=Qt.AlignLeft)
         operations_layout.addWidget(self.log, 1)
         self.environment_splitter = QSplitter(Qt.Vertical)
         self.environment_splitter.setObjectName("AdjustablePanelSplitter")
@@ -16046,7 +16684,7 @@ class MainWindow(QMainWindow):
             self.prepared_md_page = PreparedMdPage()
             tabs.addTab(self.prepared_md_page, "继续已准备的 MD")
         self.docking_page = DockingPage()
-        self._docking_tab_index = tabs.addTab(scrollable(self.docking_page), "分子对接")
+        self._docking_tab_index = tabs.addTab(self.docking_page, "分子对接")
         self._configure_workspace_shell(home, open_project=open_project)
         self.statusBar().setSizeGripEnabled(True)
         self.statusBar().setToolTip("拖动右下角可以调整整个 AutoGMX 窗口大小")
@@ -16061,19 +16699,60 @@ class MainWindow(QMainWindow):
         self._navigation = sidebar
         self._analysis_shortcuts = {tabs.count(): "comparison", tabs.count() + 1: "vmd"}
         self._analysis_navigation = {key: index for index, key in self._analysis_shortcuts.items()}
-        for index in range(tabs.count()):
-            sidebar.add_entry(index, tabs.tabText(index))
-            if index == self._analysis_tab_index:
-                for shortcut, key in self._analysis_shortcuts.items():
-                    sidebar.add_entry(shortcut, {"comparison": "批量与比较", "vmd": "可视化"}[key])
+        sidebar.add_entry(0, "工作台")
+        sidebar.add_group("建模与模拟")
+        sidebar.add_entry(tabs.indexOf(self.project_page), "MD 模拟")
+        sidebar.add_entry(self._docking_tab_index, "分子对接")
+        sidebar.add_group("分析与可视化")
+        sidebar.add_entry(self._analysis_tab_index, "轨迹分析")
+        sidebar.add_entry(self._analysis_navigation["comparison"], "批量与比较")
+        sidebar.add_entry(self._analysis_navigation["vmd"], "VMD 可视化")
+        sidebar.add_group("工具与环境")
+        sidebar.add_entry(tabs.indexOf(self.environment_page), "环境管理")
+        sidebar.add_entry(tabs.indexOf(self.console_page), "控制台")
+        if self.prepared_md_page is not None:
+            sidebar.add_entry(tabs.indexOf(self.prepared_md_page), "继续已准备的 MD")
 
         central = QWidget()
-        layout = QHBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
+        shell = QVBoxLayout(central)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("WorkspaceHeader")
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(16, 6, 12, 6)
+        product = QLabel("AutoGMX")
+        product.setObjectName("WorkspaceProduct")
+        header_row.addWidget(product)
+        self.workspace_breadcrumb = QLabel()
+        self.workspace_breadcrumb.setObjectName("WorkspaceContext")
+        header_row.addWidget(self.workspace_breadcrumb)
+        header_row.addStretch(1)
+        self.workspace_project = QLabel()
+        self.workspace_project.setObjectName("WorkspaceContext")
+        self.workspace_project.setTextFormat(Qt.PlainText)
+        self.workspace_project.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.workspace_project.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header_row.addWidget(self.workspace_project, 1)
+        header_row.addSpacing(8)
+        self.workspace_environment = QLabel()
+        self.workspace_environment.setObjectName("WorkspaceContext")
+        header_row.addWidget(self.workspace_environment)
+        self.workspace_task_button = QToolButton()
+        self.workspace_task_button.setText("返回运行任务")
+        self.workspace_task_button.setPopupMode(QToolButton.InstantPopup)
+        self.workspace_task_menu = QMenu(self.workspace_task_button)
+        self.workspace_task_button.setMenu(self.workspace_task_menu)
+        self.workspace_task_button.hide()
+        header_row.addWidget(self.workspace_task_button)
+        shell.addWidget(header)
+        layout = QHBoxLayout()
         layout.setSpacing(0)
         layout.addWidget(sidebar)
         layout.addWidget(tabs, 1)
+        shell.addLayout(layout, 1)
         self.setCentralWidget(central)
+        sidebar.set_compact(self.width() < 1040)
         tabs.currentChanged.connect(self._sync_workspace_navigation)
         self.analysis_page.analysis_workspaces.currentChanged.connect(self._sync_workspace_navigation)
         saved = self._window_settings.value("ui/v18_main_workspace", "工作台")
@@ -16091,17 +16770,39 @@ class MainWindow(QMainWindow):
             return button
 
         home_layout = home.layout()
-        start_md = action("新建 MD 项目", lambda: tabs.setCurrentWidget(self.project_page))
-        start_md.setObjectName("Primary")
-        quick = ActionGrid(
-            start_md, action("导入轨迹分析", lambda: self._show_analysis_workspace("inputs")),
-            action("分子对接", lambda: tabs.setCurrentIndex(self._docking_tab_index)),
-            action("环境检测", lambda: tabs.setCurrentWidget(self.environment_page)),
+        self.docking_page.md_preparation_requested.connect(
+            lambda: self._open_md_structure_route()
         )
+        self.project_page.analysis_requested.connect(self._open_md_analysis_route)
+
+        def docking_route(complete=False):
+            self.docking_page.route_note.setText(
+                "选择受体与配体 → 设置搜索范围 → 检查环境 → 运行对接 → 导出构象并准备 MD 复合物。"
+                if complete else "选择引擎和输入 → 检查环境 → 运行并查看结果。"
+            )
+            tabs.setCurrentIndex(self._docking_tab_index)
+            if not self.docking_page.busy():
+                self.docking_page.workspaces.open_workspace("inputs")
+
+        tiles = (
+            action("蛋白–配体完整研究\n对接、结构准备和 MD", lambda: docking_route(True)),
+            action("已有结构直接 MD\n从复合物或纯蛋白开始", self._open_md_structure_route),
+            action("轨迹分析\n导入现有拓扑与轨迹", lambda: self._show_analysis_workspace("inputs")),
+            action("独立分子对接\n选择引擎与搜索范围", docking_route),
+            action("批量与比较\n核对可信结果和比较对象", lambda: self._show_analysis_workspace("comparison")),
+            action("继续已有项目\n检查点与续跑", lambda: tabs.widget(0).ensureWidgetVisible(self.resume_button)),
+        )
+        for tile in tiles:
+            tile.setObjectName("TaskTile")
+        home_layout.insertLayout(2, ActionGrid(*tiles))
+        self.home_task_status = QLabel()
+        self.home_task_status.setObjectName("LiveSummary")
+        self.home_task_status.setWordWrap(True)
+        home_layout.insertWidget(3, self.home_task_status)
+        tools = [action("检查环境", lambda: tabs.setCurrentWidget(self.environment_page))]
         if self.prepared_md_page is not None:
-            quick.addWidget(action("接管已准备 MD", lambda: tabs.setCurrentWidget(self.prepared_md_page)), 2, 0)
-        home_layout.insertWidget(2, ProjectPage._section("开始任务"))
-        home_layout.insertLayout(3, quick)
+            tools.append(action("接管已准备 MD", lambda: tabs.setCurrentWidget(self.prepared_md_page)))
+        home_layout.insertLayout(4, ActionGrid(*tools))
 
         environment_overview = QLabel()
         environment_overview.setObjectName("Hint")
@@ -16117,27 +16818,91 @@ class MainWindow(QMainWindow):
         ))
         self.workspace_status = QLabel()
         self.statusBar().addPermanentWidget(self.workspace_status)
+        task_routes = {
+            "MD 模拟": self._show_md_monitor,
+            "轨迹分析": lambda: self._show_analysis_workspace("run"),
+            "分析输入检查": lambda: self._show_analysis_workspace("inputs"),
+            "比较": lambda: self._show_analysis_workspace("comparison"),
+            "VMD 准备": lambda: self._show_analysis_workspace("vmd"),
+            "分析环境": lambda: self._show_analysis_workspace("environment"),
+            "分子对接": self._show_docking_monitor,
+            "已准备的 MD": lambda: tabs.setCurrentWidget(self.prepared_md_page),
+            "续跑项目": lambda: tabs.setCurrentIndex(0),
+            "控制台": lambda: tabs.setCurrentWidget(self.console_page),
+            "配体工具环境": lambda: tabs.setCurrentWidget(self.environment_page),
+        }
+        task_actions = {
+            title: self.workspace_task_menu.addAction(title, callback)
+            for title, callback in task_routes.items()
+        }
         self._workspace_timer = QTimer(self)
         self._workspace_timer.setInterval(1000)
 
         def update_status():
             analysis = self.analysis_page
             ready = analysis._analysis_env_ready
+            if ready and not analysis._current_analysis_environment():
+                analysis._analysis_env_ready = ready = False
+                analysis.analysis_env_status.setText("分析环境的安装记录或可执行文件已变化，请重新检测。")
+                analysis._update_vmd_buttons()
+            if self.project_page._md_preflight_ticket is not None:
+                self.project_page._refresh_md_start()
             env = {True: "分析环境已就绪", False: "分析环境需检查", None: "分析环境待检测"}[ready]
-            active = []
-            if self.project_page.has_active_workflow():
-                active.append("MD")
-            if analysis.has_active_work():
-                active.append("分析 / 环境")
-            if self.docking_page.busy():
-                active.append("对接")
-            if self.prepared_md_page is not None and self.prepared_md_page.busy():
-                active.append("已准备的 MD")
-            project = self.project_page.project_root
-            self.workspace_status.setToolTip(
-                f"当前项目：{project}" if project else "尚未打开 MD 项目"
+            env_process = analysis._analysis_env_process
+            resume = self.resume_process
+            is_comparing = analysis._comparison_thread is not None
+            is_vmd = analysis._vmd_thread is not None
+            run = analysis._analysis_log_run
+            is_environment = bool(env_process and env_process.state() != QProcess.NotRunning)
+            if is_environment:
+                env = "分析环境修复中" if analysis._analysis_env_current_repair else "分析环境检测中"
+            is_analyzing = bool(
+                analysis._thread is not None or analysis._single_admission_pending
+                or analysis._single_freeze_task is not None or analysis._preparation_active()
+                or analysis._completion_validation_job is not None
+                or (run is not None and run.finish_requested and not run.cleanup_started)
+                or analysis._analysis_resume_io_thread is not None
             )
-            self.workspace_status.setText(env + " · " + ("运行中 " + "、".join(active) if active else "当前空闲"))
+            state = {
+                "MD 模拟": self.project_page.has_active_workflow(),
+                "轨迹分析": is_analyzing,
+                "分析输入检查": analysis._input_read_pending() or analysis._residue_catalog_thread is not None,
+                "比较": is_comparing,
+                "VMD 准备": is_vmd,
+                "分析环境": is_environment,
+                "分子对接": self.docking_page.busy(),
+                "已准备的 MD": self.prepared_md_page is not None and self.prepared_md_page.busy(),
+                "续跑项目": bool(resume and resume.state() != QProcess.NotRunning),
+                "控制台": self.console_page.has_active_work(),
+                "配体工具环境": any((
+                    self.environment_page._probe_thread, self.environment_page._install_thread,
+                    self.environment_page._cleanup_process,
+                )),
+            }
+            for title, enabled in state.items():
+                task_actions[title].setVisible(enabled)
+            active = [title for title, enabled in state.items() if enabled]
+            self.workspace_task_button.setVisible(bool(active))
+            self.resume_progress.setVisible(state["续跑项目"] or self.resume_progress.value() > 0)
+            project = self.project_page.project_root
+            context = str(project) if project else "尚未打开 MD 项目"
+            self.workspace_project.setToolTip(context)
+            self.workspace_project.setText(Path(project).name if project else context)
+            config = self.project_page.config_path
+            self.project_page.md_config_summary.setText(
+                f"项目配置 {config}" if config else "项目配置尚未保存"
+            )
+            running = "运行中 · " + "、".join(active) if active else "当前无运行任务"
+            self.home_task_status.setText(running)
+            self.workspace_environment.setText(env)
+            status = {True: "ready", False: "warning", None: "unknown"}[ready]
+            if self.workspace_environment.property("environmentState") != status:
+                label = self.workspace_environment
+                label.setProperty("environmentState", status)
+                label.style().unpolish(label)
+                label.style().polish(label)
+            self.workspace_status.setText("任务运行中" if active else "当前空闲")
+            self.workspace_status.setToolTip(running)
             rows = self.environment_page._rows
             tooling = (
                 f"配体工具链：{sum(row.get('status') == 'ok' for row in rows)}/{len(rows)} 项正常"
@@ -16148,6 +16913,45 @@ class MainWindow(QMainWindow):
         self._workspace_timer.timeout.connect(update_status)
         self._workspace_timer.start()
         update_status()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        super().resizeEvent(event)
+        if hasattr(self, "_navigation"):
+            self._navigation.set_compact(event.size().width() < 1040)
+
+    def _open_md_structure_route(self):
+        self.main_tabs.setCurrentWidget(self.project_page)
+        if not self.project_page.has_active_workflow():
+            self.project_page.workflow_tabs.setCurrentIndex(0)
+            self.project_page.input.setFocus()
+
+    def _open_md_analysis_route(self, root):
+        page = self.analysis_page
+        if page.has_active_work() or page._batch_active or page._resume_preview_displaying:
+            self.statusBar().showMessage("当前分析正在运行，结束后可导入 MD 项目。", 10000)
+            return
+        report = Path(root) / "reports" / "final_report.html"
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("使用完成的 MD 项目")
+        prompt.setText("请确认是否扫描该项目并明确选择轨迹数据集。")
+        results = prompt.addButton("打开已有报告", QMessageBox.ActionRole) if report.is_file() else None
+        scan = prompt.addButton("选择生成的轨迹", QMessageBox.AcceptRole)
+        prompt.addButton(QMessageBox.Cancel)
+        prompt.exec()
+        if results is not None and prompt.clickedButton() is results:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(report)))
+        elif prompt.clickedButton() is scan and not page.has_active_work() and not page._batch_active:
+            self._show_analysis_workspace("inputs")
+            page._paths = [Path(root)]
+            page._refresh_detection(completed_md_project=Path(root))
+
+    def _show_md_monitor(self) -> None:
+        self.main_tabs.setCurrentWidget(self.project_page)
+        self.project_page.workflow_tabs.setCurrentIndex(1)
+
+    def _show_docking_monitor(self) -> None:
+        self.main_tabs.setCurrentIndex(self._docking_tab_index)
+        self.docking_page._show_run()
 
     def _show_analysis_workspace(self, key: str) -> None:
         self.analysis_page.open_workspace(key)
@@ -16171,15 +16975,32 @@ class MainWindow(QMainWindow):
             selected = self._analysis_navigation.get(self.analysis_page.analysis_workspaces.current_key(), index)
         self._navigation.select(selected)
         if index >= 0:
-            self._window_settings.setValue("ui/v18_main_workspace", self.main_tabs.tabText(index))
+            title = self.main_tabs.tabText(index)
+            key = self._analysis_shortcuts.get(selected)
+            if key == "comparison":
+                display_title = "批量与比较"
+            elif key == "vmd":
+                display_title = "VMD 可视化"
+            else:
+                display_title = "环境管理" if self.main_tabs.currentWidget() is self.environment_page else title
+            self.workspace_breadcrumb.setText(f"/  {display_title}")
+            self._window_settings.setValue("ui/v18_main_workspace", title)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         docking = getattr(self, "docking_page", None)
+        if docking is not None and docking.checking_environment():
+            event.ignore()
+            self.statusBar().showMessage("正在验证对接环境，请等待检测结束。")
+            return
         if docking is not None and docking.busy():
             event.ignore()
             self.main_tabs.setCurrentIndex(self._docking_tab_index)
             self.statusBar().showMessage("分子对接仍在运行。请先停止任务或等待完成。")
             docking.request_stop()
+            return
+        if self.prepared_md_page is not None and self.prepared_md_page.checking_environment():
+            event.ignore()
+            self.statusBar().showMessage("正在验证已准备项目的 WSL 环境，请等待检测结束。")
             return
         if self.prepared_md_page is not None and self.prepared_md_page.busy():
             event.ignore()
@@ -16272,15 +17093,12 @@ class MainWindow(QMainWindow):
     def _home(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(10)
+        layout.setContentsMargins(24, 16, 24, 16)
+        layout.setSpacing(8)
 
-        title = QLabel("工作台")
-        title.setObjectName("Title")
-        subtitle = QLabel(
-            "GROMACS 分子动力学工作室：安装或复用 GROMACS，识别对接复合物，设置参数，"
-            "一键运行模拟并实时查看物理时间与完成进度。"
-        )
+        title = QLabel("科研工作台")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("从分子结构、已有轨迹或检查点开始。")
         subtitle.setObjectName("Subtitle")
         subtitle.setWordWrap(True)
         runtime_status = QLabel(_installed_gromacs_summary())
@@ -16293,7 +17111,6 @@ class MainWindow(QMainWindow):
         )
 
         self.resume_button = QPushButton("继续已有项目…")
-        self.resume_button.setObjectName("Primary")
         self.resume_button.setToolTip(
             "选择已有项目的 config/project.yaml，从已完成阶段或检查点继续运行。"
         )
@@ -16354,16 +17171,27 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(title)
         layout.addWidget(subtitle)
-        layout.addWidget(runtime_status)
         layout.addWidget(ProjectPage._section("继续已有项目"))
         layout.addLayout(resume_row)
         layout.addWidget(self.resume_progress)
         layout.addWidget(self.resume_status)
         layout.addWidget(ProjectPage._section("环境与诊断"))
+        layout.addWidget(runtime_status)
         layout.addWidget(install)
         layout.addLayout(scan_row)
         layout.addLayout(docs_row)
+        log_toggle = QToolButton()
+        log_toggle.setText("展开扫描与安装日志")
+        log_toggle.setCheckable(True)
+        self.home_log.hide()
+        log_toggle.toggled.connect(self.home_log.setVisible)
+        log_toggle.toggled.connect(lambda expanded: log_toggle.setText(
+            "收起扫描与安装日志" if expanded else "展开扫描与安装日志"
+        ))
+        self.home_log.textChanged.connect(lambda: log_toggle.setChecked(True) if self.home_log.toPlainText() else None)
+        layout.addWidget(log_toggle, alignment=Qt.AlignLeft)
         layout.addWidget(self.home_log, 1)
+        layout.addStretch(1)
         return page
 
     def _resume_existing_project(self) -> None:

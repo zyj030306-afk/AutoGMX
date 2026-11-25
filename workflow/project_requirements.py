@@ -15,6 +15,7 @@ class ProjectEnvironmentRequirements:
     needs_mcpb_toolchain: bool = False
     needs_external_qm: bool = False
     needs_qmmm_cp2k: bool = False
+    needs_acpype_toolchain: bool = False
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -71,6 +72,7 @@ def project_environment_requirements(
         if method == "acpype":
             reasons.append(f"显式缓冲液 {buffer_name}")
 
+    needs_acpype = bool(reasons)
     needs_mcpb = False
     needs_external_qm = False
     needs_qmmm_cp2k = False
@@ -98,4 +100,5 @@ def project_environment_requirements(
         needs_mcpb_toolchain=needs_mcpb,
         needs_external_qm=needs_external_qm,
         needs_qmmm_cp2k=needs_qmmm_cp2k,
+        needs_acpype_toolchain=needs_acpype,
     )

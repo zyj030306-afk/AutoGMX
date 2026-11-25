@@ -146,7 +146,7 @@ def test_commit_runs_off_gui_thread_and_relaunches_correct_config(page, monkeypa
         return original(plan)
     monkeypatch.setattr(support, "commit_restart", commit)
     launched = []
-    monkeypatch.setattr(page, "_start_workflow_process", lambda args, *rest: launched.append(args))
+    monkeypatch.setattr(page, "_start_workflow_process", lambda args, *rest, **kwargs: launched.append(args))
     page._preview_md_restart()
     try:
         _wait(QApplication.instance(), lambda: bool(launched) or bool(page._test_errors))

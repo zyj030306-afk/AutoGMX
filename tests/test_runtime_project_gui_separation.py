@@ -38,7 +38,9 @@ def test_runtime_install_does_not_mark_project_busy(page):
 def test_runtime_finish_does_not_defer_project_owner(page, monkeypatch):
     page._runtime_process = active_runtime()
     monkeypatch.setattr(page, "_defer_workflow_finish", lambda *args: pytest.fail("project owner gate used"))
-    monkeypatch.setattr(gui, "recent_wsl_ligand_environment", lambda _: SimpleNamespace(ok=True))
+    monkeypatch.setattr(gui, "recent_wsl_ligand_environment", lambda _: SimpleNamespace(
+        ok=True, tools={name: f"/test/{name}" for name in ("acpype", "obabel", "antechamber", "parmchk2", "tleap")},
+    ))
     callbacks = []
     monkeypatch.setattr(gui.QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
     page._runtime_install_finished(0)
@@ -119,3 +121,25 @@ def test_switching_backend_invalidates_previous_ready(page, monkeypatch):
     config["wsl"] = {"distribution": "Other"}
     assert not page.can_start_project_task("parameterize", config)
     assert page.runtime_capabilities.status("ACPYPE_GAFF2") == CapabilityStatus.STALE
+
+
+def test_native_mcpb_needs_its_own_tools(page, monkeypatch, tmp_path):
+    from workflow import environment
+
+    tools = {"MCPB.py", "tleap", "parmed"}
+    monkeypatch.setattr(environment, "find_optional_tools",
+                        lambda names: {name: name if name in tools else None for name in names})
+    monkeypatch.setattr(gui, "recent_wsl_ligand_environment",
+                        lambda *_: pytest.fail("native route should not read WSL evidence"))
+    config = {"execution": {"ligand_backend": "windows"}, "heme": {"centers": {"heme": {"route": "mcpb"}}}}
+    calls = []
+    monkeypatch.setattr(page, "_launch_heme_preparation", calls.append)
+    config_path = tmp_path / "project.yaml"
+    assert page.can_start_project_task("heme-prepare", config)
+    page._begin_saved_preflight(config_path, config)
+    assert calls == [config_path]
+    tools.remove("parmed")
+    assert not page.can_start_project_task("heme-prepare", config)
+    page._begin_saved_preflight(config_path, config)
+    assert calls == [config_path]
+    assert "parmed" in page.stage_label.text()

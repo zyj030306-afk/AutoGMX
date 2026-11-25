@@ -61,6 +61,7 @@ def residue_page(tmp_path, monkeypatch):
     page._inputs = standalone.AnalysisInputs(topology=topology, trajectory=trajectory)
     page.output.setText(str(tmp_path / 'analysis'))
     page._analysis_env_ready = True
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     page._apply_preset(None)
     page._checks['selected_residue_rmsd'].setChecked(True)
     monkeypatch.setattr(gui.QMessageBox, 'critical', lambda *a: None)
@@ -181,7 +182,6 @@ def test_strict_decode_failure_preserves_frozen_evidence(tmp_path, monkeypatch, 
 def test_environment_handoff_uses_exact_prepared_identity(tmp_path, monkeypatch, keep_qapplication_alive, change):
     app = keep_qapplication_alive
     page = admission_page(tmp_path, monkeypatch)
-    page._analysis_env_ready = False
     page.start_ns.setValue(1.25)
     root = tmp_path / 'analysis'
     captured, errors = [], []
@@ -206,8 +206,17 @@ def test_environment_handoff_uses_exact_prepared_identity(tmp_path, monkeypatch,
         else:
             page._inputs.topology.write_bytes(b'changed after decode')
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page._start_frozen_single_analysis()
 
+    admit = page._initialize_single_freeze
+
+    def initialize(*args):
+        # Model a dependency becoming stale after the request was admitted.
+        page._analysis_env_ready = False
+        admit(*args)
+
+    monkeypatch.setattr(page, '_initialize_single_freeze', initialize)
     monkeypatch.setattr(page, '_start_analysis_environment_process', environment)
     monkeypatch.setattr(page, '_prepare_frozen_single_analysis', lambda *a: pytest.fail('GUI strict fallback'))
     try:

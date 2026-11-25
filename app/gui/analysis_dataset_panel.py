@@ -7,6 +7,7 @@ import stat
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QAbstractItemView,
     QCheckBox,
     QHeaderView,
@@ -115,8 +116,21 @@ class AnalysisDatasetPanel(QWidget):
         self.tree.setColumnWidth(self.OUTPUT_COLUMN, 105)
         self.tree.currentItemChanged.connect(self._on_current_item_changed)
         self.tree.itemChanged.connect(self._on_item_changed)
+        self.tree.setContextMenuPolicy(Qt.ActionsContextMenu)
+        copy_path = self.tree.addAction("复制当前列路径")
+        copy_path.triggered.connect(self._copy_current_path)
         layout.addWidget(self.tree)
         self._update_column_visibility()
+
+    def _copy_current_path(self) -> None:
+        item = self.tree.currentItem()
+        if item is None:
+            return
+        column = self.tree.currentColumn()
+        path_columns = {self.NAME_COLUMN, self.OUTPUT_COLUMN, *(c for c, _attribute, _kind in self._FILE_COLUMNS)}
+        value = item.toolTip(column) if column in path_columns else item.toolTip(self.NAME_COLUMN)
+        if value:
+            QApplication.clipboard().setText(value)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

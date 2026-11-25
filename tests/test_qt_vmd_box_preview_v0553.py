@@ -305,6 +305,9 @@ def test_advanced_selection_keeps_box_preview_and_expert_editor_available() -> N
         assert not page.workflow_tabs.isTabVisible(graph_tab)
 
         page.advanced_toggle.click()
+        for _row, key, section in page._advanced_sections:
+            if key in {"box", "export"}:
+                section.setChecked(True)
         assert page.box_summary.isVisible() and page.vmd_box_open_button.isVisible()
         assert page.linux_export_button.isVisible()
         page.workflow_mode.setCurrentIndex(page.workflow_mode.findData("expert"))

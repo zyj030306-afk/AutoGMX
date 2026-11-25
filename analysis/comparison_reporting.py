@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from analysis.comparison import ComparisonCancelled, ComparisonResult
+from analysis.comparison import COMPARISON_REPORT_PATH, ComparisonCancelled, ComparisonResult
 
 
 def _check_cancelled(cancelled: Callable[[], object] | None) -> None:
@@ -340,7 +340,8 @@ def write_comparison_report(
         if candidate is not None and candidate not in safe_plots:
             safe_plots.append(candidate)
     safe_plots.sort(key=lambda path: path.relative_to(root.resolve(strict=False)).as_posix().casefold())
-    report_dir = root / "report"
+    target = Path(COMPARISON_REPORT_PATH)
+    report_dir = root / target.parent
     if _has_link_component(report_dir, root):
         raise ValueError("comparison report directory is unsafe")
     _check_cancelled(cancelled)
@@ -349,7 +350,7 @@ def write_comparison_report(
         raise ValueError("comparison report directory contains a link or reparse point")
     document = _render_html(root, payload, safe_plots)
     _check_cancelled(cancelled)
-    path = report_dir / "comparison_report.html"
+    path = root / target
     temporary: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -369,4 +370,4 @@ def write_comparison_report(
                 os.unlink(temporary)
             except OSError:
                 pass
-    return requested_root / "report" / "comparison_report.html"
+    return requested_root / target

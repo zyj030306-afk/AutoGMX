@@ -24,13 +24,16 @@ from analysis.legacy_result_adapter import load_snapshot_or_legacy, _verified_pu
 from analysis.metadata_references import (
     MetadataReferenceError, resolve_metadata_references, resolve_result_details,
 )
+from analysis.provenance import digest_json
+from analysis.publication_transaction import publication_gate_after, publication_gate_before
 from analysis.result_model import AnalysisStatus
-from analysis.result_registry import load_frozen_registry
+from analysis.result_registry import FrozenAnalysisResultRegistry, load_frozen_registry
 from analysis.scientific_identity import (
     SASA_COMPONENT_IMAGE_REFERENCE,
     SASA_IMAGE_POLICY_ID,
     canonical_hbond_backend_family,
 )
+from workflow.state_machine.store import _file_lock
 
 
 _LEGACY_COMPARISON_WARNING = (
@@ -46,6 +49,13 @@ _CANONICAL_COMPARISON_METRICS = {
     "ligand_rmsd": ("rmsd", None),
 }
 _HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+COMPARISON_REPORT_PATH = "report/comparison_report.html"
+COMPARISON_COMPLETION_PATH = "comparison_completion.json"
+_COMPARISON_OUTPUTS = (
+    "comparison_request.json", "comparison_summary.json", "comparison_summary.csv",
+    "plot_manifest.json", COMPARISON_REPORT_PATH,
+)
+_VerifiedPublication = tuple[ArtifactManifest, FrozenAnalysisResultRegistry]
 
 
 def _validated_system_colors(rows: object, dataset_ids: Sequence[str]) -> dict[str, str]:
@@ -267,11 +277,13 @@ class ComparisonEngine:
         *,
         progress: Callable[[str, float], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        verified_publications: Mapping[str, _VerifiedPublication] | None = None,
     ) -> None:
         self.request = request
         self.datasets = datasets
         self.progress = progress
         self.cancelled = cancelled
+        self.verified_publications = verified_publications
         self._last_progress = 0.0
 
     def validate_request(self) -> None:
@@ -313,7 +325,8 @@ class ComparisonEngine:
                     f"dataset {dataset.dataset_id} is unavailable with status {status}",
                 )
             return sources
-        return discover_metric_sources(dataset, self.request.metrics)
+        publication = None if self.verified_publications is None else self.verified_publications[dataset.dataset_id]
+        return discover_metric_sources(dataset, self.request.metrics, publication=publication)
 
     def compare_metric(
         self,
@@ -693,7 +706,14 @@ class ComparisonEngine:
         self.validate_request()
         results = self.compare_all()
         self._check_cancelled()
-        request_path = self._prepare_output_root() / "comparison_request.json"
+        root = self._prepare_output_root()
+        with comparison_output_lock(root):
+            self._check_cancelled()
+            (root / COMPARISON_COMPLETION_PATH).unlink(missing_ok=True)
+            return self._publish_outputs(root, results)
+
+    def _publish_outputs(self, root: Path, results: tuple[ComparisonResult, ...]) -> ComparisonRunResult:
+        request_path = root / "comparison_request.json"
         self._check_cancelled()
         _atomic_write_text(
             request_path,
@@ -802,6 +822,13 @@ class ComparisonEngine:
         except Exception as exc:
             collected_warnings.append(f"comparison report failed: {exc}")
 
+        self._check_cancelled()
+        if self.verified_publications is not None and report_path is not None and plot_manifest_path is not None:
+            _atomic_write_text(
+                root / COMPARISON_COMPLETION_PATH,
+                json.dumps(self._completion_record(), ensure_ascii=False, indent=2) + "\n",
+                before_replace=self._check_cancelled,
+            )
         warnings = tuple(dict.fromkeys(collected_warnings))
         return ComparisonRunResult(
             status="succeeded",
@@ -840,6 +867,37 @@ class ComparisonEngine:
             "output_root": ".",
             "system_colors": [[dataset_id, color.upper()] for dataset_id, color in self.request.system_colors],
         }
+
+    def _completion_record(self) -> dict[str, object]:
+        root = self.request.output_root
+        sources = []
+        for dataset_id in (self.request.reference_dataset_id, *self.request.comparator_dataset_ids):
+            manifest, snapshot = self.verified_publications[dataset_id]
+            sources.append({
+                "dataset_id": dataset_id,
+                "label": self.datasets[dataset_id].label,
+                "run_id": snapshot.run_id,
+                "execution_id": snapshot.execution_id,
+                "result_set_digest": snapshot.result_set_digest,
+                "manifest_digest": digest_json(manifest.to_dict()),
+            })
+        outputs = {}
+        for relative in _COMPARISON_OUTPUTS:
+            self._check_cancelled()
+            content = _read_stable_bytes(root, relative)
+            if not content:
+                raise ValueError(f"Empty comparison output: {relative}")
+            outputs[relative] = hashlib.sha256(content).hexdigest()
+        return {"schema_version": 1, "request": self._request_payload(), "sources": sources, "outputs": outputs}
+
+    def reusable_result(self) -> bool:
+        root = self.request.output_root
+        with comparison_output_lock(root):
+            try:
+                saved = json.loads(_read_stable_bytes(root, COMPARISON_COMPLETION_PATH))
+                return saved == self._completion_record()
+            except (OSError, ValueError):
+                return False
 
     def _dataset_payload(
         self,
@@ -2221,24 +2279,52 @@ def discover_dataset_results(
     return tuple(results)
 
 
+def comparison_output_lock(root: Path):
+    return _file_lock(_safe_path(root.absolute(), ".comparison.lock"), timeout=0)
+
+
+def verify_comparison_dataset(dataset: ComparisonDatasetResult) -> _VerifiedPublication:
+    """Verify the publication and any explicitly selected numerical snapshot."""
+    if _dataset_status(dataset) != BatchItemStatus.SUCCEEDED.value:
+        raise ValueError(f"dataset must be succeeded before comparison: {dataset.dataset_id}")
+    manifest, snapshot = _verified_publication(dataset.output_dir)
+    _check_requested_comparison_snapshot(dataset, snapshot)
+    return manifest, snapshot
+
+
+def _check_requested_comparison_snapshot(dataset: ComparisonDatasetResult, snapshot) -> None:
+    if dataset.result_snapshot_path is not None:
+        path, warning = _safe_output_path(Path(dataset.output_dir), str(dataset.result_snapshot_path))
+        if warning or path is None:
+            raise ValueError(warning or "Invalid result snapshot path")
+        if load_frozen_registry(path, snapshot.run_id, snapshot.execution_id) != snapshot:
+            raise ValueError("Requested snapshot differs from current publication")
+
+
 def discover_metric_sources(
     dataset: ComparisonDatasetResult,
     metrics: Sequence[str],
+    *,
+    publication: _VerifiedPublication | None = None,
 ) -> dict[MetricSeriesKey, SeriesSource]:
     """Load only registered series from the current verified numerical snapshot."""
     output_root = Path(dataset.output_dir)
-    loaded = load_snapshot_or_legacy(output_root)
-    if loaded.status is AnalysisStatus.INVALID or loaded.snapshot is None:
-        reason = loaded.failure.message if loaded.failure else "trusted snapshot is unavailable"
-        return _summary_diagnostics(output_root, metrics, "invalid", reason)
-    if loaded.status is AnalysisStatus.LEGACY_UNVERIFIED:
-        return _summary_diagnostics(output_root, metrics, "legacy_unverified", _LEGACY_COMPARISON_WARNING)
+    if publication is None:
+        loaded = load_snapshot_or_legacy(output_root)
+        if loaded.status is AnalysisStatus.INVALID or loaded.snapshot is None:
+            reason = loaded.failure.message if loaded.failure else "trusted snapshot is unavailable"
+            return _summary_diagnostics(output_root, metrics, "invalid", reason)
+        if loaded.status is AnalysisStatus.LEGACY_UNVERIFIED:
+            return _summary_diagnostics(output_root, metrics, "legacy_unverified", _LEGACY_COMPARISON_WARNING)
     try:
-        # Reuse the publication verifier to obtain the artifact inventory. Check
-        # identity again so a changed current publication cannot mix revisions.
-        manifest, snapshot = _verified_publication(output_root)
-        if snapshot != loaded.snapshot:
-            raise ValueError("Current comparison snapshot changed during discovery")
+        if publication is None:
+            manifest, snapshot = _verified_publication(output_root)
+            if snapshot != loaded.snapshot:
+                raise ValueError("Current comparison snapshot changed during discovery")
+            _check_requested_comparison_snapshot(dataset, snapshot)
+        else:
+            gate = publication_gate_before(output_root)
+            manifest, snapshot = publication
         # Production snapshots retain normalized figure metadata. Only the
         # verified, registered current summary may supplement the original
         # selection/fit/parameters; it never discovers numerical sources.
@@ -2255,13 +2341,9 @@ def discover_metric_sources(
                 raise ValueError("Consumed summary identity differs from current publication")
             if isinstance(summary, Mapping) and isinstance(summary.get("provenance"), Mapping):
                 summary_provenance = resolve_metadata_references(summary["provenance"], summary)
-        if dataset.result_snapshot_path is not None:
-            path, warning = _safe_output_path(output_root, str(dataset.result_snapshot_path))
-            if warning or path is None:
-                raise ValueError(warning or "Invalid result snapshot path")
-            if load_frozen_registry(path, snapshot.run_id, snapshot.execution_id) != snapshot:
-                raise ValueError("Requested snapshot differs from current publication")
     except (OSError, ValueError, TypeError, KeyError) as exc:
+        if publication is not None:
+            raise
         return _summary_diagnostics(output_root, metrics, "invalid", str(exc))
 
     requested = {_normalize_metric(metric) for metric in metrics if metric}
@@ -2276,6 +2358,8 @@ def discover_metric_sources(
         try:
             resolved_details = resolve_result_details(result.details)
         except MetadataReferenceError as exc:
+            if publication is not None:
+                raise
             return _summary_diagnostics(output_root, metrics, "invalid", str(exc))
         evidence = resolved_details.get("figure_analyses_by_source", {})
         series_records = [records[artifact_id] for artifact_id in result.artifacts
@@ -2351,6 +2435,8 @@ def discover_metric_sources(
             try:
                 content = _read_registered_bytes(output_root, record)
             except (OSError, ValueError) as exc:
+                if publication is not None:
+                    raise
                 return _summary_diagnostics(output_root, metrics, "invalid", str(exc))
             try:
                 series = _numeric_series(read_xvg_text(content.decode("utf-8", errors="replace"), source=path))
@@ -2363,7 +2449,11 @@ def discover_metric_sources(
             _read_stable_bytes(output_root, "manifest/artifact_manifest.json").decode("utf-8")))
         if current != manifest:
             raise ValueError("Current comparison publication changed while consuming sources")
+        if publication is not None:
+            publication_gate_after(output_root, gate, manifest)
     except (OSError, ValueError, TypeError, KeyError) as exc:
+        if publication is not None:
+            raise
         return _summary_diagnostics(output_root, metrics, "invalid", str(exc))
     return dict(sorted(sources.items(), key=lambda item: item[0].identity))
 

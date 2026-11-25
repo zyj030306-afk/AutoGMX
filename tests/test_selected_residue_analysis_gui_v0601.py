@@ -1298,6 +1298,7 @@ def test_main_run_splits_gui_only_flag_from_standard_worker_selection(
     topology, trajectory = _configure_page_residue_request(page, tmp_path)
     page._inputs = AnalysisInputs(topology=topology, trajectory=trajectory)
     page._analysis_env_ready = True
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     page.output.setText(str(tmp_path / "analysis_standalone"))
     page._apply_preset(None)
     page._checks["selected_residue_rmsd"].setChecked(True)

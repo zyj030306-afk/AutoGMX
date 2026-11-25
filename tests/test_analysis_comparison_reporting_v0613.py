@@ -429,9 +429,11 @@ def test_analysis_page_finished_requires_explicit_success_and_safe_report(
     del app
 
 
+@pytest.mark.parametrize("imported", [False, True])
 def test_analysis_page_batch_report_writer_error_prevents_success_terminal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    imported: bool,
 ) -> None:
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
@@ -447,6 +449,8 @@ def test_analysis_page_batch_report_writer_error_prevents_success_terminal(
     page._completed_batch_item_details = MappingProxyType(details)
     page._completed_batch_records = tuple(state.records)
     page._completed_batch_root = root
+    if imported:
+        page._imported_comparison_batch = (root, {})
     page._pending_comparison_request = ComparisonRequest(
         "ref", ("cmp",), ("rmsd",), root / "comparison"
     )
@@ -467,9 +471,14 @@ def test_analysis_page_batch_report_writer_error_prevents_success_terminal(
         page._comparison_generation,
     )
 
-    assert page._comparison_status == "failed"
-    assert page._completed_comparison_report is None
-    assert not page.open_comparison_report_button.isEnabled()
+    if imported:
+        assert page._comparison_status == "succeeded"
+        assert page._completed_comparison_report == report.resolve()
+        assert page.open_comparison_report_button.isEnabled()
+    else:
+        assert page._comparison_status == "failed"
+        assert page._completed_comparison_report is None
+        assert not page.open_comparison_report_button.isEnabled()
     assert tuple(record.status for record in page._completed_batch_records) == before
     page._analysis_eta_timer.stop()
     page.deleteLater()

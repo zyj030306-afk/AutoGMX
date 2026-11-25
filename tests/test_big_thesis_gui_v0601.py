@@ -177,56 +177,31 @@ def test_extra_residue_metrics_use_canonical_order_and_require_1_to_50(
     page.deleteLater()
 
 
-class _FakeSignal:
-    def __init__(self) -> None:
-        self.callbacks = []
-
-    def connect(self, callback) -> None:
-        self.callbacks.append(callback)
-
-
-class _FakeThread:
-    def __init__(self, _parent=None) -> None:
-        self.started = _FakeSignal()
-        self.finished = _FakeSignal()
-        self.was_started = False
-
-    def start(self) -> None:
-        self.was_started = True
-
-    def quit(self) -> None:
-        pass
-
-    def deleteLater(self) -> None:
-        pass
-
-
 def _capture_run(monkeypatch, page) -> dict[str, object]:
-    captured: dict[str, object] = {}
+    from app.gui import main_window as gui
 
-    class FakeWorker:
-        def __init__(self, *args, **kwargs) -> None:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            for name in (
-                "started", "progress", "timing", "finished", "failed", "cancelled"
-            ):
-                setattr(self, name, _FakeSignal())
+    captured = {}
 
-        def moveToThread(self, thread) -> None:
-            captured["thread"] = thread
+    def observe_freeze(snapshot, output, flags, token):
+        captured.update(
+            snapshot=snapshot, selection=page._frozen_selection,
+            residue_request=page._frozen_residue_request,
+            big_thesis_request=page._frozen_big_thesis_request,
+            big_thesis_only=page._frozen_big_thesis_only,
+        )
 
-        def run(self) -> None:
-            pass
-
-        def deleteLater(self) -> None:
-            pass
-
-    monkeypatch.setattr("app.gui.main_window.QThread", _FakeThread)
-    monkeypatch.setattr("app.gui.main_window.StandaloneAnalysisWorker", FakeWorker)
-    monkeypatch.setattr("app.gui.main_window.QTimer.singleShot", lambda *_args: None)
-    page._run()
-    return captured
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda _p, _t, detail: pytest.fail(detail))
+    monkeypatch.setattr(gui.QMessageBox, "critical", lambda _p, _t, detail: pytest.fail(detail))
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
+    monkeypatch.setattr(page, "_initialize_single_freeze", observe_freeze)
+    try:
+        page._run()
+        return captured
+    finally:
+        if page._analysis_output_lease is not None:
+            page._analysis_output_lease.close()
+            page._analysis_output_lease = None
+            page._analysis_log_run.owned_lease = None
 
 
 def _prepare_run(page, tmp_path: Path) -> None:
@@ -247,13 +222,11 @@ def test_big_only_standard_run_filters_flag_and_adds_dependency(
 
     captured = _capture_run(monkeypatch, page)
 
-    assert captured["args"][2] == ["rmsd"]
-    kwargs = captured["kwargs"]
-    assert kwargs["residue_request"] is None
-    assert kwargs["big_thesis_request"].plot_standard_rmsd
-    assert kwargs["big_thesis_only"] is True
+    assert captured["selection"] == ("rmsd",)
+    assert captured["residue_request"] is None
+    assert captured["big_thesis_request"].plot_standard_rmsd
+    assert captured["big_thesis_only"] is True
     assert page._checks["rmsd"].isChecked() is False
-    assert captured["thread"].was_started
     page._analysis_log_timer.stop()
     page._analysis_eta_timer.stop()
     page.deleteLater()
@@ -270,11 +243,10 @@ def test_big_only_selected_run_builds_only_requested_residue_metric(
 
     captured = _capture_run(monkeypatch, page)
 
-    assert captured["args"][2] == []
-    kwargs = captured["kwargs"]
-    assert kwargs["residue_request"].metrics == ("rmsf",)
-    assert kwargs["big_thesis_request"].plot_selected_rmsf
-    assert kwargs["big_thesis_only"] is True
+    assert captured["selection"] == ()
+    assert captured["residue_request"].metrics == ("rmsf",)
+    assert captured["big_thesis_request"].plot_selected_rmsf
+    assert captured["big_thesis_only"] is True
     assert page._checks["selected_residue_rmsf"].isChecked() is False
     page._analysis_log_timer.stop()
     page._analysis_eta_timer.stop()

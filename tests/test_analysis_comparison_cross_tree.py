@@ -3,15 +3,19 @@
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 
 import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QThread
 
 from analysis.batch_analysis import BatchItemStatus
 from analysis.comparison import ComparisonDatasetResult, ComparisonEngine, ComparisonRequest
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
+from analysis.resume import comparison_request_json
 from app.gui import comparison_worker, main_window
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -208,6 +212,18 @@ def test_reference_and_comparators_reach_trusted_auto_and_manual_comparison(tmp_
     assert (request.output_root / "plot_manifest.json").stat().st_size > 0
     assert (request.output_root / "report/comparison_report.html").stat().st_size > 0
     assert list(request.output_root.rglob("top_changed.csv"))
+    payload = comparison_request_json(request)
+    assert comparison_worker.restore_comparison_request(payload, datasets).state == "reused"
+    actual_worker.run()
+    assert worker_results[-1] == {"status": "reused", "report_path": automatic.report_path}
+
+    changed = _publish_dataset(
+        project / "alternate", "wt", Path("input"), b"new wt tpr", b"new wt xtc", ["rmsf"],
+    )
+    changed_datasets = {**datasets, "wt": changed}
+    assert comparison_worker.restore_comparison_request(payload, changed_datasets).state == "runnable"
+    automatic.report_path.write_text("damaged report", encoding="utf-8")
+    assert comparison_worker.restore_comparison_request(payload, datasets).state == "runnable"
 
     # Manual comparison uses the same engine and trusted-publication loader,
     # but writes to its own destination rather than reusing the auto result.
@@ -222,7 +238,8 @@ def test_reference_and_comparators_reach_trusted_auto_and_manual_comparison(tmp_
                for item in worker_args.datasets.values())
 
 
-def test_failed_or_untrusted_publication_never_enters_comparison(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_during_verification", [False, True])
+def test_failed_or_untrusted_publication_never_enters_comparison(tmp_path, monkeypatch, stop_during_verification):
     _patch_coordinator(monkeypatch)
     project = tmp_path / "project"
     datasets = {
@@ -233,7 +250,7 @@ def test_failed_or_untrusted_publication_never_enters_comparison(tmp_path, monke
         "ref", ("wt",), ("rmsf",), project / "any" / "comparison",
         bootstrap_replicates=20,
     )
-    page = main_window.AnalysisPage()
+    page = main_window.AnalysisPage(start_background_checks=False)
     page.comparison_panel.auto_compare_checkbox.setChecked(True)
     failed = dict(datasets)
     failed["wt"] = ComparisonDatasetResult(
@@ -246,11 +263,38 @@ def test_failed_or_untrusted_publication_never_enters_comparison(tmp_path, monke
     # A forged SUCCEEDED batch status cannot bypass the trust verifier.
     manifest_path = datasets["wt"].output_dir / "manifest" / "artifact_manifest.json"
     manifest_path.write_text("{}", encoding="utf-8")
-    worker_calls = []
-    monkeypatch.setattr(main_window, "ComparisonWorker", lambda *args: worker_calls.append(args))
-    page._start_comparison(request, datasets)
-    assert page._comparison_status == "pending"
-    assert page._comparison_non_start_reason_code == "COMPARISON_PENDING_TRUST"
-    assert not worker_calls
-    page._analysis_eta_timer.stop()
-    page.deleteLater()
+    verify = comparison_worker.verify_comparison_dataset
+    entered, release = threading.Event(), threading.Event()
+    verified_on = []
+
+    def controlled_verify(dataset):
+        verified_on.append(QThread.currentThread())
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("verification fixture timeout")
+        return verify(dataset)
+
+    monkeypatch.setattr(comparison_worker, "verify_comparison_dataset", controlled_verify)
+    monkeypatch.setattr(comparison_worker, "ComparisonEngine",
+                        lambda *_a, **_k: pytest.fail("unverified comparison reached the engine"))
+    try:
+        page._start_comparison(request, datasets)
+        assert entered.wait(5)
+        assert verified_on[0] is not app.thread()
+        assert page._comparison_status == "running"
+        if stop_during_verification:
+            page._cancel_comparison()
+    finally:
+        release.set()
+        deadline = time.monotonic() + 5
+        while page._comparison_thread is not None and time.monotonic() < deadline:
+            app.processEvents()
+            threading.Event().wait(0.005)
+        page._analysis_eta_timer.stop()
+        page.deleteLater()
+    assert page._comparison_thread is None
+    if stop_during_verification:
+        assert page._comparison_status == "cancelled"
+    else:
+        assert page._comparison_status == "pending"
+        assert page._comparison_non_start_reason_code == "COMPARISON_PENDING_TRUST"

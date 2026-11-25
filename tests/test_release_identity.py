@@ -96,6 +96,18 @@ def test_source_paths_exclude_generated_runtime_install_state(tmp_path: Path, mo
     assert local_state not in selected
 
 
+def test_source_paths_ship_task_readiness_but_exclude_task_scratch_files(tmp_path, monkeypatch) -> None:
+    module = tmp_path / "workflow" / "task_readiness.py"
+    scratch = tmp_path / "workflow" / "task-probe.json"
+    nested_scratch = tmp_path / "docs" / "task-scratch" / "report.md"
+    for path in (module, scratch, nested_scratch):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(archives, "ROOT", tmp_path)
+
+    assert archives.source_paths() == [module]
+
+
 def test_local_untracked_design_drafts_are_not_in_source_or_linux_payload() -> None:
     server_archives = _load_packaging_module("build_server_release")
 

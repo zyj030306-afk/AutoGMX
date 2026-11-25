@@ -13,12 +13,48 @@ class RuntimeEnvironmentKey:
     linux_user: str | None = None
     conda_root: str | None = None
     environment_name: str | None = None
-    compatibility_generation: str = "v0.6.35"
+    compatibility_generation: str = "v0.6.36"
+    platform: str | None = None
+    backend: str | None = None
+    gromacs: tuple | None = None
+    python: tuple | None = None
+    tools: tuple[tuple[str, tuple | None], ...] = ()
 
 @dataclass
 class RuntimeCapabilityRegistry:
     capabilities: dict[str, CapabilityStatus] = field(default_factory=lambda: {name: CapabilityStatus.UNKNOWN for name in ("WSL2","AMBERTOOLS","ACPYPE_GAFF2","MCPB","GROMACS","QM_ENGINE")})
-    def status(self, name: str) -> CapabilityStatus: return self.capabilities.get(str(name).upper(), CapabilityStatus.UNKNOWN)
+    _observations: dict[str, tuple[RuntimeEnvironmentKey, int]] = field(default_factory=dict, init=False)
+    _generation: int = field(default=0, init=False)
+
+    def begin_check(self, name: str, identity: RuntimeEnvironmentKey) -> int:
+        name = name.upper()
+        self._generation += 1
+        self._observations[name] = identity, self._generation
+        self.capabilities[name] = CapabilityStatus.CHECKING
+        return self._generation
+
+    def publish_check(
+        self, name: str, identity: RuntimeEnvironmentKey, generation: int, status: CapabilityStatus,
+    ) -> bool:
+        name = name.upper()
+        if self._observations.get(name) != (identity, generation):
+            return False
+        self.capabilities[name] = status
+        return True
+
+    def invalidate(self, name: str) -> None:
+        name = name.upper()
+        old = self._observations.pop(name, None)
+        if old is not None or self.status(name) != CapabilityStatus.UNKNOWN:
+            self.capabilities[name] = CapabilityStatus.STALE
+
+    def status(self, name: str, identity: RuntimeEnvironmentKey | None = None) -> CapabilityStatus:
+        name = str(name).upper()
+        status = self.capabilities.get(name, CapabilityStatus.UNKNOWN)
+        if identity is None or status in {CapabilityStatus.UNKNOWN, CapabilityStatus.STALE}:
+            return status
+        observed = self._observations.get(name)
+        return status if observed is not None and observed[0] == identity else CapabilityStatus.STALE
     def can_start_task(self, required: tuple[str, ...] = ()) -> bool: return all(self.status(name) == CapabilityStatus.READY for name in required)
     def can_edit_project(self) -> bool: return True
 

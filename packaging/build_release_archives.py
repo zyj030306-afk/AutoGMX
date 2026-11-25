@@ -40,7 +40,7 @@ SOURCE_DIRS = (
     "packaging", "runtime", "server", "templates", "tests", "vendor", "virtualization", "workflow",
 )
 SOURCE_FILES = (
-    ".dockerignore", "Dockerfile", "docker-compose.yml", "autogmx_wsl.py", "environment-python.yml",
+    ".dockerignore", "AGENTS.md", "Dockerfile", "docker-compose.yml", "autogmx_wsl.py", "environment-python.yml",
     "environment-python-win.yml", "environment.yml", "exe_bootstrap.py",
     "build-windows-exe.ps1", "Build-AutoGMX-Windows.bat", "Build-AutoGMX-Releases.bat", "install.py",
     "install.ps1", "install.sh", "INSTALLATION.md", "launcher.py", "md_workflow.py", "uninstall.py",
@@ -271,9 +271,10 @@ def source_paths() -> list[Path]:
         and not path.is_relative_to(ROOT / "runtime" / "install")
         and not ignored_parts.intersection(path.relative_to(ROOT).parts)
         and path.relative_to(ROOT).as_posix() not in LOCAL_ONLY_DESIGN_DRAFTS
-        and not any(
-            part.lower().startswith(transient_prefixes)
-            for part in path.relative_to(ROOT).parts
+        and (
+            path == ROOT / "workflow" / "task_readiness.py"
+            or not any(part.lower().startswith(transient_prefixes)
+                       for part in path.relative_to(ROOT).parts)
         )
         # Skip compiled bytecode, generated specs, and molecular-dynamics
         # input/trajectory data from the source release.  Runtime structures

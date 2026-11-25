@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+MCPB_REQUIRED_COMMANDS = ("MCPB.py", "tleap", "parmed")
+
 
 @dataclass(frozen=True)
 class HemeRouteOption:
@@ -163,7 +165,7 @@ def heme_route_capabilities(
     template_ready = bool(configured_templates) and all(
         path.is_dir() and path.suffix.lower() == ".ff" for path in configured_templates
     )
-    mcpb_ready = all(optional.get(tool) for tool in ("MCPB.py", "tleap", "parmed"))
+    mcpb_ready = all(optional.get(tool) for tool in MCPB_REQUIRED_COMMANDS)
     capability_map = environment.get("gromacs_capabilities", {})
     capability_map = capability_map if isinstance(capability_map, Mapping) else {}
     cp2k = capability_map.get("qmmm_cp2k")

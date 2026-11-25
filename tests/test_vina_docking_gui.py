@@ -7,6 +7,8 @@ import sys
 import time
 
 import pytest
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent
 
 from app.gui import docking_page
 from workflow import docking
@@ -43,11 +45,12 @@ def test_reference_box_preserves_the_receptor_coordinate_frame(tmp_path):
     assert box.size == (9, 9, 9)
 
 
-def test_automatic_prep_and_exact_vina_arguments(tmp_path):
+@pytest.mark.parametrize("ligand_suffix", [".SDF", ".PDB"])
+def test_automatic_prep_and_exact_vina_arguments(tmp_path, ligand_suffix):
     receptor = tmp_path / "protein.PDB"
-    ligand = tmp_path / "ligand.SDF"
+    ligand = tmp_path / f"ligand{ligand_suffix}"
     receptor.write_text(ATOM + "\n", encoding="ascii")
-    ligand.write_text("content\n$$$$\n", encoding="ascii")
+    ligand.write_text(ATOM + "\n" if ligand_suffix == ".PDB" else "content\n$$$$\n", encoding="ascii")
     options = docking.VinaOptions(exhaustiveness=64, num_modes=7, energy_range=4,
                                   min_rmsd=1.5, spacing=0.5, cpu=2, seed=-42, scoring="vinardo")
     job = docking.create_docking_job(
@@ -58,7 +61,7 @@ def test_automatic_prep_and_exact_vina_arguments(tmp_path):
         ("准备受体", "receptor.pdbqt"), ("准备配体", "ligand.pdbqt"), ("Vina 对接", "poses.pdbqt"),
     ]
     assert job.steps[0].command[1:] == ("input-receptor.pdb", "-O", "receptor.pdbqt", "-h", "-xr", "-xc")
-    assert job.steps[1].command[1:] == ("input-ligand.sdf", "-O", "ligand.pdbqt", "-h")
+    assert job.steps[1].command[1:] == (f"input-ligand{ligand_suffix.lower()}", "-O", "ligand.pdbqt", "-h")
     command = job.steps[2].command[1:]
     assert dict(zip(command[::2], command[1::2])) == {
         "--receptor": "receptor.pdbqt", "--ligand": "ligand.pdbqt",
@@ -67,7 +70,38 @@ def test_automatic_prep_and_exact_vina_arguments(tmp_path):
         "--cpu": "2", "--seed": "-42", "--scoring": "vinardo", "--spacing": "0.5",
     }
     assert (job.directory / "input-receptor.pdb").read_bytes() == receptor.read_bytes()
+    assert (job.directory / f"input-ligand{ligand_suffix.lower()}").read_bytes() == ligand.read_bytes()
     assert json.loads((job.directory / "docking.json").read_text(encoding="utf-8"))["options"]["seed"] == -42
+
+
+def test_pdb_drag_and_mixed_preparation_use_the_same_tools(tmp_path):
+    receptor = tmp_path / "protein.pdb"
+    ligand = tmp_path / "small molecule.pdb"
+    for path in (receptor, ligand):
+        path.write_text(ATOM + "\n", encoding="ascii")
+
+    page = docking_page.DockingPage()
+    page.preparation.setCurrentIndex(page.preparation.findData("meeko"))
+    for field, path in ((page.receptor, receptor), (page.ligand, ligand)):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        event = QDropEvent(QPointF(), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+        field.dropEvent(event)
+        assert event.isAccepted() and Path(field.text()) == path
+    assert page._readiness()[1] == ""
+    tools = page._required_tools()
+    assert set(tools) == {"Vina", "Meeko", "Open Babel"}
+    assert tools["Meeko"][-1][-1] == "import meeko.cli.mk_prepare_receptor"
+    assert page.advanced.layout().isRowVisible(page._obabel_row)
+    job = docking.create_docking_job(
+        receptor, ligand, tmp_path / "output", docking.DockingBox((0, 0, 0), (10, 10, 10)),
+        docking.VinaOptions(), vina=sys.executable, preparation="meeko",
+        preparation_program=sys.executable, openbabel_program=sys.executable,
+    )
+    assert job.steps[0].command[1:3] == ("-m", "meeko.cli.mk_prepare_receptor")
+    assert job.steps[1].command[1:] == ("input-ligand.pdb", "-O", "ligand.pdbqt", "-h")
+    record = json.loads((job.directory / "docking.json").read_text(encoding="utf-8"))
+    assert record["preparation_by_role"] == {"receptor": "meeko", "ligand": "openbabel"}
 
 
 def test_multiple_ligands_are_rejected_before_start(tmp_path):
@@ -109,6 +143,14 @@ def test_gui_publishes_only_real_pose_blocks(
         return replace(job, steps=(step,))
 
     monkeypatch.setattr(docking_page, "create_docking_job", fixture_job)
+    # This test exercises only result publication. The process is a fixture,
+    # so inject its explicit probe observation at the test boundary.
+    from workflow.runtime_capabilities import CapabilityStatus
+    command = docking.find_executable(sys.executable, "vina", "Vina")
+    identity = page._tool_identity("Vina", command, ("--version",))
+    generation = page.capabilities.begin_check("Vina", identity)
+    page.capabilities.publish_check("Vina", identity, generation, CapabilityStatus.READY)
+    page._refresh_readiness()
     page.start.click()
     deadline = time.monotonic() + 10
     while page.busy() and time.monotonic() < deadline:

@@ -1,6 +1,7 @@
 """Monitor and resume a prepared GROMACS project inside the main window."""
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -10,7 +11,10 @@ from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QMessageBox, QP
                                QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from app.paths import is_frozen, program_dir
-from workflow.prepared_md import (ACTIVE, STAGES, STOP, checkpoint_step, last_step, load_project,
+from config.version_policy import extract_gromacs_version, is_supported_gromacs_version
+from workflow.task_readiness import TaskReadiness, file_stamp
+from workflow.prepared_md import (ACTIVE, BINARY, LIBRARIES, STAGES, STOP, TOOL,
+                                  checkpoint_step, last_step, load_project,
                                   read_settings, read_status, read_tail, runner_active)
 
 LABELS = {'ready': '等待开始', 'preprocessing': '生成阶段输入', 'running': '运行中',
@@ -29,6 +33,16 @@ class PreparedMdPage(QWidget):
         self.process_output = ''
         self.process_failure = ''
         self.last_text = ''
+        self._runtime_stamp = None
+        self._runtime_dispatch = None
+        self._runtime_detail = ""
+        self.runtime_probe = QProcess(self)
+        self.runtime_probe.setProcessChannelMode(QProcess.MergedChannels)
+        self.runtime_probe.finished.connect(self._runtime_probe_finished)
+        self.runtime_probe.errorOccurred.connect(self._runtime_probe_error)
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.timeout.connect(self.runtime_probe.kill)
 
         layout = QVBoxLayout(self)
         heading = QLabel('接管已准备的 MD 项目')
@@ -41,6 +55,8 @@ class PreparedMdPage(QWidget):
         actions = QHBoxLayout()
         self.choose = QPushButton('打开已准备项目…')
         self.choose.clicked.connect(self._select_project)
+        self.check_runtime = QPushButton('检查 WSL 环境')
+        self.check_runtime.clicked.connect(self._check_runtime)
         self.start = QPushButton('开始 / 继续 MD')
         self.start.setObjectName('Primary')
         self.start.clicked.connect(self._start)
@@ -48,7 +64,7 @@ class PreparedMdPage(QWidget):
         self.stop.clicked.connect(self._stop)
         self.log_dir = QPushButton('打开项目目录')
         self.log_dir.clicked.connect(self._open_project)
-        for button in (self.choose, self.start, self.stop, self.log_dir):
+        for button in (self.choose, self.check_runtime, self.start, self.stop, self.log_dir):
             actions.addWidget(button)
         actions.addStretch()
         layout.addLayout(actions)
@@ -56,6 +72,11 @@ class PreparedMdPage(QWidget):
         self.stage.setTextFormat(Qt.PlainText)
         self.stage.setWordWrap(True)
         layout.addWidget(self.stage)
+        self.readiness = QLabel()
+        self.readiness.setTextFormat(Qt.PlainText)
+        self.readiness.setWordWrap(True)
+        self.readiness.setObjectName('Hint')
+        layout.addWidget(self.readiness)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         layout.addWidget(self.progress)
@@ -99,8 +120,68 @@ class PreparedMdPage(QWidget):
         if self.root:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.root)))
 
+    @staticmethod
+    def _wsl_command():
+        return Path(os.environ.get("SystemRoot", "")) / "System32" / "wsl.exe"
+
+    def checking_environment(self):
+        return self._runtime_dispatch is not None
+
+    def _runtime_ready(self):
+        return self._runtime_stamp is not None and self._runtime_stamp == file_stamp(self._wsl_command())
+
+    def _check_runtime(self):
+        if self.busy() or self.checking_environment():
+            return
+        command = self._wsl_command()
+        self._runtime_stamp = None
+        self._runtime_dispatch = file_stamp(command)
+        if self._runtime_dispatch is None:
+            self._runtime_detail = "找不到 Windows 的 WSL 启动程序。"
+            self._refresh()
+            return
+        self._runtime_detail = ""
+        self.runtime_probe.start(str(command), [
+            "-d", "Ubuntu", "--exec", "env", f"LD_LIBRARY_PATH={LIBRARIES}:/usr/lib/wsl/lib",
+            f"GMXLIB={TOOL}/share/gromacs/top", BINARY, "--version",
+        ])
+        self._probe_timer.start(45000)
+        self._refresh()
+
+    def _runtime_probe_finished(self, code, status):
+        stamp, self._runtime_dispatch = self._runtime_dispatch, None
+        self._probe_timer.stop()
+        output = bytes(self.runtime_probe.readAllStandardOutput()).decode("utf-8", errors="replace")
+        version = extract_gromacs_version(output)
+        if code == 0 and status == QProcess.NormalExit and version and is_supported_gromacs_version(version):
+            self._runtime_stamp = stamp
+            self._runtime_detail = f"Ubuntu · GROMACS {version}"
+        else:
+            self._runtime_detail = f"WSL GROMACS 检测失败。{output.strip()[-400:] or self.runtime_probe.errorString()}"
+        self._refresh()
+
+    def _runtime_probe_error(self, error):
+        if error == QProcess.FailedToStart:
+            self._runtime_probe_finished(-1, QProcess.CrashExit)
+
+    def _start_readiness(self):
+        if self.root is None:
+            return TaskReadiness(('请选择已准备项目。',))
+        try:
+            load_project(self.root / 'prepared-md.json')
+            state = read_status(self.root)
+            return TaskReadiness.evaluate(
+                (not self.busy() and not runner_active(self.root), '项目已有运行器，请等待退出。'),
+                (self._runtime_ready(), '正在验证 WSL GROMACS。' if self.checking_environment()
+                 else '请先验证接管项目所用的 WSL GROMACS。'),
+                ((state['stage'], state['status']) != ('md_100ns', 'completed'), '项目已完成。'),
+            )
+        except (OSError, KeyError, ValueError) as exc:
+            return TaskReadiness((str(exc),))
+
     def _start(self):
-        if not self.root or self.busy() or not self.start.isEnabled():
+        if not self._start_readiness().allowed:
+            self._refresh()
             return
         self.process_output = ''
         self.process_failure = ''
@@ -150,7 +231,13 @@ class PreparedMdPage(QWidget):
 
     def _refresh(self, *_args):
         self.choose.setEnabled(not self.busy())
-        self.start.setEnabled(False)
+        self.check_runtime.setEnabled(not self.busy() and not self.checking_environment())
+        readiness = self._start_readiness()
+        self.start.setEnabled(readiness.allowed)
+        note = readiness.describe('已准备项目可启动或继续。')
+        if self._runtime_detail:
+            note += "\n" + self._runtime_detail
+        self.readiness.setText(note)
         self.stop.setEnabled(False)
         self.log_dir.setEnabled(self.root is not None)
         if not self.root:
@@ -174,8 +261,6 @@ class PreparedMdPage(QWidget):
                 shown_status = '运行器已退出 · 可尝试继续'
             else:
                 shown_status = LABELS.get(status, status)
-            self.start.setEnabled(not self.busy() and not running
-                                  and (key, status) != ('md_100ns', 'completed'))
             self.stop.setEnabled(owns_runner and status in ACTIVE and not stop_requested)
             self.stage.setText(f'{label} · {shown_status}')
             rows = read_tail(run / f'{key}.log')

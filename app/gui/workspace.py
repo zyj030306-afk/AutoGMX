@@ -1,9 +1,11 @@
 """Presentation components for the native Qt workspaces."""
 
+from enum import Enum
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QFrame, QGridLayout, QLabel, QPushButton, QScrollArea,
-    QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
 
@@ -13,6 +15,87 @@ def scrollable(widget: QWidget) -> QScrollArea:
     scroll.setWidgetResizable(True)
     scroll.setWidget(widget)
     return scroll
+
+
+class PageHeader(QWidget):
+    """A page title with an optional task-oriented description."""
+
+    def __init__(self, title: str, description: str = "") -> None:
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        heading = QLabel(title)
+        heading.setObjectName("PageTitle")
+        layout.addWidget(heading)
+        if description:
+            hint = QLabel(description)
+            hint.setObjectName("Hint")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+
+
+class StepState(str, Enum):
+    NOT_REQUIRED = "无需执行"
+    NOT_STARTED = "尚未开始"
+    IN_PROGRESS = "进行中"
+    READY = "就绪"
+    COMPLETED = "已完成"
+    BLOCKED = "缺少条件"
+    STALE = "需要重新验证"
+    FAILED = "失败"
+
+
+_STEP_MARK = {
+    StepState.NOT_REQUIRED: "—", StepState.NOT_STARTED: "○",
+    StepState.IN_PROGRESS: "›", StepState.READY: "●", StepState.COMPLETED: "✓",
+    StepState.BLOCKED: "!", StepState.STALE: "↻", StepState.FAILED: "×",
+}
+
+
+class WorkflowNavigation(QFrame):
+    """Select views on the existing tab widget without adding a second selector."""
+
+    def __init__(self, workspaces, steps) -> None:
+        super().__init__()
+        self.setObjectName("WorkflowNavigation")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+        self.steps = {}
+        self._step_states = {}
+        for index, (key, label) in enumerate(steps, 1):
+            button = QPushButton(f"{index}  {label}")
+            button.setObjectName("WorkflowStep")
+            button.setAccessibleName(f"第 {index} 步 {label}")
+            button.setCheckable(True)
+            button.setFocusPolicy(Qt.StrongFocus)
+            button.clicked.connect(lambda _checked, value=key: self._open(workspaces, value))
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self.steps[key] = button
+            layout.addWidget(button, 1)
+        workspaces.tabBar().hide()
+        workspaces.currentChanged.connect(lambda _index: self.select(workspaces.current_key()))
+        self.select(workspaces.current_key())
+
+    def set_step_state(self, key: str, state: StepState, title: str) -> None:
+        if self._step_states.get(key) == (state, title):
+            return
+        self._step_states[key] = state, title
+        button = self.steps[key]
+        button.setText(f"{_STEP_MARK[state]} {title}")
+        detail = f"{title} · {state.value}"
+        button.setToolTip(detail)
+        button.setAccessibleName(detail)
+
+
+    def _open(self, workspaces, key: str) -> None:
+        workspaces.open_workspace(key)
+        self.select(workspaces.current_key())
+
+    def select(self, key: str) -> None:
+        for value, button in self.steps.items():
+            button.setChecked(value == key)
 
 
 class ActionGrid(QGridLayout):
@@ -71,11 +154,16 @@ class WorkspaceNavigation(QFrame):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(8, 12, 8, 10)
         self._layout.setSpacing(4)
-        label = QLabel("AutoGMX")
-        label.setObjectName("NavigationBrand")
-        self._layout.addWidget(label)
-        self._layout.addSpacing(8)
         self._layout.addStretch()
+
+    def add_group(self, title: str) -> None:
+        label = QLabel(title)
+        label.setObjectName("NavigationGroup")
+        self._layout.insertWidget(self._layout.count() - 1, label)
+
+    def set_compact(self, compact: bool) -> None:
+        self.setFixedWidth(142 if compact else 208)
+        self._layout.setContentsMargins(6 if compact else 12, 8, 6 if compact else 12, 8)
 
     def add_entry(self, index: int, label: str) -> None:
         button = QPushButton(label)

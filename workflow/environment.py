@@ -30,6 +30,10 @@ OPTIONAL_TOOLS = (
     "g16", "g09", "xtb", "propka", "mkdssp", "gmx_MMPBSA",
 )
 
+
+def find_optional_tools(names: Iterable[str] = OPTIONAL_TOOLS) -> dict[str, str | None]:
+    return {name: shutil.which(name) for name in names}
+
 # Python-level dependencies worth recording, because "the source interpreter
 # can import it" is not evidence that a packaged build can.  ``rdkit`` is
 # required by the automatic ligand chemical-state resolution.
@@ -180,7 +184,7 @@ def inspect_environment(runner: CommandRunner, gmx_preferred: str | None = None,
         "machine": platform.machine(),
         "processor": platform.processor(),
         "cpu_count": os.cpu_count(),
-        "optional_tools": {name: shutil.which(name) for name in OPTIONAL_TOOLS},
+        "optional_tools": find_optional_tools(),
         "python_packages": python_package_versions(),
     }
     nvidia_smi = shutil.which("nvidia-smi")

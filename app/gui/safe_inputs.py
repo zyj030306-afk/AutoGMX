@@ -26,7 +26,7 @@ class StructurePathEdit(QLineEdit):
         if len(urls) != 1 or not urls[0].isLocalFile():
             return None
         path = Path(urls[0].toLocalFile())
-        if path.is_absolute() and path.suffix.lower() in self.suffixes:
+        if path.is_absolute() and path.name.lower().endswith(self.suffixes):
             return path
         return None
 

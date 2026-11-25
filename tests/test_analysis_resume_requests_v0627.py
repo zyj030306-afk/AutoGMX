@@ -108,22 +108,21 @@ def test_selected_residue_catalog_race_and_duplicate_key_fail_closed(tmp_path, m
         decode_selected_residue_request(payload, verified_topology=topology, verified_trajectory=trajectory)
 
 
-def test_comparison_restore_gate_pending_runnable_and_reused(tmp_path, monkeypatch):
+def test_comparison_restore_gate_pending_and_legacy_outputs_runnable(tmp_path, monkeypatch):
     from app.gui import comparison_worker
     request = ComparisonRequest("ref", ("cmp",), ("ligand_rmsd",), tmp_path / "comparison")
     payload = comparison_request_json(request)
     datasets = {
-        "ref": SimpleNamespace(output_dir=tmp_path / "ref"),
-        "cmp": SimpleNamespace(output_dir=tmp_path / "cmp"),
+        "ref": SimpleNamespace(dataset_id="ref", output_dir=tmp_path / "ref"),
+        "cmp": SimpleNamespace(dataset_id="cmp", output_dir=tmp_path / "cmp"),
     }
-    monkeypatch.setattr(comparison_worker, "load_snapshot_or_legacy", lambda _path: SimpleNamespace(
-        status="INVALID", snapshot=None,
-    ))
+    def invalid(_dataset):
+        raise ValueError("missing publication")
+
+    monkeypatch.setattr(comparison_worker, "verify_comparison_dataset", invalid)
     assert comparison_worker.restore_comparison_request(payload, datasets).state == "pending"
     assert comparison_worker.restore_comparison_request(payload, {"ref": datasets["ref"]}).state == "pending"
-    monkeypatch.setattr(comparison_worker, "load_snapshot_or_legacy", lambda _path: SimpleNamespace(
-        status=comparison_worker.AnalysisStatus.SUCCESS, snapshot=object(),
-    ))
+    monkeypatch.setattr(comparison_worker, "verify_comparison_dataset", lambda _dataset: (object(), object()))
     assert comparison_worker.restore_comparison_request(payload, datasets).state == "runnable"
     request.output_root.mkdir()
     saved = dict(payload)
@@ -131,4 +130,4 @@ def test_comparison_restore_gate_pending_runnable_and_reused(tmp_path, monkeypat
     (request.output_root / "comparison_request.json").write_text(__import__("json").dumps(saved), encoding="utf-8")
     (request.output_root / "comparison_summary.json").write_text("{}", encoding="utf-8")
     (request.output_root / "COMPARISON_REPORT.md").write_text("complete", encoding="utf-8")
-    assert comparison_worker.restore_comparison_request(payload, datasets).state == "reused"
+    assert comparison_worker.restore_comparison_request(payload, datasets).state == "runnable"

@@ -343,6 +343,7 @@ def test_batch_empty_output_is_blocked_before_worker_creation(
     try:
         _install_batch_discovery(page, monkeypatch, tmp_path)
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         monkeypatch.setattr(
             QMessageBox,
             "warning",
@@ -368,6 +369,7 @@ def test_batch_explicit_output_reaches_batch_start(
     try:
         _install_batch_discovery(page, monkeypatch, tmp_path)
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page.output.setText(str(tmp_path / "batch_output"))
         monkeypatch.setattr(
             page,
@@ -712,6 +714,7 @@ def test_batch_run_preserves_comparison_request_construction_error(
     try:
         _install_batch_discovery(page, monkeypatch, tmp_path)
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page.output.setText(str(tmp_path / "batch_output"))
         monkeypatch.setattr(
             page, "_build_comparison_request",
@@ -784,6 +787,7 @@ def test_standalone_reference_mode_reaches_single_worker(
             ("TPR 参考结构", "tpr"),
         ]
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page._inputs = _page(tmp_path)._inputs
         page._paths = [tmp_path]
         page.output.setText(str(tmp_path / "analysis_standalone"))
@@ -830,6 +834,7 @@ def test_standalone_reference_mode_rejects_invalid_single_selection(
     warnings = []
     try:
         page._analysis_env_ready = True
+        monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page._inputs = SimpleNamespace(runnable=lambda: (True, []))
         page._checks["rmsd"].setChecked(True)
         page.rmsd_reference_mode.addItem("invalid", "invalid")

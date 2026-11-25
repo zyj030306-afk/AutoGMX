@@ -14,6 +14,7 @@ from PySide6.QtGui import QCloseEvent
 
 from analysis.batch_analysis import BatchItemStatus
 from analysis.comparison import ComparisonCancelled, ComparisonRequest, ComparisonRunResult
+from analysis.standalone import AnalysisInputs
 from app.gui import comparison_worker, main_window
 
 app = QApplication.instance() or QApplication([])
@@ -82,9 +83,16 @@ class _FakeWorker(QObject):
 def lifecycle(monkeypatch, tmp_path):
     callbacks, threads, workers = [], [], []
     monkeypatch.setattr(main_window.QTimer, "singleShot", lambda _ms, cb: callbacks.append(cb))
-    page = main_window.AnalysisPage()
+    page = main_window.AnalysisPage(start_background_checks=False)
     callbacks.clear()  # Ignore page-construction timers, not lifecycle callbacks.
     monkeypatch.setattr(page, "isVisible", lambda: True)
+    monkeypatch.setattr(page, "_queue_analysis_start_refresh", lambda *_: page._refresh_analysis_start())
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
+    source = tmp_path / "input.tpr"
+    source.write_bytes(b"fixture")
+    page._inputs = AnalysisInputs(topology=source, coordinates=source)
+    page._analysis_env_ready = True
+    page.output.setText(str(tmp_path / "analysis"))
     monkeypatch.setattr(page, "_write_batch_summaries", lambda: None)
     monkeypatch.setattr(page, "_start_next_batch_job", lambda: None)
 
@@ -100,12 +108,6 @@ def lifecycle(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main_window, "QThread", make_thread)
     monkeypatch.setattr(main_window, "ComparisonWorker", make_worker)
-    # This fixture exercises thread replacement/teardown, not durable-request
-    # trust restoration.  Cross-tree integration tests cover the real trust gate.
-    monkeypatch.setattr(
-        main_window, "restore_comparison_request",
-        lambda *_args, **_kwargs: SimpleNamespace(state="runnable", request=None, message=""),
-    )
     page.comparison_panel.auto_compare_checkbox.setChecked(True)
     request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
     page._start_comparison(request, {"old": object()})
@@ -323,26 +325,32 @@ def test_worker_forwards_success(monkeypatch, tmp_path):
     seen = {}
 
     class Engine:
-        def __init__(self, request, datasets, *, progress, cancelled):
+        def __init__(self, request, datasets, *, progress, cancelled, verified_publications):
             progress("phase", 0.5)
         def run(self):
             return ComparisonRunResult("complete", None, None, None, {}, ())
 
     monkeypatch.setattr(comparison_worker, "ComparisonEngine", Engine)
-    worker = comparison_worker.ComparisonWorker(object(), {}, threading.Event())
-    worker.progress.connect(lambda m, p: seen.setdefault("progress", (m, p)))
+    request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
+    monkeypatch.setattr(comparison_worker, "restore_comparison_request",
+                        lambda *_a, **_k: SimpleNamespace(state="runnable", publications={}))
+    worker = comparison_worker.ComparisonWorker(request, {}, threading.Event())
+    worker.progress.connect(lambda m, p: seen.setdefault("progress", []).append((m, p)))
     worker.finished.connect(lambda payload: seen.setdefault("finished", payload))
     worker.run()
-    assert seen["progress"] == ("phase", 0.5)
+    assert seen["progress"][-1] == ("phase", 0.5)
     assert seen["finished"].status == "complete"
 
 
-def test_worker_translates_cancel(monkeypatch):
+def test_worker_translates_cancel(monkeypatch, tmp_path):
     class Engine:
         def __init__(self, *args, **kwargs): pass
         def run(self): raise ComparisonCancelled("stop")
     monkeypatch.setattr(comparison_worker, "ComparisonEngine", Engine)
-    worker = comparison_worker.ComparisonWorker(object(), {}, threading.Event())
+    request = ComparisonRequest("ref", ("cmp",), ("rmsd",), tmp_path / "comparison")
+    monkeypatch.setattr(comparison_worker, "restore_comparison_request",
+                        lambda *_a, **_k: SimpleNamespace(state="runnable", publications={}))
+    worker = comparison_worker.ComparisonWorker(request, {}, threading.Event())
     messages = []
     worker.cancelled.connect(messages.append)
     worker.run()

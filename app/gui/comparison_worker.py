@@ -7,10 +7,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from analysis.comparison import ComparisonCancelled, ComparisonEngine
+from analysis.comparison import (
+    COMPARISON_COMPLETION_PATH, COMPARISON_REPORT_PATH, ComparisonCancelled,
+    ComparisonDatasetResult, ComparisonEngine, comparison_output_lock,
+    verify_comparison_dataset,
+)
 from analysis.legacy_result_adapter import load_snapshot_or_legacy
 from analysis.result_model import AnalysisStatus
-from analysis.resume import decode_comparison_request
+from analysis.resume import comparison_request_json, decode_comparison_request
 
 
 @dataclass(frozen=True)
@@ -18,9 +22,10 @@ class ComparisonRestoreDecision:
     state: str  # pending, runnable, reused
     request: object
     message: str
+    publications: dict | None = None
 
 
-def restore_comparison_request(payload, datasets):
+def restore_comparison_request(payload, datasets, *, cancelled=None):
     """Return a durable comparison request only when every source is trusted.
 
     Comparison configuration is intentionally not part of a dataset's analysis
@@ -28,28 +33,56 @@ def restore_comparison_request(payload, datasets):
     of treating a visible output directory as a completed scientific result.
     """
     request = decode_comparison_request(payload)
-    required = (request.reference_dataset_id, *request.comparator_dataset_ids)
-    for dataset_id in required:
-        dataset = datasets.get(dataset_id) if hasattr(datasets, "get") else None
+    publications = {}
+    for dataset_id in (request.reference_dataset_id, *request.comparator_dataset_ids):
+        if cancelled is not None and cancelled():
+            raise ComparisonCancelled("comparison verification cancelled")
+        dataset = datasets.get(dataset_id)
         if dataset is None:
             return ComparisonRestoreDecision("pending", request, f"dataset {dataset_id} is missing")
-        loaded = load_snapshot_or_legacy(dataset.output_dir)
-        if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+        try:
+            if dataset.dataset_id != dataset_id:
+                raise ValueError("dataset identity differs from comparison request")
+            publications[dataset_id] = verify_comparison_dataset(dataset)
+        except (OSError, ValueError, TypeError, KeyError):
             return ComparisonRestoreDecision("pending", request, f"dataset {dataset_id} is not trusted complete")
-    root = Path(request.output_root)
-    request_path, summary_path, report_path = (
-        root / "comparison_request.json", root / "comparison_summary.json",
-        root / "COMPARISON_REPORT.md",
-    )
-    try:
-        saved = json.loads(request_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        saved = None
-    expected = dict(payload)
-    expected["output_root"] = "."
-    if saved == expected and summary_path.is_file() and report_path.is_file():
-        return ComparisonRestoreDecision("reused", request, "trusted complete comparison reused")
-    return ComparisonRestoreDecision("runnable", request, "trusted datasets released comparison work")
+    if (request.output_root / COMPARISON_COMPLETION_PATH).is_file():
+        engine = ComparisonEngine(request, datasets, cancelled=cancelled, verified_publications=publications)
+        if engine.reusable_result():
+            return ComparisonRestoreDecision("reused", request, "trusted complete comparison reused")
+    return ComparisonRestoreDecision("runnable", request, "trusted datasets released comparison work", publications)
+
+
+def read_completed_comparison_batch(summary_path, safe_file):
+    """Import published sources from one explicitly selected batch summary."""
+    root = summary_path.parent.resolve(strict=True)
+    summary = safe_file(summary_path, root)
+    if summary is None:
+        raise ValueError("批量摘要不是可读取的项目文件。")
+    data = json.loads(summary.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1 or not isinstance(data.get("items"), list):
+        raise ValueError("该文件不是受支持的 AutoGMX 批量摘要。")
+    datasets = {}
+    used = set()
+    for row in data["items"]:
+        if not isinstance(row, dict) or row.get("status") != "succeeded":
+            continue
+        key = str(row.get("dataset_id") or "")
+        relative = Path(str(row.get("output_dir") or ""))
+        if not key or key in datasets or relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise ValueError("批量摘要含不明确的数据集或输出路径。")
+        report = safe_file(root / relative / "analysis_summary.json", root)
+        if report is None or report.parent in used:
+            continue
+        loaded = load_snapshot_or_legacy(report.parent)
+        if loaded.status is not AnalysisStatus.SUCCESS or loaded.snapshot is None:
+            continue
+        used.add(report.parent)
+        datasets[key] = ComparisonDatasetResult(key, str(row.get("label") or key),
+                                               report.parent, "succeeded", report)
+    if len(datasets) < 2:
+        raise ValueError("至少需要两套具有可验证发布记录的分析结果。")
+    return root, datasets
 
 
 class ComparisonWorker(QObject):
@@ -82,11 +115,26 @@ class ComparisonWorker(QObject):
                 return
         self.started.emit()
         try:
+            self.progress.emit("正在验证比较数据集与已有报告…", 0.0)
+            decision = restore_comparison_request(
+                comparison_request_json(self.request), self.datasets, cancelled=self._cancelled,
+            )
+            if self._cancelled():
+                raise ComparisonCancelled("comparison verification cancelled")
+            if decision.state == "pending":
+                self.finished.emit({"status": "pending", "message": decision.message})
+                return
+            if decision.state == "reused":
+                self.finished.emit({
+                    "status": "reused", "report_path": self.request.output_root / COMPARISON_REPORT_PATH,
+                })
+                return
             engine = ComparisonEngine(
                 self.request,
                 self.datasets,
                 progress=lambda message, percent: self.progress.emit(message, float(percent)),
                 cancelled=self._cancelled,
+                verified_publications=decision.publications,
             )
             result = engine.run()
         except ComparisonCancelled as exc:
@@ -132,21 +180,24 @@ class ComparisonColorRerenderWorker(QObject):
             from analysis.comparison_reporting import write_comparison_report
 
             self.progress.emit("正在更新比较图形颜色…", 0.2)
-            manifest = rerender_pairwise_plots(
-                self.results,
-                self.output_root,
-                self.system_colors,
-                cancelled=self._cancelled,
-            )
-            if self._cancelled():
-                raise ComparisonCancelled("comparison color rerender cancelled")
-            summary_path = self.output_root / "comparison_summary.json"
-            report_path = write_comparison_report(
-                self.output_root,
-                summary_path,
-                manifest,
-                cancelled=self._cancelled,
-            )
+            with comparison_output_lock(self.output_root):
+                if self._cancelled():
+                    raise ComparisonCancelled("comparison color rerender cancelled")
+                (self.output_root / COMPARISON_COMPLETION_PATH).unlink(missing_ok=True)
+                manifest = rerender_pairwise_plots(
+                    self.results,
+                    self.output_root,
+                    self.system_colors,
+                    cancelled=self._cancelled,
+                )
+                if self._cancelled():
+                    raise ComparisonCancelled("comparison color rerender cancelled")
+                report_path = write_comparison_report(
+                    self.output_root,
+                    self.output_root / "comparison_summary.json",
+                    manifest,
+                    cancelled=self._cancelled,
+                )
             self.progress.emit("比较图形颜色已更新。", 1.0)
         except ComparisonCancelled as exc:
             self.cancelled.emit(str(exc) or "comparison color rerender cancelled")

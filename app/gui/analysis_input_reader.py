@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
@@ -104,8 +105,51 @@ class DatasetDiscoveryRead:
     text: str
 
 
-def read_dataset_discovery(paths):
+def read_completed_md_discovery(root: Path):
+    """Discover only pairs tied to passed production stages and checkpoints."""
+    from workflow.checkpoint import file_fingerprints, output_fingerprints
+    from workflow.state_machine.store import WorkflowStore
+
+    root = root.resolve(strict=True)
+    store = WorkflowStore(root)
+    state = store.read_state()
+    pairs = set()
+    for node in store.read_definition().nodes:
+        if node.kind != "production_md" or state["nodes"][node.id]["status"] != "passed":
+            continue
+        replica = int(node.params.get("replica", 0))
+        marker = root / ".checkpoints" / f"md_r{replica:03d}.json"
+        if not marker.is_file():
+            continue
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if data.get("step") != marker.stem or data.get("metadata", {}).get("replica") != replica:
+            continue
+        tprs = [item for item in data.get("inputs", ()) if Path(item["path"]).suffix.lower() == ".tpr"]
+        trajectories = [item for item in data.get("output_fingerprints", ())
+                        if Path(item["path"]).suffix.lower() in {".xtc", ".trr", ".tng"}]
+        if len(tprs) != 1 or len(trajectories) != 1:
+            continue
+        topology = Path(tprs[0]["path"]).resolve()
+        trajectory = Path(trajectories[0]["path"]).resolve()
+        if not (topology.parent == trajectory.parent and topology.is_relative_to(root)
+                and trajectory.is_relative_to(root) and file_fingerprints([topology]) == tprs
+                and output_fingerprints([trajectory]) == trajectories):
+            continue
+        pairs.add((topology, trajectory))
+    if not pairs:
+        raise ValueError("没有与有效生产阶段和完成记录匹配的 TPR / 轨迹。")
+    folders = tuple(sorted({trajectory.parent for _, trajectory in pairs}))
+    return read_dataset_discovery(folders, pairs)
+
+
+def read_dataset_discovery(paths, expected_pairs=None):
     discovery = discover_analysis_datasets(paths, max_depth=4)
+    if expected_pairs is not None:
+        datasets = tuple(item for item in discovery.datasets if item.selectable
+                         and (item.inputs.topology, item.inputs.trajectory) in expected_pairs)
+        if not datasets:
+            raise ValueError("已验证的生产文件未形成可明确选择的 TPR / 轨迹组合。")
+        discovery = replace(discovery, datasets=datasets)
     fingerprints = {item.dataset_id: dataset_input_fingerprints(item) for item in discovery.datasets}
     summary = discovery.scan_summary
     lines = [
