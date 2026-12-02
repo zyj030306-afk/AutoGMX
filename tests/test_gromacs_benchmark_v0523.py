@@ -53,7 +53,7 @@ def test_candidates_are_bounded_unique_and_list_runtime_parameters() -> None:
     candidates = benchmark_candidates(_config())
     assert 5 <= len(candidates) <= 8
     keys = {
-        (item.mpi_ranks, item.openmp_threads, item.use_gpu, item.gpu_target_percent)
+        (item.mpi_ranks, item.openmp_threads, item.use_gpu, item.gpu_target_percent, item.task_assignment)
         for item in candidates
     }
     assert len(keys) == len(candidates)
@@ -65,6 +65,7 @@ def test_candidates_are_bounded_unique_and_list_runtime_parameters() -> None:
     assert any(item.get("update") == "gpu" for item in placements)
     assert any(item.get("update") == "cpu" for item in placements)
     assert any(item.get("pme") == "cpu" for item in placements)
+    assert {"nb": "gpu", "pme": "gpu", "bonded": "gpu", "update": "cpu"} in placements
     gpu_thread_counts = {
         item.openmp_threads for item in candidates if item.use_gpu
     }
@@ -90,10 +91,15 @@ def test_candidate_command_keeps_physics_in_tpr_and_changes_only_runtime_knobs(t
 def test_cuda_graphs_is_a_real_benchmark_candidate_with_safe_environment() -> None:
     config = _config()
     config["hardware"]["benchmark_cuda_graphs"] = True
-    candidate = next(item for item in benchmark_candidates(config) if item.cuda_graphs)
+    candidates = benchmark_candidates(config)
+    candidate = next(item for item in candidates if item.cuda_graphs)
     assert candidate.use_gpu is True
     assert dict(candidate.task_assignment)["update"] == "gpu"
     assert candidate_environment(candidate) == {"GMX_CUDA_GRAPH": "1"}
+    assert any(not item.use_gpu for item in candidates)
+    assert any(dict(item.task_assignment) == {
+        "nb": "gpu", "pme": "gpu", "bonded": "gpu", "update": "cpu",
+    } for item in candidates)
 
 
 def test_benchmark_fingerprint_records_protocol_that_removed_early_reset(tmp_path: Path) -> None:
@@ -121,6 +127,28 @@ class _FakeRunner:
             encoding="utf-8",
         )
         return CommandResult(tuple(argv), 0, "", "", cwd)
+
+
+def test_benchmark_winner_keeps_gpu_bonded_and_cpu_update_in_production(tmp_path: Path) -> None:
+    from workflow.simulation import _mdrun_command
+
+    expected = {"nb": "gpu", "pme": "gpu", "bonded": "gpu", "update": "cpu"}
+
+    class MixedGpuRunner(_FakeRunner):
+        def run(self, command, *, cwd, **kwargs):
+            result = super().run(command, cwd=cwd, **kwargs)
+            placement = {task: command[command.index("-" + task) + 1] for task in expected}
+            if placement == expected:
+                (cwd / "benchmark.log").write_text("Performance: 600.000 0.040\n", encoding="utf-8")
+            return result
+
+    tpr = tmp_path / "md.tpr"
+    tpr.write_bytes(b"fixture TPR")
+    config = _config()
+    result = benchmark_mdrun(tmp_path, tpr, config, MixedGpuRunner(), "gmx")
+    assert result["best"]["hardware"]["gpu_task_assignment"] == expected
+    production = _mdrun_command("gmx", "md", apply_benchmark_hardware(config, result), None, tpr=tpr)
+    assert {task: production[production.index("-" + task) + 1] for task in expected} == expected
 
 
 class _TimeoutRunner:

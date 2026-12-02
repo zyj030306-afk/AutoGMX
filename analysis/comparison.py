@@ -14,6 +14,7 @@ import statistics
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2521,17 +2522,23 @@ def align_time_series(reference: NumericSeries, comparator: NumericSeries) -> Al
     if not grid_pairs:
         return _invalid_alignment("no finite reference time points in common time window", metadata)
 
-    comparator_times = tuple(time for time, _ in comparator_pairs)
-    comparator_values = tuple(value for _, value in comparator_pairs)
     time_ns = tuple(time for time, _ in grid_pairs)
     reference_values = tuple(value for _, value in grid_pairs)
-    interpolated = tuple(
-        _interpolate_at(time, comparator_times, comparator_values)
-        for time in time_ns
-    )
-    if any(value is None for value in interpolated):
-        return _invalid_alignment("comparator interpolation would require extrapolation", metadata)
-    comparator_aligned = tuple(float(value) for value in interpolated if value is not None)
+    interpolated: list[float] = []
+    right = 0
+    # Both grids are strictly increasing, and each query is inside the shared
+    # window. Keep the right bracket from the previous query.
+    for time in time_ns:
+        while comparator_pairs[right][0] < time:
+            right += 1
+        right_time, right_value = comparator_pairs[right]
+        if time == right_time:
+            interpolated.append(right_value)
+        else:
+            left_time, left_value = comparator_pairs[right - 1]
+            fraction = (time - left_time) / (right_time - left_time)
+            interpolated.append(left_value + fraction * (right_value - left_value))
+    comparator_aligned = tuple(interpolated)
     difference = tuple(
         comparator_value - reference_value
         for reference_value, comparator_value in zip(reference_values, comparator_aligned)
@@ -2882,26 +2889,6 @@ def _find_all(text: str, needle: str) -> tuple[int, ...]:
         start = index + len(needle)
 
 
-def _interpolate_at(
-    time: float,
-    source_times: tuple[float, ...],
-    source_values: tuple[float, ...],
-) -> float | None:
-    if time < source_times[0] or time > source_times[-1]:
-        return None
-    for index, source_time in enumerate(source_times):
-        if time == source_time:
-            return source_values[index]
-        if time < source_time:
-            left_time = source_times[index - 1]
-            right_time = source_time
-            left_value = source_values[index - 1]
-            right_value = source_values[index]
-            fraction = (time - left_time) / (right_time - left_time)
-            return left_value + fraction * (right_value - left_value)
-    return source_values[-1]
-
-
 def _series_statistics(
     raw_values: Sequence[float],
     *,
@@ -3052,16 +3039,44 @@ def _circular_block_bootstrap_ci(
         return None
     rng = random.Random(seed)
     n = len(values)
-    means: list[float] = []
-    for _ in range(replicates):
-        sample: list[float] = []
-        while len(sample) < n:
-            start = rng.randrange(n)
-            for offset in range(block_length):
-                sample.append(values[(start + offset) % n])
-                if len(sample) == n:
-                    break
-        means.append(statistics.fmean(sample))
+    block_length = min(n, block_length)
+    if block_length == 1:
+        means = [statistics.fmean(values[rng.randrange(n)] for _ in range(n)) for _ in range(replicates)]
+    elif math.isfinite(2.0 * n * max(map(abs, values))):
+        # Binary floats share a power-of-two denominator. Sum each sampled
+        # block exactly and round the whole sample once, as fmean does.
+        ratios = [value.as_integer_ratio() for value in values]
+        denominator = max(divisor for _, divisor in ratios)
+        prefix = tuple(accumulate(
+            (numerator * (denominator // divisor) for numerator, divisor in ratios), initial=0,
+        ))
+
+        def block_sums(length: int) -> tuple[int, ...]:
+            return tuple(
+                prefix[end] - prefix[start] if end <= n
+                else prefix[n] - prefix[start] + prefix[end - n]
+                for start, end in enumerate(range(length, n + length))
+            )
+
+        blocks, tail = divmod(n, block_length)
+        totals = block_sums(block_length)
+        tail_totals = block_sums(tail) if tail else ()
+        means = []
+        for _ in range(replicates):
+            total = sum(totals[rng.randrange(n)] for _ in range(blocks))
+            if tail_totals:
+                total += tail_totals[rng.randrange(n)]
+            means.append((total / denominator) / n)
+    else:
+        # Keep fmean's intermediate-overflow behavior for extreme inputs.
+        means = []
+        for _ in range(replicates):
+            sample = []
+            while len(sample) < n:
+                start = rng.randrange(n)
+                length = min(block_length, n - len(sample))
+                sample.extend(values[(start + offset) % n] for offset in range(length))
+            means.append(statistics.fmean(sample))
     means.sort()
     return (_percentile(means, 2.5), _percentile(means, 97.5))
 

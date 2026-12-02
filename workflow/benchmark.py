@@ -145,19 +145,18 @@ def benchmark_candidates(config: Mapping[str, Any], *, limit: int = 8) -> list[B
         all_gpu = {"nb": "gpu", "pme": "gpu", "bonded": "gpu", "update": "gpu"}
         bonded_cpu = {**all_gpu, "bonded": "cpu"}
         update_cpu = {**bonded_cpu, "update": "cpu"}
+        gpu_bonded_update_cpu = {**all_gpu, "update": "cpu"}
         cpu_pme = {**update_cpu, "pme": "cpu"}
         thread_trials = list(dict.fromkeys((
             max(1, round(maximum * 0.75)),
             max(1, maximum // 2),
             min(4, maximum),
         )))
-        for threads in thread_trials:
-            add(
-                f"GPU 优先 / resident（{threads} CPU 线程）",
-                1, threads, True, 100, all_gpu,
-            )
+        threads = thread_trials[0]
+        add(f"GPU 优先 / resident（{threads} CPU 线程）", 1, threads, True, 100, all_gpu)
         add("GPU resident + CPU bonded", 1, maximum, True, 100, bonded_cpu)
         add("GPU PP/PME + CPU update", 1, maximum, True, 60, update_cpu)
+        add("GPU PP/PME/bonded + CPU update", 1, maximum, True, 60, gpu_bonded_update_cpu)
         add("GPU PP + CPU PME", 1, maximum, True, 25, cpu_pme)
         if bool(hardware.get("benchmark_cuda_graphs", False)):
             add(
@@ -165,6 +164,10 @@ def benchmark_candidates(config: Mapping[str, Any], *, limit: int = 8) -> list[B
                 True, 100, all_gpu, cuda_graphs=True,
             )
         add("CPU 对照", 1, maximum, False, 0)
+        # Cover distinct task placements before spending remaining trials on
+        # thread counts for the same GPU-resident placement.
+        for threads in thread_trials[1:]:
+            add(f"GPU 优先 / resident（{threads} CPU 线程）", 1, threads, True, 100, all_gpu)
     else:
         for ranks, threads in _thread_pairs(maximum):
             add("CPU 并行组合", ranks, threads, False, 0)

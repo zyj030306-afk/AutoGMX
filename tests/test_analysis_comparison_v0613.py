@@ -6,6 +6,8 @@ import json
 import math
 import os
 import csv
+import random
+import statistics
 from pathlib import Path
 
 import pytest
@@ -646,6 +648,46 @@ def test_alignment_interpolates_comparator_by_time_not_index() -> None:
     assert aligned.metadata["common_window_ns"] == (0, 4)
     assert aligned.metadata["grid_source"] == "reference"
     assert aligned.metadata["interpolation"] == "linear_by_time"
+
+
+def test_alignment_handles_partial_overlap_and_filtered_irregular_grid() -> None:
+    reference = _series([-1, 0, 1, 3, 4, 8, 12, 13], [1, 2, 3, 4, 5, 6, 7, 8])
+    comparator = _series([0, 2, 3, 4, 5, 12], [0, 6, float("nan"), 8, 19, 33])
+
+    aligned = align_time_series(reference, comparator)
+
+    assert aligned.time_ns == (0, 1, 3, 4, 8, 12)
+    assert aligned.reference_values == (2, 3, 4, 5, 6, 7)
+    assert aligned.comparator_values == (0, 3, 7, 8, 25, 33)
+    assert aligned.difference_values == (-2, 0, 3, 3, 19, 26)
+    assert aligned.metadata["dropped_count_comparator"] == 1
+    assert aligned.metadata["common_window_ns"] == (0, 12)
+
+
+@pytest.mark.parametrize("values", [
+    (0.3, 0.4, 0.25, 0.18, 0.32, 0.33, 0.15),
+    (1e16, 1.0, -1e16, -0.15, 1e-18, 0.7, -0.4),
+    (2.0, -1.0, 0.0, math.ulp(0.0), -math.ulp(0.0), 1.0, -2.0),
+    (1e307, 2e307, -1e307, 2e307, 1.0, -1e307, 2e307),
+])
+@pytest.mark.parametrize("length", [1, 2, 3, 7])
+def test_bootstrap_matches_seeded_frame_sampling(values, length) -> None:
+    rng = random.Random(61202)
+    n = len(values)
+    replicates = 100
+    means = []
+    for _ in range(replicates):
+        sample = []
+        while len(sample) < n:
+            start = rng.randrange(n)
+            sample.extend(values[(start + offset) % n] for offset in range(length))
+        means.append(statistics.fmean(sample[:n]))
+    means.sort()
+    expected = tuple(comparison_module._percentile(means, p) for p in (2.5, 97.5))
+
+    assert comparison_module._circular_block_bootstrap_ci(
+        values, seed=61202, replicates=replicates, block_length=length,
+    ) == expected
 
 
 def test_time_series_converts_picoseconds_to_nanoseconds_only_when_explicit() -> None:
