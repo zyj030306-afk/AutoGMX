@@ -83,7 +83,8 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
     metad = {**domain,"height_kj_mol":0.25,"pace":20,
              "cvs":[{"kind":"distance","atoms":[1,4],"sigma":0.03}]}
     path = {**domain,"height_kj_mol":0.25,"pace":20,"temperature_K":300,"bias_factor":8,
-            "smoothing_nm_minus2":100,"sigma_s":0.1,"frames_reviewed":True}
+            "smoothing_nm_minus2":100,"sigma_s":0.1,"frames_reviewed":True,
+            "bias_path_deviation":True,"sigma_z_nm2":0.02}
     tasks = [
         {"id":"meta","method":"metad","inputs":inputs,"parameters":metad},
         {"id":"wt","method":"wt_metad","inputs":inputs,"parameters":{**metad,"temperature_K":300,"bias_factor":8}},
@@ -105,4 +106,58 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
     path_data, _=read_bundle(out["nodes"],DataType.PATH_REFERENCE)
     assert len(path_data["metadata"]["times_ps"])==4
     data, _=read_bundle(out["fes"],DataType.FES)
-    assert data["metadata"]["grid_rows"]>10
+    assert data["metadata"]["grid_rows"]>100
+    assert data["metadata"]["cv_units"] == ["dimensionless", "nm²"]
+
+
+
+@pytest.mark.integration
+def test_native_multiple_walkers_exchange_hills_and_reconstruct_fes(tmp_path):
+    gmx = os.environ.get("AUTOGMX_TEST_PLUMED_GMX")
+    kernel = os.environ.get("AUTOGMX_TEST_PLUMED_KERNEL")
+    plumed = os.environ.get("AUTOGMX_TEST_PLUMED_EXE")
+    if not all((gmx, kernel, plumed)):
+        pytest.skip("Requires local GROMACS with a loadable PLUMED kernel and CLI")
+    inputs = {**_make_structure(tmp_path), "plumed_kernel": kernel}
+    tasks = [
+        {"id": "walk", "method": "mw_metad", "inputs": inputs, "parameters": {
+            "steps": 4000, "stride": 40, "colvar_stride": 20, "height_kj_mol": 0.02,
+            "pace": 20, "walker_read_stride": 20, "temperature_K": 300, "bias_factor": 8,
+            "cvs": [{"kind": "distance", "atoms": [1, 4], "sigma": 0.05}]}},
+        {"id": "fes", "method": "metad_fes", "inputs": {"sampling": {"task": "walk"}, "plumed": plumed},
+         "parameters": {"bins": 20}},
+    ]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "walkers"
+    result = run_plan(plan, ["walk"], root, gmx=gmx, emit=lambda _: None)
+    info, artifacts = read_bundle(result["walk"], DataType.BIASED)
+    peers = info["metadata"]["peer_hills_read"]
+    assert peers[0][1] > 0 and peers[1][0] > 0
+    assert artifacts["walker-000/hills"] != artifacts["walker-001/hills"]
+    result = run_plan(plan, ["fes"], root, gmx="", emit=lambda _: None)
+    info, artifacts = read_bundle(result["fes"], DataType.FES)
+    assert info["metadata"]["hills_files"] == 2
+    assert info["metadata"]["grid_rows"] > 10
+    assert {"HILLS.0", "HILLS.1", "fes"} <= artifacts.keys()
+    assert len(list((root / "tasks" / "walk").glob("attempt-*"))) == 1
+
+
+
+@pytest.mark.parametrize("dims", [1, 2])
+def test_fes_plot_reuses_existing_grid_without_plumed(tmp_path, dims):
+    from workflow.research_tasks import write_bundle
+    source = tmp_path / "grid.dat"
+    header = "#! FIELDS x file.free der_x" if dims == 1 else "#! FIELDS x y file.free der_x der_y"
+    data = "0 1 0\n1 0 0" if dims == 1 else "1 1 3 0 0\n0 0 0 0 0\n0 1 1 0 0\n1 0 2 0 0"
+    source.write_text(header + "\n" + data + "\n", encoding="ascii")
+    bundle = write_bundle(tmp_path / "result.json", DataType.FES, {"fes": source}, {
+        "estimator": "plumed_sum_hills", "quantity": "relative_fes", "energy_unit": "kJ/mol",
+        "cv_units": ["nm"] * dims, "source_method": "metad"})
+    task = {"id": "fig", "method": "fes_plot", "inputs": {"fes": str(bundle)}}
+    root = tmp_path / "render"
+    plan = compile_plan({"schema_version": 1, "tasks": [task]}, tmp_path)
+    result = run_plan(plan, ["fig"], root, gmx="", emit=lambda _: None)
+    data, files = read_bundle(result["fig"], DataType.FES_FIGURE)
+    assert data["metadata"]["grid_shape"] == [2] * dims
+    assert files["png"].read_bytes().startswith(b"\x89PNG")
+    assert files["pdf"].read_bytes().startswith(b"%PDF")

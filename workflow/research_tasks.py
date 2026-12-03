@@ -273,13 +273,16 @@ def run_plan(
     from analysis.research_binding import run_binding_cycle, run_rbfe_closure
     from analysis.research_estimators import run_pmf_plot, run_wham
     from analysis.research_exchange_report import run_exchange_report
-    from analysis.research_kinetics import run_msm, run_tica
+    from analysis.research_fes_plot import run_fes_plot
+    from analysis.research_kinetics import run_msm, run_tica, run_vamp
+    from analysis.research_tpt import run_tpt
     from analysis.research_reweighting import run_alchemical_bar_mbar, run_reus_mbar, run_ti, run_umbrella_mbar
     from .research_awh import extract_awh, run_awh
     from .research_fep import run_fep
     from .research_path_metad import extract_tmd_path
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
+    from .research_walkers import run_walkers
     from .research_remd import run_h_remd, run_reus, run_temperature_remd
 
     selected = set(selected)
@@ -337,10 +340,10 @@ def run_plan(
                   "umbrella_mbar": run_umbrella_mbar, "reus_mbar": run_reus_mbar,
                   "bar": run_alchemical_bar_mbar, "mbar": run_alchemical_bar_mbar, "ti": run_ti,
                   "metad_fes": reconstruct_fes, "awh": run_awh, "awh_pmf": extract_awh,
-                  "fep_sampling": run_fep, "tica": run_tica, "msm": run_msm,
+                  "fep_sampling": run_fep, "tica": run_tica, "vamp": run_vamp, "msm": run_msm, "tpt": run_tpt,
                   "abfe_cycle": run_binding_cycle, "rbfe_cycle": run_binding_cycle, "rbfe_closure": run_rbfe_closure,
                   "exchange_report": run_exchange_report,
-                  "tmd_path": extract_tmd_path,
+                  "tmd_path": extract_tmd_path, "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad")}}
         probed = {}
         produced = {}

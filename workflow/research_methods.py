@@ -50,6 +50,7 @@ class DataType(str, Enum):
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
     FES = "metadynamics_fes"
+    FES_FIGURE = "fes_visualization"
     AWH_RUN = "gromacs_awh_sampling"
     REDUCED_ENERGIES = "alchemical_reduced_energy_matrix"
     LAMBDA_DERIVATIVES = "alchemical_lambda_derivatives"
@@ -60,6 +61,7 @@ class DataType(str, Enum):
     KINETIC_FEATURES = "time_ordered_features"
     STATE_ASSIGNMENTS = "time_ordered_state_assignments"
     KINETIC_MODEL = "kinetic_model"
+    TRANSITION_FLUX = "markov_reactive_flux"
 
 
 @dataclass(frozen=True)
@@ -294,12 +296,23 @@ METHODS = MappingProxyType({method.id: method for method in (
             "components": Parameter("保留成分数", int, default=2, minimum=1, maximum=128),
             "rank_rtol": Parameter("协方差相对截断阈值", float, default=1e-8, minimum=1e-15, maximum=0.1)},
            DataType.KINETIC_MODEL, validation_status="analytical_reference"),
+    Method("vamp", "变分马尔科夫过程 · VAMP", Category.STATISTICS, Execution.KINETICS, "SciPy", (),
+           {"features": Input("按轨迹分段的特征时间序列（CSV）", DataType.KINETIC_FEATURES, (".csv",))},
+           {**_KINETIC_PARAMETERS, "components": Parameter("保留成分数", int, default=2, minimum=1, maximum=128),
+            "rank_rtol": Parameter("协方差相对截断阈值", float, default=1e-8, minimum=1e-15, maximum=0.1)},
+           DataType.KINETIC_MODEL, validation_status="analytical_reference"),
     Method("msm", "马尔科夫状态模型 · MSM", Category.STATISTICS, Execution.KINETICS, "SciPy", (),
            {"assignments": Input("按轨迹分段的状态标签（CSV）", DataType.STATE_ASSIGNMENTS, (".csv",))},
            {**_KINETIC_PARAMETERS,
             "mfpt_target_state": Parameter("首次通过时间目标状态（-1 关闭）", int, default=-1, minimum=-1,
                                            maximum=10**7)},
            DataType.KINETIC_MODEL, validation_status="analytical_reference"),
+    Method("tpt", "转变路径理论 · TPT", Category.STATISTICS, Execution.KINETICS, "NumPy", (),
+           {"msm": Input("已登记的平稳 MSM", DataType.KINETIC_MODEL, (".json",))},
+           {"source_states": Parameter("起点状态集合", list, hint="例如 [0, 1]"),
+            "target_states": Parameter("终点状态集合", list, hint="例如 [2]"),
+            "msm_reviewed": Parameter("已核对时滞和 MSM 适用性", bool, default=False)},
+           DataType.TRANSITION_FLUX, (Category.PATH,), validation_status="analytical_reference"),
     Method("rmsd", "均方根偏差 · RMSD", Category.TRAJECTORY, Execution.TRAJECTORY,
            "AutoGMX / GROMACS", ("rms",), _TRAJECTORY,
            {**_ANALYSIS_PARAMETERS,
@@ -322,19 +335,34 @@ METHODS = MappingProxyType({method.id: method for method in (
                                   native="igb")}, DataType.ENDPOINT, endpoint=True, validation_status="requires_mmpbsa"),
     Method("metad", "标准元动力学 · MetaD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS, _METAD_PARAMETERS,
-           DataType.BIASED, validation_status="requires_plumed"),
+           DataType.BIASED, validation_status="plumed_smoke"),
     Method("wt_metad", "良调元动力学 · WT-MetaD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS,
            {**_METAD_PARAMETERS,
             "temperature_K": Parameter("恒温温度", float, "K", minimum=1, maximum=5000, native="METAD TEMP"),
             "bias_factor": Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR")},
-           DataType.BIASED, validation_status="requires_plumed"),
+           DataType.BIASED, validation_status="plumed_smoke"),
+    Method("mw_metad", "多行者良调元动力学 · Multiple Walkers", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS,
+           {**_METAD_PARAMETERS, "seed": _SEED,
+            "temperature_K": _TEMPERATURE,
+            "bias_factor": Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR"),
+            "walkers": Parameter("并行行者数", int, default=2, minimum=2, maximum=8, native="WALKERS_N"),
+            "walker_read_stride": Parameter("读取共享偏置的步数间隔", int, "step", default=500, minimum=1,
+                                            maximum=2**31-1, native="WALKERS_RSTRIDE")},
+           DataType.BIASED, validation_status="plumed_smoke"),
     Method("metad_fes", "从 HILLS 重构自由能景观 · MetaD FES", Category.FREE_ENERGY, Execution.ESTIMATION,
            "PLUMED sum_hills", (),
            {"sampling": Input("已有 MetaD 结果清单", DataType.BIASED, (".json",)),
             "plumed": Input("本机 PLUMED 命令行程序", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
            {"bins": Parameter("每个方向的网格分箱数", int, default=100, minimum=2, maximum=500)},
-           DataType.FES, validation_status="requires_plumed"),
+           DataType.FES, validation_status="plumed_smoke"),
+    Method("fes_plot", "自由能景观图表 · FES Plot", Category.REPORT, Execution.VISUALIZATION,
+           "Matplotlib", (), {"fes": Input("已登记的 FES 网格", DataType.FES, (".json",))},
+           {"title": Parameter("图题", str, default="Relative free-energy landscape"),
+            "colormap": Parameter("二维网格色图", str, default="viridis", choices=("viridis", "cividis", "magma")),
+            "dpi": Parameter("PNG 分辨率", int, "dpi", default=180, minimum=72, maximum=600)},
+           DataType.FES_FIGURE, validation_status="plumed_smoke"),
     Method("tmd", "目标导向分子动力学 · TMD", Category.PATH, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"),
            {**_PLUMED_INPUTS, "target": Input("同原子映射目标构象", DataType.TARGET, (".gro", ".pdb"))},
@@ -347,12 +375,12 @@ METHODS = MappingProxyType({method.id: method for method in (
                                               hint="基于 COLVAR 已输出的帧，记录接近目标与否。"),
             "force_constant": _PULL_PARAMETERS["force_constant"],
             "target_mapping_reviewed": Parameter("已核对原子映射和 PBC 拼合", bool, default=False)},
-           DataType.BIASED, (Category.SIMULATION,), validation_status="requires_plumed"),
+           DataType.BIASED, (Category.SIMULATION,), validation_status="plumed_smoke"),
     Method("tmd_path", "目标导向轨迹取帧 · TMD Path", Category.PATH, Execution.TRAJECTORY,
            "GROMACS", ("trjconv",), {"sampling": Input("已完成 TMD 结果", DataType.BIASED, (".json",))},
            {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
             "frames_reviewed": Parameter("已核对轨迹时间范围和原子映射", bool, default=False)},
-           DataType.PATH_REFERENCE, validation_status="requires_plumed"),
+           DataType.PATH_REFERENCE, validation_status="plumed_smoke"),
     Method("path_metad", "路径良调元动力学 · Path MetaD", Category.PATH, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"),
            {**_PLUMED_INPUTS, "path": Input("已登记的 TMD 路径清单", DataType.PATH_REFERENCE, (".json",), required=False),
@@ -368,7 +396,7 @@ METHODS = MappingProxyType({method.id: method for method in (
             "bias_path_deviation": Parameter("同时偏置路径偏离量", bool, default=False),
             "sigma_z_nm2": Parameter("路径偏离 Gaussian 宽度", float, "nm²", default=0.02, minimum=1e-9,
                                     native="METAD SIGMA")},
-           DataType.BIASED, (Category.SIMULATION,), validation_status="requires_plumed"),
+           DataType.BIASED, (Category.SIMULATION,), validation_status="plumed_smoke"),
     Method("t_remd", "温度副本交换 · T-REMD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / external MPI", ("grompp", "mdrun"),
            _MPI_INPUTS,

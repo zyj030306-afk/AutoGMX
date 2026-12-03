@@ -89,6 +89,47 @@ def run_tica(_method, inputs, params, folder, _gmx, _command):
     }
 
 
+def _whiten(features, rank_rtol):
+    centered = features - features.mean(axis=0)
+    eigenvalues, eigenvectors = eigh(centered.T @ centered / len(centered))
+    keep = eigenvalues > max(eigenvalues[-1] * rank_rtol, np.finfo(float).tiny)
+    return centered, eigenvectors[:, keep] / np.sqrt(eigenvalues[keep])
+
+
+def run_vamp(_method, inputs, params, folder, _gmx, _command):
+    names, segments = _lagged_rows(inputs["features"], params, states=False)
+    lag = params["lag_frames"]
+    before = np.concatenate([segment[:-lag] for segment in segments])
+    after = np.concatenate([segment[lag:] for segment in segments])
+    if len(before) < 3:
+        raise ValidationError("VAMP 至少需要三个有效时滞样本对。")
+    left, left_map = _whiten(before, params["rank_rtol"])
+    right, right_map = _whiten(after, params["rank_rtol"])
+    components = params["components"]
+    if min(left_map.shape[1], right_map.shape[1]) < components:
+        raise ValidationError("一侧协方差的有效秩低于请求的 VAMP 维数。")
+    covariance = (left @ left_map).T @ (right @ right_map) / len(left)
+    u, values, vh = np.linalg.svd(covariance, full_matrices=False)
+    if np.any(values > 1 + 1e-7):
+        raise ValidationError("VAMP 奇异值超出可行范围。")
+    values = np.minimum(values[:components], 1.0)
+    files = {"spectrum": folder / "vamp-spectrum.csv"}
+    np.savetxt(files["spectrum"], np.column_stack((np.arange(1, components+1), values)),
+               delimiter=",", header="component,singular_value", comments="")
+    for role, mean, basis in (
+        ("left", before.mean(axis=0), left_map @ u[:, :components]),
+        ("right", after.mean(axis=0), right_map @ vh.T[:, :components]),
+    ):
+        file = files[role] = folder / f"vamp-{role}.csv"
+        with file.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["feature", "mean", *(f"component_{i+1}" for i in range(components))])
+            writer.writerows([name, center, *row] for name, center, row in zip(names, mean, basis))
+    return files, {"estimator": "linear_vamp", "lag_ps": lag*params["frame_interval_ps"],
+                   "valid_pairs": len(left), "centered_training_vamp2": float(values @ values),
+                   "interpretation": "In-sample score on centered features, excluding the constant mode."}
+
+
 def run_msm(_method, inputs, params, folder, _gmx, _command):
     _, series = _lagged_rows(inputs["assignments"], params, states=True)
     lag = params["lag_frames"]

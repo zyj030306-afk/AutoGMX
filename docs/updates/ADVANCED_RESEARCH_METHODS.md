@@ -3,18 +3,22 @@
 | Method ID | GUI 名称 | 主分类及其他入口 | 执行类型 | 输入端口 | 输出类型 | 后端 | 验证 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | tica | 时滞独立成分分析 · tICA | 统计与动力学 · Statistical and Kinetic Analysis | kinetic_analysis | features=time_ordered_features | kinetic_model | SciPy | 解析/可手算数据检查 |
+| vamp | 变分马尔科夫过程 · VAMP | 统计与动力学 · Statistical and Kinetic Analysis | kinetic_analysis | features=time_ordered_features | kinetic_model | SciPy | 解析/可手算数据检查 |
 | msm | 马尔科夫状态模型 · MSM | 统计与动力学 · Statistical and Kinetic Analysis | kinetic_analysis | assignments=time_ordered_state_assignments | kinetic_model | SciPy | 解析/可手算数据检查 |
+| tpt | 转变路径理论 · TPT | 统计与动力学 · Statistical and Kinetic Analysis；构象转变与路径 · Transition Path | kinetic_analysis | msm=kinetic_model | markov_reactive_flux | NumPy | 解析/可手算数据检查 |
 | rmsd | 均方根偏差 · RMSD | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | rmsf | 均方根波动 · RMSF | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | pca | 主成分分析 · PCA | 轨迹与结构 · Trajectory Analysis；统计与动力学 · Statistical and Kinetic Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | mmgbsa | MM/GBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
-| metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
-| wt_metad | 良调元动力学 · WT-MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
-| metad_fes | 从 HILLS 重构自由能景观 · MetaD FES | 自由能 · Free Energy | free_energy_estimation | sampling=plumed_biased_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | 输入构建测试，PLUMED 本机实跑待验 |
-| tmd | 目标导向分子动力学 · TMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；target=target_conformation | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
-| tmd_path | 目标导向轨迹取帧 · TMD Path | 构象转变与路径 · Transition Path | trajectory_analysis | sampling=plumed_biased_sampling | mapped_path_reference | GROMACS | 输入构建测试，PLUMED 本机实跑待验 |
-| path_metad | 路径良调元动力学 · Path MetaD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；path=mapped_path_reference（可选）；references=molecular_structure（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
+| metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| wt_metad | 良调元动力学 · WT-MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| mw_metad | 多行者良调元动力学 · Multiple Walkers | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| metad_fes | 从 HILLS 重构自由能景观 · MetaD FES | 自由能 · Free Energy | free_energy_estimation | sampling=plumed_biased_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| fes_plot | 自由能景观图表 · FES Plot | 结果可视化 · Visualization and Reporting | visualization | fes=metadynamics_fes | fes_visualization | Matplotlib | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| tmd | 目标导向分子动力学 · TMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；target=target_conformation | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| tmd_path | 目标导向轨迹取帧 · TMD Path | 构象转变与路径 · Transition Path | trajectory_analysis | sampling=plumed_biased_sampling | mapped_path_reference | GROMACS | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
+| path_metad | 路径良调元动力学 · Path MetaD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；path=mapped_path_reference（可选）；references=molecular_structure（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
 | t_remd | 温度副本交换 · T-REMD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | temperature_replica_exchange | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
 | h_remd | 哈密顿量副本交换 · H-REMD | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | scalar_lambda_sampling | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
 | reus | 距离窗口副本交换 · REUS | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | gromacs_reus_sampling | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
@@ -48,6 +52,17 @@
 | components | 保留成分数 | — | 2 | 1 – 128 | 工作流验证或内部计算 |
 | rank_rtol | 协方差相对截断阈值 | — | 1e-08 | 1e-15 – 0.1 | 工作流验证或内部计算 |
 
+### vamp · 变分马尔科夫过程 · VAMP
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| time_semantics | 输入轨迹的时间性质 | — | "unknown" | unknown, unbiased_continuous, replica_exchange, biased_or_driven, unordered | 工作流验证或内部计算 |
+| stationarity_reviewed | 已核对同一系综、平衡片段与轨迹时间顺序 | — | false | — | 工作流验证或内部计算 |
+| frame_interval_ps | 帧间隔 | ps | 必填 | 1e-09 – 不限 | 工作流验证或内部计算 |
+| lag_frames | 模型时滞 | frame | 必填 | 1 – 100000000 | 工作流验证或内部计算 |
+| components | 保留成分数 | — | 2 | 1 – 128 | 工作流验证或内部计算 |
+| rank_rtol | 协方差相对截断阈值 | — | 1e-08 | 1e-15 – 0.1 | 工作流验证或内部计算 |
+
 ### msm · 马尔科夫状态模型 · MSM
 
 | 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
@@ -57,6 +72,14 @@
 | frame_interval_ps | 帧间隔 | ps | 必填 | 1e-09 – 不限 | 工作流验证或内部计算 |
 | lag_frames | 模型时滞 | frame | 必填 | 1 – 100000000 | 工作流验证或内部计算 |
 | mfpt_target_state | 首次通过时间目标状态（-1 关闭） | — | -1 | -1 – 10000000 | 工作流验证或内部计算 |
+
+### tpt · 转变路径理论 · TPT
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| source_states | 起点状态集合 | — | 必填 | — | 工作流验证或内部计算 |
+| target_states | 终点状态集合 | — | 必填 | — | 工作流验证或内部计算 |
+| msm_reviewed | 已核对时滞和 MSM 适用性 | — | false | — | 工作流验证或内部计算 |
 
 ### rmsd · 均方根偏差 · RMSD
 
@@ -153,11 +176,38 @@
 | temperature_K | 恒温温度 | K | 必填 | 1 – 5000 | METAD TEMP |
 | bias_factor | 偏置因子 | — | 必填 | 1.00001 – 不限 | METAD BIASFACTOR |
 
+### mw_metad · 多行者良调元动力学 · Multiple Walkers
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| steps | 采样步数 | step | 必填 | 1 – 2147483647 | nsteps |
+| stride | 输出间隔 | step | 10 | 1 – 2147483647 | nstxout-compressed |
+| threads | OpenMP 线程 | — | 1 | 1 – 128 | mdrun -ntomp |
+| checkpoint_minutes | 保存检查点间隔 | min | 5.0 | 0.01 – 不限 | mdrun -cpt |
+| gpu | GPU 非键合计算 | — | false | — | mdrun -nb |
+| cvs | CV 定义（含 Gaussian σ 与可选墙势） | — | 必填 | — | DISTANCE, COM, ANGLE, TORSION |
+| height_kj_mol | Gaussian 高度 | kJ/mol | 必填 | 1e-09 – 不限 | METAD HEIGHT |
+| pace | Gaussian 沉积间隔 | step | 必填 | 1 – 2147483647 | METAD PACE |
+| colvar_stride | COLVAR 输出间隔 | step | 10 | 1 – 2147483647 | PRINT STRIDE |
+| seed | 随机种子 | — | 1729 | 1 – 2147483647 | gen-seed, mdrun -reseed |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| bias_factor | 偏置因子 | — | 必填 | 1.00001 – 不限 | METAD BIASFACTOR |
+| walkers | 并行行者数 | — | 2 | 2 – 8 | WALKERS_N |
+| walker_read_stride | 读取共享偏置的步数间隔 | step | 500 | 1 – 2147483647 | WALKERS_RSTRIDE |
+
 ### metad_fes · 从 HILLS 重构自由能景观 · MetaD FES
 
 | 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
 | --- | --- | --- | --- | --- | --- |
 | bins | 每个方向的网格分箱数 | — | 100 | 2 – 500 | 工作流验证或内部计算 |
+
+### fes_plot · 自由能景观图表 · FES Plot
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| title | 图题 | — | "Relative free-energy landscape" | — | 工作流验证或内部计算 |
+| colormap | 二维网格色图 | — | "viridis" | viridis, cividis, magma | 工作流验证或内部计算 |
+| dpi | PNG 分辨率 | dpi | 180 | 72 – 600 | 工作流验证或内部计算 |
 
 ### tmd · 目标导向分子动力学 · TMD
 

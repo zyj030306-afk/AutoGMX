@@ -257,6 +257,9 @@ def run_plumed(method, inputs, params, folder, gmx, command):
                              top=inputs["topology"], ndx=inputs["index"], plumed=plumed, extra_files=outputs,
                              resume=False, tmpi=tmpi, plumed_inputs=native_inputs, engine_env=environment)
     files["plumed_input"] = plumed
+    native_log = folder / "PLUMED.OUT"
+    if native_log.is_file():
+        files["plumed_log"] = native_log
     if method == "tmd":
         _, count, minimum, final = _plumed_table(files["colvar"], tracked="r")
         metadata.update({"colvar_rows": count, "minimum_rmsd_nm": minimum, "final_rmsd_nm": final,
@@ -280,7 +283,8 @@ def reconstruct_fes(_method, inputs, params, folder, _gmx, command):
 
     payload, files = read_bundle(inputs["sampling"], DataType.BIASED)
     source = payload["metadata"]
-    if source.get("method") not in {"metad", "wt_metad", "path_metad"} or "hills" not in files:
+    family = source.get("method")
+    if family not in {"metad", "wt_metad", "path_metad", "mw_metad"}:
         raise ValidationError("FES 需要来自标准或良调 MetaD 的 HILLS。")
     if source.get("walls_applied") is not False:
         raise ValidationError("该重构不处理额外墙势。")
@@ -288,20 +292,29 @@ def reconstruct_fes(_method, inputs, params, folder, _gmx, command):
     if not isinstance(units, list) or len(units) not in (1, 2) or not all(unit in ("nm", "rad", "dimensionless", "nm²") for unit in units):
         raise ValidationError("当前 HILLS 重构需要带单位的 1–2 个 CV。")
     plumed = inputs["plumed"]
-    hills = folder / "HILLS"
-    copyfile(files["hills"], hills)
-    header, _ = _plumed_table(hills)
-    if not {"time", "height", "biasf"}.issubset(header):
-        raise ValidationError("HILLS 缺少时间、Gaussian 高度或偏置因子字段。")
+    roles = source.get("hills_roles") if family == "mw_metad" else ["hills"]
+    if (not isinstance(roles, list) or not 1 <= len(roles) <= 8
+            or not all(isinstance(role, str) and role in files for role in roles)
+            or len(roles) != len(set(roles)) or len(roles) != len({files[role] for role in roles})
+            or (family == "mw_metad" and len(roles) < 2)):
+        raise ValidationError("HILLS 文件或多行者清单不完整。")
+    hills = []
+    for i, role in enumerate(roles):
+        staged = folder / ("HILLS" if len(roles) == 1 else f"HILLS.{i}")
+        copyfile(files[role], staged)
+        header, _ = _plumed_table(staged)
+        if not {"time", "height", "biasf"}.issubset(header):
+            raise ValidationError("HILLS 缺少时间、Gaussian 高度或偏置因子字段。")
+        hills.append(staged)
     output = folder / "fes.dat"
-    command([str(plumed), "sum_hills", "--hills", hills.name, "--outfile", output.name,
+    command([str(plumed), "sum_hills", "--hills", ",".join(file.name for file in hills), "--outfile", output.name,
              "--bin", ",".join([str(params["bins"])] * len(units)), "--mintozero"],
-            cwd=folder, required_inputs=[plumed, hills], expected_outputs=[output])
+            cwd=folder, required_inputs=[plumed, *hills], expected_outputs=[output])
     fields, rows = _plumed_table(output)
     if len(fields) < len(units) + 1 or "file.free" not in fields:
         raise ValidationError("未获得 PLUMED 的相对 FES 网格。")
-    return {"fes": output, "hills": hills}, {
+    return {"fes": output, **{file.name: file for file in hills}}, {
         "estimator": "plumed_sum_hills", "quantity": "relative_fes",
-        "source_method": source["method"], "cv_units": units, "energy_unit": "kJ/mol", "grid_rows": rows,
+        "source_method": family, "hills_files": len(hills), "cv_units": units, "energy_unit": "kJ/mol", "grid_rows": rows,
         "interpretation": "The reconstructed surface requires an independent convergence assessment.",
     }

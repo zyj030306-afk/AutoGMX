@@ -218,6 +218,7 @@ class ResearchPage(QWidget):
             "analytical_reference": "已核对解析参考",
             "requires_external_mpi": "预览 · 需要外部 MPI 构建",
             "mpi_smoke": "已用外部 MPI 完成小体系实跑",
+            "plumed_smoke": "已在 WSL 使用真实 GROMACS / PLUMED 验证",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
             "requires_mmpbsa": "预览 · 需要兼容 GROMACS 和 gmx_MMPBSA",
             "existing_backend": "复用独立轨迹分析后端",

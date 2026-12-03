@@ -14,8 +14,9 @@
     FEP λ 采样或 H-REMD → BAR / MBAR / TI → ABFE/RBFE 循环
     3 条 RBFE 边 → 三角闭合误差
     REUS → 窗口 MBAR → PMF 图表
-    TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES
-    MetaD / WT-MetaD → HILLS → FES
+    TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES → FES 图表
+    MetaD / WT-MetaD / Multiple Walkers → HILLS → FES → FES 图表
+    MSM → TPT
 
 可以导入各步骤结果清单并只执行后面的分析。WHAM / Umbrella MBAR 的「配对已有窗口」可把外部 TPR 与同一窗口的 pullx 绑定成清单。计算时检查真实 TPR 中的中心、力常数、拉伸原子组、拓扑和主要系综参数。叠加偏置或重叠不足会阻断对应估计。原始输入归属和系综可比性仍需由操作者核对。用于筛选的时间以 ps 表示。
 
@@ -59,13 +60,23 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 
 可独立从 TMD 结果提取指定时间范围的里程碑。原子 ID、拟合和测量权重来自已登记的 TMD 目标参考。Path MetaD 可绑定该结果，或导入用 END/ENDMDL 分隔的多帧参考 PDB。在确认原子映射和周期镜像后，可偏置路径进度 s，也可同时偏置偏离量 z。路径偏离量的 Gaussian σ 用 nm²。保存原生路径 PDB、COLVAR 与 HILLS。兼容的 PLUMED 内核是动态库，旧版 GROMACS 可在方法输入中显式选择。
 
+## 多行者与自由能网格
+
+使用「多行者良调元动力学」时，为所有行者配置相同的集体变量、温度、沉积参数和共享偏置读取步数。每个行者有单独的初速度种子及日志。运行结束后用 PLUMED 原生的读入记录检查共享偏置确实生效。多行者使用同一输出目录的本地文件系统共享 HILLS。各行者只交换偏置信息。中途停止后的共享 HILLS 联合续算仍待验证。
+
+「从 HILLS 重构自由能景观」可读取一维或二维、无额外墙势的受支持 MetaD 结果。多行者模式逐一纳入全部已登记 HILLS。图表任务读取已有 FES，接受新的图题、色图和分辨率，可独立导出 CSV、PNG、SVG 和 PDF。Windows 使用 WSL 内核时在方法输入填写 wsl:/绝对路径，纯绘图可直接用 Windows Python。
+
+## VAMP 与 TPT
+
+VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训练 VAMP-2 分数。时间序列须等步长且连续，跨段不会构造样本对。TPT 读取已登记的平稳 MSM，允许输入互不重叠的起点和终点状态集合，输出正向、反向承诺概率、反应概率及净通量。适用性取决于 MSM 的状态定义与时滞。TPT 汇报的每 ps 通量是该平稳模型下的概率通量。
+
 ## 尚未完成
 
 - REST/REST2 及扩展交换诊断，包括跨槽能量分布重叠和完整轨迹解复用。
-- Funnel、Binding Pose、Infrequent、Multiple Walkers、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
+- Funnel、Binding Pose、Infrequent、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
 - String Method、NEB、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
 - ABFE/RBFE 的自动原子映射、自动变换拓扑、净电荷修正计算及完整配体基准。
-- 全套高级分析，包括 NMA/QHA、VAMP、TPT、溶剂动力学、口袋与通道。原项目已有的分析入口继续独立使用。
+- 全套高级分析，包括 NMA/QHA、溶剂动力学、口袋与通道。原项目已有的分析入口继续独立使用。
 - 跨节点队列、并行窗口、逐窗口 GUI 调度与终止事件、集群提交、拖拽式 DAG、完整 CV 编辑器及科学基准验收。
 
 ## 参考
@@ -76,6 +87,7 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 - [GROMACS AWH 输出](https://manual.gromacs.org/current/onlinehelp/gmx-awh.html)
 - [PLUMED METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_m_e_t_a_d.html) · [PLUMED RMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_m_s_d.html)
 - [Boresch 标准态约束项](https://pubmed.ncbi.nlm.nih.gov/38640478/) · [PLUMED PATHMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_p_a_t_h_m_s_d.html)
+- [VAMP 原论文](https://arxiv.org/abs/1707.04659) · [TPT 原论文](https://epubs.siam.org/doi/10.1137/070699500)
 - [Shirts 与 Chodera 的 MBAR 论文](https://pmc.ncbi.nlm.nih.gov/articles/PMC2671659/)
 - [gmx_MMPBSA 参数说明](https://valdes-tresanco-ms.github.io/gmx_MMPBSA/1.7.1/input_file/)
 

@@ -118,7 +118,7 @@ def write_mdp(mdp, settings):
 
 def run_native_stage(directory, name, gmx, command, params, *, settings, gro, top, ndx,
                      checkpoint=None, plumed=None, extra_files=None, resume=True, tmpi=True,
-                     native_pull=True, mdrun_args=(), plumed_inputs=(), engine_env=None):
+                     native_pull=True, mdrun_args=(), plumed_inputs=(), engine_env=None, before_mdrun=None):
     directory.mkdir(parents=True, exist_ok=True)
     mdp = directory / f"{name}.mdp"
     tpr, processed = (directory / f"{name}.{suffix}" for suffix in ("tpr", "processed.mdp"))
@@ -149,6 +149,8 @@ def run_native_stage(directory, name, gmx, command, params, *, settings, gro, to
         required.extend((plumed, *plumed_inputs))
     files.update(extra_files or {})
     argv.extend(mdrun_args)
+    if before_mdrun is not None:
+        before_mdrun()
     command(argv, cwd=directory, required_inputs=required, checkpoint_paths=[files["checkpoint"]],
             expected_outputs=list(files.values()), env=engine_env)
     files.update({"tpr": tpr, "mdp": mdp, "effective_mdp": processed})
