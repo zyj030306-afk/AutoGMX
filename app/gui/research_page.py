@@ -1,0 +1,499 @@
+"""Desktop editor and monitor for explicitly selected advanced research jobs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from workflow.control import request_stop
+from workflow.errors import WorkflowCancelled, WorkflowError
+from workflow.research_methods import Category, DataType, METHODS
+from workflow.research_tasks import compile_plan, import_window_catalog, run_plan
+
+from .safe_inputs import StructurePathEdit
+from .workspace import PageHeader, WorkspaceTabs
+
+
+class ResearchWorker(QThread):
+    log = Signal(str)
+    outcome = Signal(str)
+
+    def __init__(self, definition, selected, root, gmx):
+        super().__init__()
+        self.definition, self.selected, self.root, self.gmx = definition, selected, root, gmx
+        self.scope = f"research-{uuid4().hex}"
+
+    def run(self):
+        try:
+            results = run_plan(self.definition, self.selected, self.root, gmx=self.gmx,
+                               emit=self.log.emit, stop_scope=self.scope)
+            self.outcome.emit("已完成所选任务。\n" + "\n".join(str(path) for path in results.values()))
+        except WorkflowCancelled:
+            self.outcome.emit("任务已安全停止。已完成的任务仍可复用。")
+        except Exception as exc:
+            self.outcome.emit(f"任务停止 · {exc}")
+
+    def request_stop(self):
+        request_stop(self.root, scope=self.scope)
+
+
+class ResearchPage(QWidget):
+    """A common parameter editor and task queue shared by all registered methods."""
+
+    def __init__(self):
+        super().__init__()
+        self.worker = None
+        self.drafts = {}
+        self.base = Path.home()
+        self.parameter_fields = {}
+        self.input_fields = {}
+        self.settings = QSettings("AutoGMX", "ResearchWorkflow")
+        layout = QVBoxLayout(self)
+        layout.addWidget(PageHeader("高级科研工作流", "配置方法、绑定已有数据并运行所选任务。"))
+        self.workspaces = WorkspaceTabs()
+        layout.addWidget(self.workspaces, 1)
+        edit = self.workspaces.add_workspace("configure", "方法与参数")
+        queue = self.workspaces.add_workspace("tasks", "任务与执行")
+        results = self.workspaces.add_workspace("log", "运行记录")
+
+        find = QHBoxLayout()
+        self.category = QComboBox()
+        self.category.addItem("全部类别")
+        for category in Category:
+            if any(category in (method.category, *method.additional_categories) for method in METHODS.values()):
+                self.category.addItem(category.value, category)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索方法或缩写")
+        self.method = QComboBox()
+        for field in (self.category, self.search, self.method):
+            find.addWidget(field)
+        edit.addLayout(find)
+        self.form = QFormLayout()
+        self.task_id = QLineEdit()
+        self.task_id.setPlaceholderText("例如 pull_1")
+        edit.addWidget(QLabel("任务 ID"))
+        edit.addWidget(self.task_id)
+        edit.addLayout(self.form)
+        self.method_summary = QLabel()
+        self.method_summary.setWordWrap(True)
+        edit.addWidget(self.method_summary)
+        actions = QHBoxLayout()
+        for label, callback in (
+            ("保存任务到工作流", self._upsert),
+            ("恢复推荐初值", lambda: self._set_fields(self._current_inputs(), {})),
+            ("载入上次参数", self._restore_parameters),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        edit.addLayout(actions)
+        edit.addStretch()
+
+        self.tasks = QTableWidget(0, 3)
+        self.tasks.setHorizontalHeaderLabels(("执行", "任务 ID", "方法"))
+        self.tasks.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tasks.cellDoubleClicked.connect(self._edit_row)
+        self.tasks.setSelectionBehavior(QTableWidget.SelectRows)
+        queue.addWidget(self.tasks)
+        controls = QHBoxLayout()
+        self.run_button = QPushButton("运行所选任务")
+        self.run_button.clicked.connect(self._run)
+        self.stop_button = QPushButton("安全停止")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.request_stop)
+        for label, callback in (
+            ("全选", lambda: self._choose_rows(True)), ("取消全选", lambda: self._choose_rows(False)),
+            ("选中当前分类", self._choose_category), ("删除任务", self._remove_row), ("导入", self._import), ("导出", self._export),
+            ("查看生效配置", self._preview),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            controls.addWidget(button)
+        queue.addLayout(controls)
+        self.gmx = QLineEdit(self.settings.value("gromacs", "gmx", type=str))
+        self.output = QLineEdit(self.settings.value("output", "", type=str))
+        run_form = QFormLayout()
+        run_form.addRow("GROMACS", self._picker(self.gmx))
+        run_form.addRow("独立任务输出目录", self._picker(self.output, directory=True))
+        queue.addLayout(run_form)
+        actions = QHBoxLayout()
+        actions.addWidget(self.run_button)
+        actions.addWidget(self.stop_button)
+        queue.addLayout(actions)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(2500)
+        results.addWidget(self.log, 1)
+        self.category.currentIndexChanged.connect(self._filter_methods)
+        self.search.textChanged.connect(self._filter_methods)
+        self.method.currentIndexChanged.connect(self._build_form)
+        self._filter_methods()
+
+    def busy(self):
+        return self.worker is not None
+
+    def _picker(self, field, *, directory=False):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(field)
+        browse = QPushButton("浏览…")
+        layout.addWidget(browse)
+
+        def pick():
+            if directory:
+                path = QFileDialog.getExistingDirectory(self, "选择目录")
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "选择文件")
+            if path:
+                field.setText(path)
+        browse.clicked.connect(pick)
+        return row
+
+    def _filter_methods(self):
+        previous = self.method.currentData()
+        self.method.blockSignals(True)
+        self.method.clear()
+        category = self.category.currentData()
+        search = self.search.text().strip().casefold()
+        for method in METHODS.values():
+            if category is not None and category not in (method.category, *method.additional_categories):
+                continue
+            if search and search not in (method.label + " " + method.id).casefold():
+                continue
+            self.method.addItem(method.label, method.id)
+        if self.method.findData(previous) >= 0:
+            self.method.setCurrentIndex(self.method.findData(previous))
+        self.method.blockSignals(False)
+        self._build_form()
+
+    def _build_form(self):
+        while self.form.rowCount():
+            self.form.removeRow(0)
+        self.input_fields.clear()
+        self.parameter_fields.clear()
+        method = METHODS.get(self.method.currentData())
+        if method is None:
+            self.method_summary.setText("没有匹配的方法。")
+            return
+        status = {
+            "native_smoke": "真实后端试运行已通过",
+            "analytical_reference": "已核对解析参考",
+            "requires_external_mpi": "预览 · 需要外部 MPI 构建，本机未完成实跑",
+            "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
+            "requires_mmpbsa": "预览 · 需要兼容 GROMACS 和 gmx_MMPBSA",
+            "existing_backend": "复用独立轨迹分析后端",
+        }.get(method.validation_status, "")
+        kind = "运行新采样" if method.samples else "处理已有数据"
+        self.method_summary.setText(f"{kind}  |  {method.backend}" + (f"  |  {status}" if status else ""))
+        for name, spec in method.inputs.items():
+            field = StructurePathEdit(spec.suffixes)
+            field.setPlaceholderText("文件路径或 @任务ID" + ("（可选）" if not spec.required else ""))
+            self.input_fields[name] = field
+            picker = self._picker(field)
+            if spec.kind is DataType.WINDOWS:
+                import_button = QPushButton("配对已有窗口…")
+                import_button.clicked.connect(lambda _checked=False, target=field: self._import_window_pairs(target))
+                picker.layout().addWidget(import_button)
+            self.form.addRow(spec.label, picker)
+        for name, spec in method.parameters.items():
+            if spec.kind is bool:
+                field = QCheckBox()
+            elif spec.kind is list:
+                field = QPlainTextEdit()
+                field.setMaximumHeight(125)
+                samples = {
+                    "windows": '[{"center_nm": 0.5, "structure": "window.gro"}]',
+                    "temperatures_K": '[300, 320, 340, 360]',
+                    "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
+                }
+                field.setPlaceholderText(samples.get(name, "[]"))
+            elif spec.choices:
+                field = QComboBox()
+                field.addItems(list(spec.choices))
+            else:
+                field = QLineEdit()
+            field.setToolTip(" · ".join(part for part in (spec.native, spec.hint) if part))
+            self.parameter_fields[name] = field
+            self.form.addRow(spec.label + (f"（{spec.unit}）" if spec.unit else ""), field)
+        self._set_fields({}, {})
+
+    def _current_inputs(self):
+        return {key: {"task": value[1:]} if value.startswith("@") else value
+                for key, field in self.input_fields.items() if (value := field.text().strip())}
+
+    def _restore_parameters(self):
+        method = self.method.currentData()
+        if method is None:
+            return
+        raw = self.settings.value(f"parameters/{method}", "", type=str)
+        if not raw:
+            self.status.setText("还没有此方法的参数历史。")
+            return
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            self.status.setText("此方法的参数历史无法读取。")
+            return
+        self._set_fields(self._current_inputs(), values)
+
+    def _set_fields(self, inputs, parameters):
+        method = METHODS.get(self.method.currentData())
+        if method is None:
+            return
+        for key, field in self.input_fields.items():
+            value = inputs.get(key, "")
+            field.setText(f"@{value['task']}" if isinstance(value, dict) else value)
+        for key, field in self.parameter_fields.items():
+            value = parameters.get(key, method.parameters[key].default)
+            if isinstance(field, QCheckBox):
+                field.setChecked(bool(value))
+            elif isinstance(field, QPlainTextEdit):
+                field.setPlainText(json.dumps(value, indent=2, ensure_ascii=False) if value is not None else "")
+            elif isinstance(field, QComboBox):
+                field.setCurrentText(str(value or ""))
+            else:
+                field.setText("" if value is None else str(value))
+
+    def _upsert(self):
+        if self.busy():
+            return
+        method = METHODS.get(self.method.currentData())
+        if method is None:
+            return
+        try:
+            values = {}
+            for key, spec in method.parameters.items():
+                field = self.parameter_fields[key]
+                if spec.kind is bool:
+                    values[key] = field.isChecked()
+                elif spec.kind is list:
+                    if field.toPlainText().strip():
+                        values[key] = json.loads(field.toPlainText())
+                elif isinstance(field, QComboBox):
+                    values[key] = field.currentText()
+                elif field.text().strip():
+                    values[key] = spec.kind(field.text().strip())
+            inputs = self._current_inputs()
+            task_id = self.task_id.text().strip()
+            edited = {"id": task_id, "method": method.id, "inputs": inputs, "parameters": values}
+            combined = {**self.drafts, task_id: edited}
+            compile_plan({"schema_version": 1, "tasks": list(combined.values())}, self.base)
+        except (ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        previous = self._selected()
+        self.drafts = combined
+        self.settings.setValue(f"parameters/{method.id}", json.dumps(values, ensure_ascii=False))
+        self._refresh_table(previous | {task_id})
+        self.status.setText(f"已保存任务 {task_id}")
+
+    def _refresh_table(self, selected):
+        self.tasks.setRowCount(len(self.drafts))
+        for row, (task_id, draft) in enumerate(self.drafts.items()):
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            check.setCheckState(Qt.Checked if task_id in selected else Qt.Unchecked)
+            self.tasks.setItem(row, 0, check)
+            for column, value in ((1, task_id), (2, METHODS[draft["method"]].label)):
+                item = QTableWidgetItem(value)
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.tasks.setItem(row, column, item)
+
+    def _selected(self):
+        return {self.tasks.item(row, 1).text() for row in range(self.tasks.rowCount())
+                if self.tasks.item(row, 0).checkState() == Qt.Checked}
+
+    def _choose_rows(self, selected):
+        if not self.busy():
+            self._refresh_table(set(self.drafts) if selected else set())
+
+    def _choose_category(self):
+        if self.busy():
+            return
+        category = self.category.currentData()
+        if category is None:
+            self._choose_rows(True)
+            return
+        selected = {task_id for task_id, draft in self.drafts.items()
+                    if category in (METHODS[draft["method"]].category, *METHODS[draft["method"]].additional_categories)}
+        self._refresh_table(self._selected() | selected)
+
+    def _edit_row(self, row, _column):
+        if self.busy() or row < 0:
+            return
+        task_id = self.tasks.item(row, 1).text()
+        draft = self.drafts[task_id]
+        self.search.clear()
+        self.category.setCurrentIndex(0)
+        self.method.setCurrentIndex(self.method.findData(draft["method"]))
+        self.task_id.setText(task_id)
+        self._set_fields(draft.get("inputs", {}), draft.get("parameters", {}))
+        self.workspaces.open_workspace("configure")
+
+    def _remove_row(self):
+        row = self.tasks.currentRow()
+        if self.busy() or row < 0:
+            return
+        task = self.tasks.item(row, 1).text()
+        if any(source == {"task": task} for draft in self.drafts.values()
+               for source in draft.get("inputs", {}).values()):
+            self.status.setText("请先移除其他任务对该结果的引用。")
+            return
+        selected = self._selected()
+        self.drafts.pop(task)
+        self._refresh_table(selected)
+
+    def _definition(self):
+        return compile_plan({"schema_version": 1, "tasks": list(self.drafts.values())}, self.base)
+
+    def _import(self):
+        if self.busy():
+            return
+        name, _ = QFileDialog.getOpenFileName(self, "导入科研工作流", "", "JSON (*.json)")
+        if not name:
+            return
+        try:
+            path = Path(name).resolve()
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            compile_plan(data, path.parent)
+        except (OSError, ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.base = path.parent
+        self.drafts = {spec["id"]: spec for spec in data["tasks"]}
+        self._refresh_table(set())
+
+    def _effective_json(self):
+        rows = [{"id": node.id, "method": node.kind, **node.params} for node in self._definition().nodes]
+        return json.dumps({"schema_version": 1, "tasks": rows}, indent=2, ensure_ascii=False) + "\n"
+
+    def _export(self):
+        try:
+            content = self._effective_json()
+            name, _ = QFileDialog.getSaveFileName(self, "导出科研工作流", "research.json", "JSON (*.json)")
+            if name:
+                Path(name).write_text(content, encoding="utf-8")
+        except (OSError, ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+
+    def _import_window_pairs(self, target):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("配对已有伞形窗口")
+        dialog.resize(780, 420)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(("窗口 TPR", "同一窗口的 pullx XVG"))
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        layout.addWidget(table)
+
+        def add_window():
+            if table.rowCount() >= 250:
+                return
+            row = table.rowCount()
+            table.insertRow(row)
+            for column, suffix in enumerate((".tpr", ".xvg")):
+                table.setCellWidget(row, column, self._picker(StructurePathEdit((suffix,))))
+        add_window()
+        add_window()
+        controls = QHBoxLayout()
+        add = QPushButton("添加窗口")
+        add.clicked.connect(add_window)
+        controls.addWidget(add)
+        remove = QPushButton("移除选中窗口")
+        remove.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 else None)
+        controls.addWidget(remove)
+        layout.addLayout(controls)
+        reviewed = QCheckBox("已核对每对文件来自同一静态谐和窗口，且各窗口使用同一体系及反应坐标")
+        layout.addWidget(reviewed)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setEnabled(False)
+        reviewed.toggled.connect(buttons.button(QDialogButtonBox.Save).setEnabled)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        fields = [tuple(table.cellWidget(row, column).findChild(QLineEdit).text().strip()
+                        for column in range(2)) for row in range(table.rowCount())]
+        if len(fields) < 2 or any(not path for row in fields for path in row):
+            self.status.setText("请为至少两个窗口填写完整的 TPR 和拉伸坐标。")
+            return
+        name, _ = QFileDialog.getSaveFileName(self, "保存窗口结果清单", "windows.json", "JSON (*.json)")
+        if name:
+            try:
+                manifest = import_window_catalog(Path(name), [tuple(Path(path) for path in row) for row in fields])
+                target.setText(str(manifest))
+            except (OSError, ValueError, WorkflowError) as exc:
+                self.status.setText(str(exc))
+
+    def _preview(self):
+        try:
+            content = self._effective_json()
+        except (ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("生效工作流")
+        dialog.resize(680, 500)
+        layout = QVBoxLayout(dialog)
+        preview = QPlainTextEdit()
+        preview.setPlainText(content)
+        preview.setReadOnly(True)
+        layout.addWidget(preview)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec()
+
+    def _run(self):
+        if self.busy():
+            return
+        try:
+            definition = self._definition()
+            selected = self._selected()
+            if not selected or not self.output.text().strip():
+                raise ValueError("请勾选要运行的任务，并选择输出目录。")
+            root = Path(self.output.text().strip()).expanduser().resolve()
+        except (OSError, ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.settings.setValue("output", str(root))
+        self.settings.setValue("gromacs", self.gmx.text().strip() or "gmx")
+        self.log.clear()
+        self.status.setText("正在验证并执行所选任务。")
+        self.workspaces.open_workspace("log")
+        self.worker = ResearchWorker(definition, selected, root, self.gmx.text().strip() or "gmx")
+        self.worker.log.connect(self.log.appendPlainText)
+        self.worker.outcome.connect(self.status.setText)
+        self.worker.finished.connect(self._finished)
+        self.run_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.worker.start()
+
+    def request_stop(self):
+        if self.worker is not None:
+            try:
+                self.worker.request_stop()
+                self.stop_button.setEnabled(False)
+                self.status.setText("已请求安全停止，等待后端退出。")
+            except OSError as exc:
+                self.status.setText(str(exc))
+
+    def _finished(self):
+        self.worker.deleteLater()
+        self.worker = None
+        self.run_button.setEnabled(True)
+        self.stop_button.setEnabled(False)

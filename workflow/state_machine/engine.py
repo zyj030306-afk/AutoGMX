@@ -5,7 +5,7 @@ from __future__ import annotations
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping
 
 from ..errors import WorkflowCancelled
 from .artifacts import ArtifactManifest
@@ -80,10 +80,12 @@ class WorkflowEngine:
                 )
         return stale
 
-    def refresh_ready(self) -> list[str]:
+    def refresh_ready(self, selected: Collection[str] | None = None) -> list[str]:
         state = self.store.read_state()
         ready: list[str] = []
         for node_id in self.definition.topological_order():
+            if selected is not None and node_id not in selected:
+                continue
             node = self.definition.node(node_id)
             record = state["nodes"][node_id]
             status = NodeStatus(record["status"])
@@ -107,8 +109,8 @@ class WorkflowEngine:
             return value
         return ExecutionResult(outputs=tuple(Path(path) for path in value))
 
-    def run_node(self, node_id: str) -> ExecutionResult:
-        self.refresh_ready()
+    def run_node(self, node_id: str, *, refresh_all: bool = True) -> ExecutionResult:
+        self.refresh_ready(None if refresh_all else (node_id,))
         node = self.definition.node(node_id)
         state = self.store.read_state()
         status = NodeStatus(state["nodes"][node_id]["status"])

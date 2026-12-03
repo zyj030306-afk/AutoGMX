@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from .install_wizard import InstallWizard
 from .safe_inputs import StructurePathEdit, WheelSafeComboBox, WheelSafeDoubleSpinBox, WheelSafeSpinBox
 from .docking_page import DockingPage
+from .research_page import ResearchPage
 from .workspace import (
     ActionGrid, PageHeader, StepState, WorkflowNavigation, WorkspaceNavigation, WorkspaceTabs, scrollable,
 )
@@ -16685,6 +16686,8 @@ class MainWindow(QMainWindow):
             tabs.addTab(self.prepared_md_page, "继续已准备的 MD")
         self.docking_page = DockingPage()
         self._docking_tab_index = tabs.addTab(self.docking_page, "分子对接")
+        self.research_page = ResearchPage()
+        self._research_tab_index = tabs.addTab(self.research_page, "高级科研工作流")
         self._configure_workspace_shell(home, open_project=open_project)
         self.statusBar().setSizeGripEnabled(True)
         self.statusBar().setToolTip("拖动右下角可以调整整个 AutoGMX 窗口大小")
@@ -16703,6 +16706,7 @@ class MainWindow(QMainWindow):
         sidebar.add_group("建模与模拟")
         sidebar.add_entry(tabs.indexOf(self.project_page), "MD 模拟")
         sidebar.add_entry(self._docking_tab_index, "分子对接")
+        sidebar.add_entry(self._research_tab_index, "高级科研工作流")
         sidebar.add_group("分析与可视化")
         sidebar.add_entry(self._analysis_tab_index, "轨迹分析")
         sidebar.add_entry(self._analysis_navigation["comparison"], "批量与比较")
@@ -16826,6 +16830,7 @@ class MainWindow(QMainWindow):
             "VMD 准备": lambda: self._show_analysis_workspace("vmd"),
             "分析环境": lambda: self._show_analysis_workspace("environment"),
             "分子对接": self._show_docking_monitor,
+            "高级科研工作流": lambda: tabs.setCurrentWidget(self.research_page),
             "已准备的 MD": lambda: tabs.setCurrentWidget(self.prepared_md_page),
             "续跑项目": lambda: tabs.setCurrentIndex(0),
             "控制台": lambda: tabs.setCurrentWidget(self.console_page),
@@ -16871,6 +16876,7 @@ class MainWindow(QMainWindow):
                 "VMD 准备": is_vmd,
                 "分析环境": is_environment,
                 "分子对接": self.docking_page.busy(),
+                "高级科研工作流": self.research_page.busy(),
                 "已准备的 MD": self.prepared_md_page is not None and self.prepared_md_page.busy(),
                 "续跑项目": bool(resume and resume.state() != QProcess.NotRunning),
                 "控制台": self.console_page.has_active_work(),
@@ -16987,6 +16993,12 @@ class MainWindow(QMainWindow):
             self._window_settings.setValue("ui/v18_main_workspace", title)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        research = getattr(self, "research_page", None)
+        if research is not None and research.busy():
+            event.ignore()
+            self.main_tabs.setCurrentWidget(research)
+            self.statusBar().showMessage("高级任务仍在运行，请安全停止或等待完成。")
+            return
         docking = getattr(self, "docking_page", None)
         if docking is not None and docking.checking_environment():
             event.ignore()

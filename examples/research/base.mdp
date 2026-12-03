@@ -1,0 +1,15 @@
+integrator = sd
+dt = 0.002
+coulombtype = Cut-off
+vdwtype = Cut-off
+rlist = 1.0
+rcoulomb = 1.0
+rvdw = 1.0
+tc-grps = System
+tau-t = 1.0
+ref-t = 300
+gen-vel = yes
+gen-temp = 300
+gen-seed = 456
+ld-seed = 781
+nstenergy = 10

@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "smd",
+      "method": "smd",
+      "inputs": {
+        "topology": "system.top",
+        "index": "index.ndx",
+        "mdp": "base.mdp",
+        "structure": "system.gro"
+      },
+      "parameters": {
+        "reference_group": "A",
+        "mobile_group": "B",
+        "force_constant": 300,
+        "stride": 10,
+        "rate_nm_ps": 0.01,
+        "steps": 500
+      }
+    },
+    {
+      "id": "us",
+      "method": "umbrella",
+      "inputs": {
+        "topology": "system.top",
+        "index": "index.ndx",
+        "mdp": "base.mdp",
+        "path": {
+          "task": "smd"
+        }
+      },
+      "parameters": {
+        "reference_group": "A",
+        "mobile_group": "B",
+        "force_constant": 300,
+        "stride": 10,
+        "steps": 2000,
+        "equilibration_steps": 100,
+        "windows": [
+          {
+            "center_nm": 0.48,
+            "structure": "system.gro",
+            "force_constant": 150
+          },
+          {
+            "center_nm": 0.53,
+            "steps": 2200
+          }
+        ]
+      }
+    },
+    {
+      "id": "wham",
+      "method": "wham",
+      "inputs": {
+        "windows": {
+          "task": "us"
+        }
+      },
+      "parameters": {
+        "temperature_K": 300,
+        "bins": 20
+      }
+    },
+    {
+      "id": "plot",
+      "method": "pmf_plot",
+      "inputs": {
+        "pmf": {
+          "task": "wham"
+        }
+      }
+    }
+  ]
+}

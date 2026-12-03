@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from pathlib import Path
@@ -87,13 +88,28 @@ def write_mmpbsa_input(config: Mapping[str, Any], path: Path) -> None:
     fe = config.get("free_energy", {})
     method = str(fe.get("method", "MMGBSA")).upper()
     lines = ["&general", "  sys_name=\"AutoGMX complex\",", "  verbose=1,", "/"]
-    salt = target_ionic_strength_molar(config)
+    salt = float(fe["salt_molar"]) if "salt_molar" in fe else target_ionic_strength_molar(config)
+    dielectric = {key: float(fe[key]) for key in ("internal_dielectric", "external_dielectric") if key in fe}
+    if not math.isfinite(salt) or salt < 0 or any(not math.isfinite(val) or val < 1 for val in dielectric.values()):
+        raise ValidationError("Ionic strength and dielectric constants must be finite and physically valid")
     if method == "MMGBSA":
-        lines.extend(["&gb", "  igb=5,", f"  saltcon={salt:g},", "/"])
+        model = fe.get("gb_model", 5)
+        if model not in (1, 2, 5, 7, 8):
+            raise ValidationError("Unsupported generalized Born model")
+        lines.extend(["&gb", f"  igb={model},", f"  saltcon={salt:g},"])
+        if "gb_model" in fe:
+            # Model-specific Amber radii. Leave existing callers' defaults intact.
+            radii = {1: 2, 2: 3, 5: 3, 7: 1, 8: 4}
+            lines.insert(2, f"  PBRadii={radii[model]},")
+        fields = ("intdiel", "extdiel")
     elif method == "MMPBSA":
-        lines.extend(["&pb", f"  istrng={salt:g},", "/"])
+        lines.extend(["&pb", f"  istrng={salt:g},"])
+        fields = ("indi", "exdi")
     else:
         raise ValidationError("free_energy.method must be MMGBSA or MMPBSA")
+    lines.extend(f"  {field}={dielectric[key]:g}," for field, key in
+                 zip(fields, ("internal_dielectric", "external_dielectric")) if key in dielectric)
+    lines.append("/")
     if fe.get("residue_decomposition", True):
         lines.extend(["&decomp", "  idecomp=2,", "  dec_verbose=1,", "/"])
     if fe.get("entropy", False):

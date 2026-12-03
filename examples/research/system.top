@@ -1,0 +1,15 @@
+[ defaults ]
+1 2 no 1.0 1.0
+[ atomtypes ]
+X 20.0 0.0 A 0.3 0.0
+[ moleculetype ]
+DIM 1
+[ atoms ]
+1 X 1 DIM A1 1 0 20
+2 X 1 DIM A2 2 0 20
+[ bonds ]
+1 2 1 0.5 100
+[ system ]
+Harmonic dimer
+[ molecules ]
+DIM 1

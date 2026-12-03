@@ -1,0 +1,404 @@
+"""Method contracts for explicitly selected research jobs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from math import isfinite
+from types import MappingProxyType
+from typing import Mapping
+
+from .errors import ValidationError
+
+
+class Category(str, Enum):
+    PREPARATION = "体系准备 · System Preparation"
+    SIMULATION = "分子动力学模拟 · MD Simulation"
+    PATH = "构象转变与路径 · Transition Path"
+    FREE_ENERGY = "自由能 · Free Energy"
+    TRAJECTORY = "轨迹与结构 · Trajectory Analysis"
+    STATISTICS = "统计与动力学 · Statistical and Kinetic Analysis"
+    REPORT = "结果可视化 · Visualization and Reporting"
+
+
+class Execution(str, Enum):
+    SAMPLING = "enhanced_sampling"
+    ESTIMATION = "free_energy_estimation"
+    TRAJECTORY = "trajectory_analysis"
+    KINETICS = "kinetic_analysis"
+    VISUALIZATION = "visualization"
+
+
+class DataType(str, Enum):
+    STRUCTURE = "molecular_structure"
+    TOPOLOGY = "molecular_topology"
+    INDEX = "index_groups"
+    MDP = "gromacs_parameter_file"
+    SMD = "nonequilibrium_pull_path"
+    WINDOWS = "equilibrium_umbrella_windows"
+    PMF = "wham_pmf"
+    REPORT = "pmf_visualization"
+    RUN_INPUT = "gromacs_run_input"
+    TRAJECTORY = "md_trajectory"
+    DESCRIPTIVE = "descriptive_trajectory_metric"
+    ENDPOINT = "endpoint_free_energy_estimate"
+    EXECUTABLE = "local_executable"
+    REPLICA_EXCHANGE = "temperature_replica_exchange"
+    BIASED = "plumed_biased_sampling"
+    TARGET = "target_conformation"
+    FES = "metadynamics_fes"
+    AWH_RUN = "gromacs_awh_sampling"
+    REDUCED_ENERGIES = "alchemical_reduced_energy_matrix"
+    LAMBDA_DERIVATIVES = "alchemical_lambda_derivatives"
+    ALCHEMICAL_ESTIMATE = "alchemical_leg_estimate"
+    LAMBDA_SAMPLING = "scalar_lambda_sampling"
+    KINETIC_FEATURES = "time_ordered_features"
+    STATE_ASSIGNMENTS = "time_ordered_state_assignments"
+    KINETIC_MODEL = "kinetic_model"
+
+
+@dataclass(frozen=True)
+class Parameter:
+    label: str
+    kind: type
+    unit: str = ""
+    default: object = None
+    minimum: float | None = None
+    maximum: float | None = None
+    native: str = ""
+    choices: tuple[str, ...] = ()
+    hint: str = ""
+
+    def validate(self, name: str, value: object) -> object:
+        valid_type = type(value) in (int, float) if self.kind is float else type(value) is self.kind
+        if not valid_type:
+            raise ValidationError(f"{name} 必须是 {self.kind.__name__}。")
+        if self.kind in (int, float):
+            try:
+                valid_range = isfinite(value) and (self.minimum is None or value >= self.minimum) and (
+                    self.maximum is None or value <= self.maximum
+                )
+            except OverflowError:
+                valid_range = False
+            if not valid_range:
+                raise ValidationError(f"{name} 超出允许范围 [{self.minimum}, {self.maximum}] {self.unit}。")
+        if self.kind is str:
+            value = value.strip()
+            if not value or (self.choices and value not in self.choices):
+                raise ValidationError(f"{name} 要求非空有效值。允许选项 {self.choices or '见参数说明'}。")
+        return value
+
+
+@dataclass(frozen=True)
+class Input:
+    label: str
+    kind: DataType
+    suffixes: tuple[str, ...]
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class Method:
+    id: str
+    label: str
+    category: Category
+    execution: Execution
+    backend: str
+    commands: tuple[str, ...]
+    inputs: Mapping[str, Input]
+    parameters: Mapping[str, Parameter]
+    output: DataType
+    additional_categories: tuple[Category, ...] = ()
+    endpoint: bool = False
+    checkpoint_resume: bool = False
+    validation_status: str = "conditional"
+
+    @property
+    def samples(self) -> bool:
+        return self.execution is Execution.SAMPLING
+
+    def normalize(self, values: Mapping[str, object]) -> dict[str, object]:
+        unknown = values.keys() - self.parameters.keys()
+        if unknown:
+            raise ValidationError(f"{self.id} 未支持的参数 {', '.join(sorted(unknown))}。")
+        result = {}
+        for key, spec in self.parameters.items():
+            value = values.get(key, spec.default)
+            if value is None and spec.default is None:
+                raise ValidationError(f"{self.id} 缺少参数 {key}（{spec.label}）。")
+            result[key] = spec.validate(key, value)
+        return result
+
+
+_PULL_INPUTS = {
+    "topology": Input("体系拓扑", DataType.TOPOLOGY, (".top",)),
+    "index": Input("原子组索引", DataType.INDEX, (".ndx",)),
+    "mdp": Input("基础模拟参数", DataType.MDP, (".mdp",)),
+}
+_DYNAMICS = {
+    "steps": Parameter("采样步数", int, "step", minimum=1, maximum=2**31-1, native="nsteps"),
+    "stride": Parameter("输出间隔", int, "step", default=10, minimum=1, maximum=2**31-1,
+                        native="nstxout-compressed"),
+    "threads": Parameter("OpenMP 线程", int, default=1, minimum=1, maximum=128, native="mdrun -ntomp"),
+    "checkpoint_minutes": Parameter("保存检查点间隔", float, "min", default=5.0, minimum=0.01,
+                                    native="mdrun -cpt"),
+    "gpu": Parameter("GPU 非键合计算", bool, default=False, native="mdrun -nb"),
+}
+_COORDINATE_STRUCTURE = Input("起始坐标", DataType.STRUCTURE, (".gro", ".pdb"))
+_LOCAL_EXECUTABLES = ("", ".exe", ".bat", ".cmd", ".sh", ".py")
+_SEED = Parameter("随机种子", int, default=1729, minimum=1, maximum=2**31-1,
+                  native="gen-seed, mdrun -reseed")
+_PULL_PARAMETERS = {
+    **_DYNAMICS,
+    "reference_group": Parameter("参考原子组", str, native="pull-group1-name"),
+    "mobile_group": Parameter("移动原子组", str, native="pull-group2-name"),
+    "force_constant": Parameter("谐和力常数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-9, native="pull-coord1-k"),
+    "reference_pbcatom": Parameter("参考组 PBC 锚点，0 为自动", int, default=0, minimum=0,
+                                   native="pull-group1-pbcatom"),
+    "mobile_pbcatom": Parameter("移动组 PBC 锚点，0 为自动", int, default=0, minimum=0,
+                                native="pull-group2-pbcatom"),
+}
+
+
+_TRAJECTORY = {
+    "tpr": Input("轨迹对应的 GROMACS TPR", DataType.RUN_INPUT, (".tpr",)),
+    "trajectory": Input("已有 MD 轨迹", DataType.TRAJECTORY, (".xtc", ".trr", ".tng")),
+    "index": Input("原子组索引", DataType.INDEX, (".ndx",), required=False),
+    "coordinates": Input("同映射结构", DataType.STRUCTURE, (".gro", ".pdb"), required=False),
+}
+_ANALYSIS_TIME = {
+    "begin_ps": Parameter("分析起点", float, "ps", default=0.0, minimum=0),
+    "end_ps": Parameter("分析终点", float, "ps", default=1e20, minimum=0, hint="默认分析到末帧。"),
+}
+_ANALYSIS_PARAMETERS = {
+    **_ANALYSIS_TIME,
+    "system_type": Parameter("体系类型", str, default="protein-ligand",
+                             choices=("protein-ligand", "protein", "protein-protein")),
+    "trajectory_semantics": Parameter("来源轨迹统计性质", str, default="unknown",
+                                      choices=("unknown", "unbiased", "biased_or_driven"),
+                                      hint="只计算输入构象的描述统计。"),
+}
+_ENDPOINT_INPUTS = {
+    "tpr": _TRAJECTORY["tpr"], "trajectory": _TRAJECTORY["trajectory"], "index": _PULL_INPUTS["index"],
+    "topology": _PULL_INPUTS["topology"],
+    "executable": Input("gmx_MMPBSA 可执行文件（可按环境检测）", DataType.EXECUTABLE,
+                        ("", ".exe", ".bat", ".cmd", ".sh", ".py"), required=False),
+}
+_ENDPOINT_PARAMETERS = {
+    **_ANALYSIS_TIME,
+    "system_group": Parameter("全体系组", str, default="System"),
+    "receptor_group": Parameter("受体组", str, default="Receptor"),
+    "ligand_group": Parameter("配体组", str, default="Ligand"),
+    "stride_ps": Parameter("分析抽帧间隔", float, "ps", default=100.0, minimum=1e-6, native="trjconv -dt"),
+    "salt_molar": Parameter("离子强度", float, "mol/L", default=0.15, minimum=0, maximum=20,
+                            native="saltcon / istrng"),
+    "internal_dielectric": Parameter("内部介电常数", float, default=1.0, minimum=1, native="intdiel / indi"),
+    "external_dielectric": Parameter("外部介电常数", float, default=78.5, minimum=1, native="extdiel / exdi"),
+    "residue_decomposition": Parameter("按残基分解", bool, default=False, native="idecomp"),
+    "normal_mode_entropy": Parameter("正则模熵修正", bool, default=False, native="nmode"),
+    "equilibrium_ensemble_reviewed": Parameter("已核对平衡系综与周期边界", bool, default=False),
+}
+
+
+_PLUMED_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE}
+_COLVAR_STRIDE = Parameter("COLVAR 输出间隔", int, "step", default=10, minimum=1, maximum=2**31-1,
+                           native="PRINT STRIDE")
+_METAD_PARAMETERS = {
+    **_DYNAMICS,
+    "cvs": Parameter("CV 定义（含 Gaussian σ 与可选墙势）", list,
+                     native="DISTANCE, COM, ANGLE, TORSION",
+                     hint='[{"kind":"distance","atoms":[1,2],"sigma":0.05}]；角度单位 rad，距离单位 nm。'),
+    "height_kj_mol": Parameter("Gaussian 高度", float, "kJ/mol", minimum=1e-9, native="METAD HEIGHT"),
+    "pace": Parameter("Gaussian 沉积间隔", int, "step", minimum=1, maximum=2**31-1, native="METAD PACE"),
+    "colvar_stride": _COLVAR_STRIDE,
+}
+
+
+_TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
+_STRIDE = Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=10**8,
+                    hint="可依据自相关时间增大抽帧间隔。")
+_OVERLAP = Parameter("最小双向状态重叠", float, default=0.01, minimum=1e-9, maximum=0.5)
+_ALCHEMICAL_TIME = {
+    **_ANALYSIS_TIME,
+    "stride_frames": _STRIDE,
+    "ensemble_reviewed": Parameter("已核对每个 λ 的平衡样本与输入单位", bool, default=False),
+}
+_LAMBDA_SAMPLING_INPUT = Input("已登记 FEP 采样结果", DataType.LAMBDA_SAMPLING, (".json",), required=False)
+_MATRIX = {"matrix": Input("各状态约化能矩阵（CSV，kT）", DataType.REDUCED_ENERGIES, (".csv",), required=False),
+           "sampling": _LAMBDA_SAMPLING_INPUT}
+_REWEIGHT = {**_ALCHEMICAL_TIME, "temperature_K": _TEMPERATURE, "min_overlap": _OVERLAP}
+
+
+_KINETIC_PARAMETERS = {
+    "time_semantics": Parameter("输入轨迹的时间性质", str, default="unknown",
+                                choices=("unknown", "unbiased_continuous", "replica_exchange",
+                                         "biased_or_driven", "unordered")),
+    "stationarity_reviewed": Parameter("已核对同一系综、平衡片段与轨迹时间顺序", bool, default=False),
+    "frame_interval_ps": Parameter("帧间隔", float, "ps", minimum=1e-9),
+    "lag_frames": Parameter("模型时滞", int, "frame", minimum=1, maximum=10**8),
+}
+
+
+METHODS = MappingProxyType({method.id: method for method in (
+    Method("tica", "时滞独立成分分析 · tICA", Category.STATISTICS, Execution.KINETICS, "SciPy", (),
+           {"features": Input("按轨迹分段的特征时间序列（CSV）", DataType.KINETIC_FEATURES, (".csv",))},
+           {**_KINETIC_PARAMETERS,
+            "components": Parameter("保留成分数", int, default=2, minimum=1, maximum=128),
+            "rank_rtol": Parameter("协方差相对截断阈值", float, default=1e-8, minimum=1e-15, maximum=0.1)},
+           DataType.KINETIC_MODEL, validation_status="analytical_reference"),
+    Method("msm", "马尔科夫状态模型 · MSM", Category.STATISTICS, Execution.KINETICS, "SciPy", (),
+           {"assignments": Input("按轨迹分段的状态标签（CSV）", DataType.STATE_ASSIGNMENTS, (".csv",))},
+           {**_KINETIC_PARAMETERS,
+            "mfpt_target_state": Parameter("首次通过时间目标状态（-1 关闭）", int, default=-1, minimum=-1,
+                                           maximum=10**7)},
+           DataType.KINETIC_MODEL, validation_status="analytical_reference"),
+    Method("rmsd", "均方根偏差 · RMSD", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "AutoGMX / GROMACS", ("rms",), _TRAJECTORY,
+           {**_ANALYSIS_PARAMETERS,
+            "reference_mode": Parameter("对齐参考", str, default="first_analyzed_frame",
+                                        choices=("first_analyzed_frame", "tpr"))}, DataType.DESCRIPTIVE, validation_status="existing_backend"),
+    Method("rmsf", "均方根波动 · RMSF", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "AutoGMX / GROMACS", ("rmsf",), _TRAJECTORY, _ANALYSIS_PARAMETERS, DataType.DESCRIPTIVE, validation_status="existing_backend"),
+    Method("pca", "主成分分析 · PCA", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "AutoGMX / GROMACS", ("covar", "anaeig"), _TRAJECTORY,
+           {**_ANALYSIS_PARAMETERS,
+            "max_frames": Parameter("协方差分析最多抽取帧数", int, default=5000, minimum=10, maximum=1000000),
+            "mass_weighted": Parameter("质量加权协方差", bool, default=False, native="covar -mwa")},
+           DataType.DESCRIPTIVE, (Category.STATISTICS,), validation_status="existing_backend"),
+    Method("mmpbsa", "MM/PBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
+           ("trjconv",), _ENDPOINT_INPUTS, _ENDPOINT_PARAMETERS, DataType.ENDPOINT, endpoint=True, validation_status="requires_mmpbsa"),
+    Method("mmgbsa", "MM/GBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
+           ("trjconv",), _ENDPOINT_INPUTS,
+           {**_ENDPOINT_PARAMETERS,
+            "gb_model": Parameter("GB 模型编号", str, default="5", choices=("1", "2", "5", "7", "8"),
+                                  native="igb")}, DataType.ENDPOINT, endpoint=True, validation_status="requires_mmpbsa"),
+    Method("metad", "标准元动力学 · MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS, _METAD_PARAMETERS,
+           DataType.BIASED, validation_status="requires_plumed"),
+    Method("wt_metad", "良调元动力学 · WT-MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS,
+           {**_METAD_PARAMETERS,
+            "temperature_K": Parameter("恒温温度", float, "K", minimum=1, maximum=5000, native="METAD TEMP"),
+            "bias_factor": Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR")},
+           DataType.BIASED, validation_status="requires_plumed"),
+    Method("metad_fes", "从 HILLS 重构自由能景观 · MetaD FES", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "PLUMED sum_hills", (),
+           {"sampling": Input("已有 MetaD 结果清单", DataType.BIASED, (".json",)),
+            "plumed": Input("本机 PLUMED 命令行程序", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
+           {"bins": Parameter("每个方向的网格分箱数", int, default=100, minimum=2, maximum=500)},
+           DataType.FES, validation_status="requires_plumed"),
+    Method("tmd", "目标导向分子动力学 · TMD", Category.PATH, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"),
+           {**_PLUMED_INPUTS, "target": Input("同原子映射目标构象", DataType.TARGET, (".gro", ".pdb"))},
+           {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE,
+            "align_group": Parameter("RMSD 对齐 NDX 组", str, native="RMSD REFERENCE occupancy"),
+            "measure_group": Parameter("RMSD 测量 NDX 组", str, native="RMSD REFERENCE B-factor"),
+            "initial_rmsd_nm": Parameter("起始 RMSD 偏置中心", float, "nm", minimum=1e-9, native="AT0"),
+            "target_rmsd_nm": Parameter("终点 RMSD 偏置中心", float, "nm", default=0.0, minimum=0, native="AT1"),
+            "force_constant": _PULL_PARAMETERS["force_constant"],
+            "target_mapping_reviewed": Parameter("已核对原子映射和 PBC 拼合", bool, default=False)},
+           DataType.BIASED, (Category.SIMULATION,), validation_status="requires_plumed"),
+    Method("t_remd", "温度副本交换 · T-REMD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / external MPI", ("grompp", "mdrun"),
+           {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
+            "mpi_launcher": Input("MPI 启动程序 mpirun", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
+           {**_DYNAMICS, "seed": _SEED,
+            "ladder": Parameter("温度阶梯", str, default="geometric", choices=("geometric", "linear", "manual")),
+            "replicas": Parameter("线性或几何阶梯副本数", int, default=4, minimum=2, maximum=128),
+            "low_K": Parameter("最低温度", float, "K", default=300.0, minimum=1, maximum=5000),
+            "high_K": Parameter("最高温度", float, "K", default=360.0, minimum=1, maximum=5000),
+            "target_K": Parameter("目标分析温度", float, "K", default=300.0, minimum=1, maximum=5000),
+            "temperatures_K": Parameter("手动温度序列", list, "K", default=[]),
+            "mpi_ranks": Parameter("MPI rank 总数", int, default=4, minimum=2, maximum=32768, native="mpirun -np"),
+            "exchange_steps": Parameter("交换尝试间隔", int, "step", default=1000, minimum=1, maximum=2**31-1,
+                                        native="mdrun -replex")},
+           DataType.REPLICA_EXCHANGE, checkpoint_resume=True, validation_status="requires_external_mpi"),
+    Method("smd", "导向分子动力学 · SMD", Category.PATH, Execution.SAMPLING, "GROMACS",
+           ("grompp", "mdrun"),
+           {**_PULL_INPUTS, "structure": Input("起始坐标", DataType.STRUCTURE, (".gro", ".pdb"))},
+           {**_PULL_PARAMETERS,
+            "offset_nm": Parameter("相对于起始距离的偏移", float, "nm", default=0.0, native="pull-coord1-init"),
+            "rate_nm_ps": Parameter("拉伸速率", float, "nm/ps", native="pull-coord1-rate")},
+           DataType.SMD, (Category.SIMULATION,), checkpoint_resume=True, validation_status="native_smoke"),
+    Method("umbrella", "静态距离伞形采样 · Umbrella Sampling", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS", ("grompp", "mdrun"),
+           {**_PULL_INPUTS, "path": Input("已登记 SMD 路径", DataType.SMD, (".json",), required=False)},
+           {**_PULL_PARAMETERS,
+            "windows": Parameter("窗口列表（显式结构或从 SMD 提取）", list,
+                                 native="pull-coord1-init, pull-coord1-k, grompp -c"),
+            "seed": Parameter("窗口独立随机种子的根种子", int, default=1729, minimum=1, maximum=2**31-1,
+                              native="gen-seed, ld-seed"),
+            "equilibration_steps": Parameter("每窗口平衡步数", int, "step", default=0, minimum=0,
+                                            maximum=2**31-1, native="nsteps"),
+            "selection_tolerance_nm": Parameter("路径取帧距离容差", float, "nm", default=0.05, minimum=1e-9,
+                                                native="trjconv -dump")},
+           DataType.WINDOWS, checkpoint_resume=True, validation_status="native_smoke"),
+    Method("awh", "加速权重直方图 · AWH 距离采样", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS", ("grompp", "mdrun"),
+           {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
+           {**_PULL_PARAMETERS, "seed": _SEED,
+            "range_min_nm": Parameter("采样距离下界", float, "nm", minimum=0, native="awh1-dim1-start"),
+            "range_max_nm": Parameter("采样距离上界", float, "nm", minimum=1e-9, native="awh1-dim1-end"),
+            "diffusion_nm2_ps": Parameter("初始扩散估计", float, "nm²/ps", minimum=1e-12,
+                                         native="awh1-dim1-diffusion"),
+            "initial_error_kj_mol": Parameter("初始 PMF 误差估计", float, "kJ/mol", default=10.0,
+                                             minimum=1e-9, native="awh1-error-init"),
+            "sample_stride": Parameter("AWH 采样间隔", int, "step", default=10, minimum=1,
+                                       native="awh-nstsample"),
+            "samples_per_update": Parameter("每次偏置更新的采样数", int, default=10, minimum=1,
+                                            native="awh-nsamples-update"),
+            "bias_output_stride": Parameter("偏置输出间隔", int, "step", default=1000, minimum=1,
+                                            native="awh-nstout")},
+           DataType.AWH_RUN, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="native_smoke"),
+    Method("awh_pmf", "提取 AWH 自由能 · AWH PMF", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "GROMACS", ("awh",), {"sampling": Input("AWH 采样结果清单", DataType.AWH_RUN, (".json",))},
+           {**_ANALYSIS_TIME, "skip": Parameter("每次曲线提取之间跳过的记录数", int, default=0,
+                                               minimum=0, native="awh -skip")},
+           DataType.PMF, validation_status="native_smoke"),
+    Method("umbrella_mbar", "一维伞形 PMF · MBAR", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "SciPy / GROMACS", ("dump",),
+           {"windows": Input("窗口 TPR/拉伸坐标清单", DataType.WINDOWS, (".json",))},
+           {**_ANALYSIS_TIME, "temperature_K": _TEMPERATURE, "min_overlap": _OVERLAP,
+            "stride_frames": _STRIDE,
+            "bins": Parameter("直方图分箱", int, default=30, minimum=2, maximum=10000)},
+           DataType.PMF, validation_status="analytical_reference"),
+    Method("fep_sampling", "标量炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS", ("grompp", "mdrun"), {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
+           {**_DYNAMICS, "temperature_K": _TEMPERATURE, "seed": _SEED,
+            "allow_zero_transform": Parameter("明确允许完全相同的端点", bool, default=False)},
+           DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True,
+           validation_status="native_smoke"),
+    Method("bar", "双态 Bennett 接受率 · BAR", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "SciPy", (), _MATRIX, _REWEIGHT, DataType.ALCHEMICAL_ESTIMATE,
+           validation_status="analytical_reference"),
+    Method("mbar", "多态 Bennett 接受率 · MBAR", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "SciPy", (), _MATRIX,
+           {**_REWEIGHT, "states": Parameter("炼金状态数", int, minimum=2, maximum=250)},
+           DataType.ALCHEMICAL_ESTIMATE, validation_status="analytical_reference"),
+    Method("ti", "标量路径热力学积分 · TI", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "NumPy", (), {"derivatives": Input("λ 导数序列（CSV，kJ/mol）", DataType.LAMBDA_DERIVATIVES,
+                                             (".csv",), required=False), "sampling": _LAMBDA_SAMPLING_INPUT},
+           {**_ALCHEMICAL_TIME, "blocks": Parameter("每状态统计块数", int, default=5, minimum=2, maximum=1000)},
+           DataType.ALCHEMICAL_ESTIMATE, validation_status="analytical_reference"),
+    Method("wham", "一维伞形 PMF · GROMACS WHAM", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "GROMACS", ("dump", "wham"),
+           {"windows": Input("窗口 TPR/拉伸坐标清单", DataType.WINDOWS, (".json",))},
+           {"temperature_K": Parameter("所有窗口的共同参考温度", float, "K", minimum=1e-6, native="-temp"),
+            "begin_ps": Parameter("分析起点", float, "ps", default=0.0, minimum=0, native="-b"),
+            "end_ps": Parameter("分析终点", float, "ps", default=1e20, minimum=0, native="-e"),
+            "bins": Parameter("直方图分箱", int, default=100, minimum=2, maximum=10000, native="-bins"),
+            "bootstrap": Parameter("直方图 Bootstrap 重复数", int, default=0, minimum=0,
+                                   maximum=10000, native="-nBootstrap"),
+            "seed": Parameter("Bootstrap 随机种子", int, default=1729, minimum=1, maximum=2**31-1,
+                              native="-bs-seed"),
+            "autocorrelation": Parameter("估计窗口自相关并加权", bool, default=False, native="-ac"),
+            "min_overlap": Parameter("相邻窗口归一化重叠下限", float, default=0.01, minimum=1e-9, maximum=1.0)},
+           DataType.PMF, validation_status="native_smoke"),
+    Method("pmf_plot", "PMF 图表 · PMF Plot", Category.REPORT, Execution.VISUALIZATION,
+           "Matplotlib", (),
+           {"pmf": Input("带重构来源的 PMF 结果", DataType.PMF, (".json",))},
+           {"title": Parameter("图题", str, default="Potential of mean force"),
+            "color": Parameter("曲线颜色", str, default="#175a77"),
+            "dpi": Parameter("PNG 分辨率", int, "dpi", default=200, minimum=72, maximum=600)},
+           DataType.REPORT, validation_status="native_smoke"),
+)})

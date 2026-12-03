@@ -2,6 +2,10 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## v0.6.38 · 高级科研工作流预览
+
+[发布说明](v0.6.38.md) · [操作与科学验证](ADVANCED_RESEARCH_IMPLEMENTATION.md) · [方法与参数矩阵](ADVANCED_RESEARCH_METHODS.md)
+
 ## v0.6.35 · GUI V18 预发布
 
 [发布说明](v0.6.35.md) · [功能审计](GUI_V18_PRE_REDESIGN_AUDIT.md) · [功能分类](GUI_V18_FUNCTION_CLASSIFICATION.md) · [设计系统](GUI_V18_DESIGN_SYSTEM.md) · [实施报告](GUI_V18_IMPLEMENTATION_REPORT.md) · [回归报告](GUI_V18_REGRESSION_REPORT.md) · [界面截图](gui-v18/)
