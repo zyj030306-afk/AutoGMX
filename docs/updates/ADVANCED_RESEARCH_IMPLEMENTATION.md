@@ -11,7 +11,10 @@
 
     SMD → Umbrella Sampling → WHAM 或 Umbrella MBAR → PMF 图表
     AWH 距离采样 → AWH PMF → PMF 图表
-    FEP λ 采样 → BAR / MBAR / TI
+    FEP λ 采样或 H-REMD → BAR / MBAR / TI → ABFE/RBFE 循环
+    3 条 RBFE 边 → 三角闭合误差
+    REUS → 窗口 MBAR → PMF 图表
+    TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES
     MetaD / WT-MetaD → HILLS → FES
 
 可以导入各步骤结果清单并只执行后面的分析。WHAM / Umbrella MBAR 的「配对已有窗口」可把外部 TPR 与同一窗口的 pullx 绑定成清单。计算时检查真实 TPR 中的中心、力常数、拉伸原子组、拓扑和主要系综参数。叠加偏置或重叠不足会阻断对应估计。原始输入归属和系综可比性仍需由操作者核对。用于筛选的时间以 ps 表示。
@@ -37,12 +40,31 @@
 | MSM | CSV 列为 segment,time_ps,state。状态须是非负整数，MFPT 目标由已出现的状态标签指定。 |
 | WHAM / 伞形 MBAR | GUI 配对各窗口 TPR 和 pullx XVG 后生成清单，或直接使用伞形任务结果。 |
 
+## WSL 副本交换
+
+在 Windows 的「任务与执行」启用「使用本机 WSL 运行高级任务」。填写已配置的 WSL 发行版、Python 和 GROMACS。Python 环境须能导入 NumPy、SciPy、PyYAML 和 psutil。绘图还需要 Matplotlib。选定本地 Windows 磁盘上的工作目录，运行记录显示实际 WSL 命令与输出。软件不会安装任何依赖。
+
+原生 MPI 运行需要与 GROMACS 构建匹配的 mpirun。可在文件输入框键入 wsl:/绝对路径，普通 Windows 文件可拖入。默认支持 WSL 标准 /mnt/盘符 的本机磁盘映射。输出目录统一显示为 Windows 路径，可从图形界面发送安全停止请求。
+
+H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐和势按 λ 插值。有效中心在两个端点之间线性移动，窗口共用力常数。程序逐样本比较原生外来能量和双谐和势解析值，再登记 REUS 坐标。之后可只选择 REUS MBAR 重构 PMF，或导入交换结果生成诊断图。
+
+## 多维 λ 与结合循环
+
+- 在 FEP 或 H-REMD 的 λ 状态表填写 JSON 数组。各行可包含 fep、coul、vdw、bonded、restraint。显式分量从 0 单调到 1，整组向量逐行唯一。留空则读取 MDP 中对应序列。可覆盖软核 sc-alpha、sc-sigma 和 sc-power。核对 GROMACS 实际 DHDL 的分量标签、外来状态和本态能量差。
+- RBFE 需要同一 A→B 方向的复合物和溶液分支。值为复合物变换自由能减去溶液变换自由能，再加用户登记的有符号修正。三角闭合支持自动反向符号，但要求同一受体、温度和确切的三个配体身份。
+- ABFE 需要三条独立分支，分别为溶液去耦合、受约束复合物去耦合和耦合复合物附加约束。在估计器参数中填写分支类型、配体、受体和约束定义 ID。输入 Boresch 距离、两个夹角及六个力常数。使用带径向与角度 Jacobian 的积分计算标准态约束项，再合成双去耦合循环。力常数单位为 kJ mol⁻¹ nm⁻² 或 kJ mol⁻¹ rad⁻²。扭角项采用最近周期像的谐和势。
+- 净电荷变化需要给出修正来源。软件只使用用户登记的有符号修正。合成标准误须事先核对分支独立性，且所有分支均有可用标准误。交换槽 TI 当前不生成忽略跨槽相关性的合成标准误。
+
+## 路径元动力学
+
+可独立从 TMD 结果提取指定时间范围的里程碑。原子 ID、拟合和测量权重来自已登记的 TMD 目标参考。Path MetaD 可绑定该结果，或导入用 END/ENDMDL 分隔的多帧参考 PDB。在确认原子映射和周期镜像后，可偏置路径进度 s，也可同时偏置偏离量 z。路径偏离量的 Gaussian σ 用 nm²。保存原生路径 PDB、COLVAR 与 HILLS。兼容的 PLUMED 内核是动态库，旧版 GROMACS 可在方法输入中显式选择。
+
 ## 尚未完成
 
-- H-REMD、REST/REST2、REUS 与完整交换诊断，包括能量分布重叠和副本解复用。
-- Path、Funnel、Binding Pose、Infrequent、Multiple Walkers、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
+- REST/REST2 及扩展交换诊断，包括跨槽能量分布重叠和完整轨迹解复用。
+- Funnel、Binding Pose、Infrequent、Multiple Walkers、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
 - String Method、NEB、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
-- ABFE/RBFE 的自动拓扑变换、热力学循环和标准态修正，多维炼金路径与自动误差控制。
+- ABFE/RBFE 的自动原子映射、自动变换拓扑、净电荷修正计算及完整配体基准。
 - 全套高级分析，包括 NMA/QHA、VAMP、TPT、溶剂动力学、口袋与通道。原项目已有的分析入口继续独立使用。
 - 跨节点队列、并行窗口、逐窗口 GUI 调度与终止事件、集群提交、拖拽式 DAG、完整 CV 编辑器及科学基准验收。
 
@@ -53,6 +75,7 @@
 - [GROMACS WHAM](https://manual.gromacs.org/current/onlinehelp/gmx-wham.html)
 - [GROMACS AWH 输出](https://manual.gromacs.org/current/onlinehelp/gmx-awh.html)
 - [PLUMED METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_m_e_t_a_d.html) · [PLUMED RMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_m_s_d.html)
+- [Boresch 标准态约束项](https://pubmed.ncbi.nlm.nih.gov/38640478/) · [PLUMED PATHMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_p_a_t_h_m_s_d.html)
 - [Shirts 与 Chodera 的 MBAR 论文](https://pmc.ncbi.nlm.nih.gov/articles/PMC2671659/)
 - [gmx_MMPBSA 参数说明](https://valdes-tresanco-ms.github.io/gmx_MMPBSA/1.7.1/input_file/)
 

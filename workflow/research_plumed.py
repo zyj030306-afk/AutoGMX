@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from pathlib import Path
 
+from analysis.provenance import hash_file_sha256
+
+from .components import identify_components, parse_pdb_atoms
 from .errors import DependencyError, ValidationError
 from .research_pulling import run_native_stage, validate_dynamics_mdp
 from .system_builder import read_index_atom_groups
@@ -101,8 +105,9 @@ def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered):
     return "\n".join(lines) + "\n", units
 
 
-def _plumed_table(path, min_rows=2):
+def _plumed_table(path, min_rows=2, tracked=None):
     fields, count = None, 0
+    minimum = final = None
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             if line.startswith("#! FIELDS "):
@@ -120,54 +125,91 @@ def _plumed_table(path, min_rows=2):
                     valid = False
                 if not valid:
                     raise ValidationError(f"{path.name} 包含无效的 PLUMED 数值行。")
+                if tracked is not None:
+                    if tracked not in fields:
+                        raise ValidationError(f"{path.name} 缺少 {tracked} 序列。")
+                    final = float(values[fields.index(tracked)])
+                    minimum = final if minimum is None else min(minimum, final)
                 count += 1
     if fields is None or count < min_rows:
         raise ValidationError(f"{path.name} 至少需要 {min_rows} 条经验证的 PLUMED 数据。")
-    return fields, count
+    return (fields, count, minimum, final) if tracked is not None else (fields, count)
+
+
+def _structure_atoms(path):
+    if path.suffix.casefold() == ".pdb":
+        atoms = parse_pdb_atoms(path)
+        if any(atom.altloc for atom in atoms):
+            raise ValidationError("请在结构中选定唯一构象，移除 PDB alternate location。")
+    else:
+        atoms, _ = identify_components(path)
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if int(lines[1].strip()) != len(atoms) or len(lines) != len(atoms) + 3:
+            raise ValidationError("GRO 需包含一帧完整坐标。")
+    if not atoms or any(not all(math.isfinite(v) for v in (atom.x, atom.y, atom.z)) for atom in atoms):
+        raise ValidationError("结构不能为空，坐标须为有限数。")
+    return atoms
+
+
+def _reference_records(atoms, weights):
+    for index, occ, beta in weights:
+        x, y, z = f"{atoms[index-1].x:8.3f}", f"{atoms[index-1].y:8.3f}", f"{atoms[index-1].z:8.3f}"
+        if index > 99999 or any(len(value) != 8 for value in (x, y, z)):
+            raise ValidationError("参考原子编号或坐标超出定宽 PDB 可表示范围。")
+        yield f"ATOM  {index:5d}  C   UNK A   1    {x}{y}{z}{occ:6.2f}{beta:6.2f}\n"
 
 
 def _target_reference(start, target, ndx, params, output):
-    from MDAnalysis import Universe
     import numpy as np
 
     if not params["target_mapping_reviewed"]:
         raise ValidationError("请确认起始与目标结构的原子映射一一对应，选择的原子均已按周期边界拼合。")
-    a, b = Universe(str(start)), Universe(str(target))
-    if len(a.trajectory) != 1 or len(b.trajectory) != 1:
-        raise ValidationError("起始和目标需要单帧构象。")
-    if len(a.atoms) != len(b.atoms) or any(not np.array_equal(getattr(a.atoms, name), getattr(b.atoms, name))
-                                           for name in ("names", "resnames", "resids")):
+    a, b = _structure_atoms(start), _structure_atoms(target)
+    match_chain = start.suffix.casefold() == target.suffix.casefold() == ".pdb"
+    def signature(atoms):
+        return [(atom.name, atom.resname, atom.resid, atom.chain if match_chain else None) for atom in atoms]
+    if signature(a) != signature(b):
         raise ValidationError("目标需与起始结构拥有一致的完整原子顺序、原子名和残基映射。")
     groups = read_index_atom_groups(ndx)
-    align = resolve_atom_selection(params["align_group"], groups, len(a.atoms))
-    measure = resolve_atom_selection(params["measure_group"], groups, len(a.atoms))
-    atoms = sorted(set(align) | set(measure))
-    align_indices = np.asarray(align, dtype=int) - 1
-    for coordinates in (a.atoms.positions, b.atoms.positions):
-        if not np.isfinite(coordinates).all():
-            raise ValidationError("参考体包含非有限坐标。")
-        fit = coordinates[align_indices]
+    align = resolve_atom_selection(params["align_group"], groups, len(a))
+    measure = resolve_atom_selection(params["measure_group"], groups, len(a))
+    for atoms in (a, b):
+        fit = np.asarray([(atoms[i-1].x, atoms[i-1].y, atoms[i-1].z) for i in align])
         if len(fit) < 3 or np.linalg.matrix_rank(fit - fit.mean(axis=0), tol=1e-5) < 2:
             raise ValidationError("最优旋转对齐需要至少三个非共线原子。")
     align, measure = set(align), set(measure)
-    if max(atoms) > 99999:
-        raise ValidationError("目标 RMSD 的 PDB 原子编号须不超过 99999。")
-    with output.open("w", encoding="ascii") as handle:
-        for index in atoms:
-            atom = b.atoms[index - 1]
-            xyz = [f"{float(value):8.3f}" for value in atom.position]
-            if any(len(value) != 8 for value in xyz):
-                raise ValidationError("目标坐标超出定宽 PDB 可表示范围。")
-            handle.write(f"ATOM  {index:5d}  C   UNK A   1    {''.join(xyz)}"
-                         f"{float(index in align):6.2f}{float(index in measure):6.2f}\n")
-        handle.write("END\n")
+    weights = [(index, float(index in align), float(index in measure)) for index in sorted(align | measure)]
+    output.write_text("".join(_reference_records(b, weights)) + "END\n", encoding="ascii")
+
+
+def _plumed_kernel(inputs, version):
+    capability = re.search(r"(?mi)^\s*plumed\s+support\s*:\s*(\S+)", version)
+    if capability and capability[1].lower() in {"disabled", "no"}:
+        raise DependencyError("当前 GROMACS 构建禁用了 PLUMED。请选择已启用 PLUMED 的 GROMACS。")
+    kernel = inputs.get("plumed_kernel") or os.environ.get("PLUMED_KERNEL", "")
+    if not kernel and not capability:
+        raise DependencyError("旧版 GROMACS 需要显式配置 PLUMED 内核。请指定 libplumedKernel.so 或对应动态库。")
+    return {"PLUMED_KERNEL": str(kernel)} if kernel else None
+
+
+def _check_thermostat(base, temperature):
+    try:
+        thermostat_targets = [float(value) for value in base["ref-t"].split()]
+    except (KeyError, ValueError) as exc:
+        raise ValidationError("WT-MetaD 需要明确的恒温 ref-t。") from exc
+    mode = base["integrator"].casefold()
+    if ((mode != "sd" and base.get("tcoupl", "").casefold() not in {"v-rescale", "nose-hoover"})
+            or set(base.get("annealing", "no").casefold().split()) != {"no"}
+            or not thermostat_targets or any(not math.isclose(value, temperature, abs_tol=0.01, rel_tol=0)
+                                             for value in thermostat_targets)):
+        raise ValidationError("WT-MetaD 温度必须与基础模拟的恒温系综一致。")
 
 
 def run_plumed(method, inputs, params, folder, gmx, command):
     probe = command([gmx, "--version"], timeout=30, echo_output=False)
     version = probe.stdout + "\n" + probe.stderr
-    if not re.search(r"(?mi)^\s*plumed\s+support\s*:\s*(?:enabled|yes)\b", version):
-        raise DependencyError("当前 GROMACS 构建未声明 PLUMED 支持。请选择已启用 PLUMED 的本机 GROMACS。")
+    environment = _plumed_kernel(inputs, version)
+    native_inputs = [Path(environment["PLUMED_KERNEL"])] if environment else []
     tmpi = re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", version) is not None
     base, dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"])
     if max(params["stride"], params["colvar_stride"]) > params["steps"]:
@@ -176,7 +218,15 @@ def run_plumed(method, inputs, params, folder, gmx, command):
     plumed = folder / "plumed.dat"
     outputs = {"colvar": colvar}
     metadata = {"time_semantics": "biased_or_driven", "time_step_ps": dt}
-    if method == "tmd":
+    if method == "path_metad":
+        from .research_path_metad import build_path_metadynamics
+
+        _check_thermostat(base, params["temperature_K"])
+        text, path_reference, details = build_path_metadynamics(inputs, params, folder)
+        outputs["hills"] = folder / "HILLS"
+        native_inputs.append(path_reference)
+        metadata.update(details)
+    elif method == "tmd":
         target = folder / "target-reference.pdb"
         _target_reference(inputs["structure"], inputs["target"], inputs["index"], params, target)
         steps, k = params["steps"], params["force_constant"]
@@ -187,26 +237,15 @@ def run_plumed(method, inputs, params, folder, gmx, command):
                 "r: RMSD REFERENCE=target-reference.pdb TYPE=OPTIMAL NOPBC\n"
                 f"pull: MOVINGRESTRAINT ARG=r STEP0=0 AT0={start} KAPPA0={k} STEP1={steps} AT1={stop} KAPPA1={k}\n"
                 f"PRINT ARG=r,pull.bias,pull.work STRIDE={params['colvar_stride']} FILE=COLVAR\n")
+        native_inputs.append(target)
         metadata.update({"interpretation": "Driven RMSD path. Target accessibility is not established.",
-                         "target_rmsd_nm": stop})
+                         "target_rmsd_nm": stop, "topology_sha256": hash_file_sha256(inputs["topology"])})
     else:
-        from MDAnalysis import Universe
         group_map = read_index_atom_groups(inputs["index"])
-        atom_count = Universe(str(inputs["structure"])).atoms.n_atoms
+        atom_count = len(_structure_atoms(inputs["structure"]))
         wt = method == "wt_metad"
         if wt:
-            try:
-                thermostat_targets = [float(value) for value in base["ref-t"].split()]
-            except (KeyError, ValueError) as exc:
-                raise ValidationError("WT-MetaD 需要明确的恒温 ref-t。") from exc
-            mode = base["integrator"].casefold()
-            if ((mode != "sd" and base.get("tcoupl", "").casefold() not in {"v-rescale", "nose-hoover"})
-                    or set(base.get("annealing", "no").casefold().split()) != {"no"}
-                    or not thermostat_targets or any(
-                        not math.isclose(value, params["temperature_K"], abs_tol=0.01, rel_tol=0)
-                        for value in thermostat_targets
-                    )):
-                raise ValidationError("WT-MetaD 温度必须与基础模拟的恒温系综一致。")
+            _check_thermostat(base, params["temperature_K"])
         text, units = build_metadynamics(params["cvs"], group_map, atom_count, params, well_tempered=wt)
         outputs["hills"] = folder / "HILLS"
         metadata.update({"cv_units": units, "well_tempered": wt,
@@ -216,13 +255,18 @@ def run_plumed(method, inputs, params, folder, gmx, command):
                 "nstxout-compressed": params["stride"], "compressed-x-grps": ""}
     files = run_native_stage(folder, method, gmx, command, params, settings=settings, gro=inputs["structure"],
                              top=inputs["topology"], ndx=inputs["index"], plumed=plumed, extra_files=outputs,
-                             resume=False, tmpi=tmpi)
-    metadata["colvar_rows"] = _plumed_table(files["colvar"])[1]
+                             resume=False, tmpi=tmpi, plumed_inputs=native_inputs, engine_env=environment)
     files["plumed_input"] = plumed
     if method == "tmd":
+        _, count, minimum, final = _plumed_table(files["colvar"], tracked="r")
+        metadata.update({"colvar_rows": count, "minimum_rmsd_nm": minimum, "final_rmsd_nm": final,
+                         "within_target_tolerance": minimum <= stop + params["target_tolerance_nm"]})
         files["target_reference"] = target
     else:
+        metadata["colvar_rows"] = _plumed_table(files["colvar"])[1]
         metadata["deposited_hills"] = _plumed_table(files["hills"])[1]
+        if method == "path_metad":
+            files["path_reference"] = path_reference
     return files, metadata
 
 
@@ -236,12 +280,12 @@ def reconstruct_fes(_method, inputs, params, folder, _gmx, command):
 
     payload, files = read_bundle(inputs["sampling"], DataType.BIASED)
     source = payload["metadata"]
-    if source.get("method") not in {"metad", "wt_metad"} or "hills" not in files:
+    if source.get("method") not in {"metad", "wt_metad", "path_metad"} or "hills" not in files:
         raise ValidationError("FES 需要来自标准或良调 MetaD 的 HILLS。")
     if source.get("walls_applied") is not False:
         raise ValidationError("该重构不处理额外墙势。")
     units = source.get("cv_units")
-    if not isinstance(units, list) or len(units) not in (1, 2) or not all(unit in ("nm", "rad") for unit in units):
+    if not isinstance(units, list) or len(units) not in (1, 2) or not all(unit in ("nm", "rad", "dimensionless", "nm²") for unit in units):
         raise ValidationError("当前 HILLS 重构需要带单位的 1–2 个 CV。")
     plumed = inputs["plumed"]
     hills = folder / "HILLS"

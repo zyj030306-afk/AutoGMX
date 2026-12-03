@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from workflow.control import request_stop
 from workflow.errors import WorkflowCancelled, WorkflowError
 from workflow.research_methods import Category, DataType, METHODS
 from workflow.research_tasks import compile_plan, import_window_catalog, run_plan
+from workflow.research_wsl import run_in_wsl
 
 from .safe_inputs import StructurePathEdit
 from .workspace import PageHeader, WorkspaceTabs
@@ -26,15 +28,17 @@ class ResearchWorker(QThread):
     log = Signal(str)
     outcome = Signal(str)
 
-    def __init__(self, definition, selected, root, gmx):
+    def __init__(self, definition, selected, root, gmx, *, wsl=None):
         super().__init__()
         self.definition, self.selected, self.root, self.gmx = definition, selected, root, gmx
         self.scope = f"research-{uuid4().hex}"
+        self.wsl = wsl
 
     def run(self):
         try:
-            results = run_plan(self.definition, self.selected, self.root, gmx=self.gmx,
-                               emit=self.log.emit, stop_scope=self.scope)
+            executor = run_in_wsl if self.wsl else run_plan
+            results = executor(self.definition, self.selected, self.root, gmx=self.gmx,
+                               emit=self.log.emit, stop_scope=self.scope, **(self.wsl or {}))
             self.outcome.emit("已完成所选任务。\n" + "\n".join(str(path) for path in results.values()))
         except WorkflowCancelled:
             self.outcome.emit("任务已安全停止。已完成的任务仍可复用。")
@@ -121,8 +125,29 @@ class ResearchPage(QWidget):
         self.gmx = QLineEdit(self.settings.value("gromacs", "gmx", type=str))
         self.output = QLineEdit(self.settings.value("output", "", type=str))
         run_form = QFormLayout()
-        run_form.addRow("GROMACS", self._picker(self.gmx))
+        self.wsl_enabled = QCheckBox("使用本机 WSL 运行高级任务")
+        self.wsl_enabled.setChecked(os.name == "nt" and self.settings.value("research_wsl_enabled", False, type=bool))
+        self.wsl_distribution = QLineEdit(self.settings.value("research_wsl_distribution", "Ubuntu", type=str))
+        self.wsl_python = QLineEdit(self.settings.value("research_wsl_python", "python3", type=str))
+        self.wsl_gmx = QLineEdit(self.settings.value("research_wsl_gromacs", "gmx_mpi_d", type=str))
+        self.wsl_gmx.setToolTip("填写 WSL 内的 GROMACS 路径或可执行程序名。纯数据分析可留空。")
+        self.wsl_python.setToolTip("填写已装有 AutoGMX 所需依赖的 WSL Python 路径。")
+        if os.name == "nt":
+            run_form.addRow(self.wsl_enabled)
+        gmx_row = self._picker(self.gmx)
+        run_form.addRow("本机 GROMACS", gmx_row)
+        run_form.addRow("WSL 发行版", self.wsl_distribution)
+        run_form.addRow("WSL Python", self.wsl_python)
+        run_form.addRow("WSL GROMACS", self.wsl_gmx)
         run_form.addRow("独立任务输出目录", self._picker(self.output, directory=True))
+
+        def show_backend_fields(use_wsl):
+            for field in (self.wsl_distribution, self.wsl_python, self.wsl_gmx):
+                run_form.setRowVisible(field, use_wsl)
+            run_form.setRowVisible(gmx_row, not use_wsl)
+
+        self.wsl_enabled.toggled.connect(show_backend_fields)
+        show_backend_fields(self.wsl_enabled.isChecked())
         queue.addLayout(run_form)
         actions = QHBoxLayout()
         actions.addWidget(self.run_button)
@@ -191,7 +216,8 @@ class ResearchPage(QWidget):
         status = {
             "native_smoke": "真实后端试运行已通过",
             "analytical_reference": "已核对解析参考",
-            "requires_external_mpi": "预览 · 需要外部 MPI 构建，本机未完成实跑",
+            "requires_external_mpi": "预览 · 需要外部 MPI 构建",
+            "mpi_smoke": "已用外部 MPI 完成小体系实跑",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
             "requires_mmpbsa": "预览 · 需要兼容 GROMACS 和 gmx_MMPBSA",
             "existing_backend": "复用独立轨迹分析后端",
@@ -201,6 +227,8 @@ class ResearchPage(QWidget):
         for name, spec in method.inputs.items():
             field = StructurePathEdit(spec.suffixes)
             field.setPlaceholderText("文件路径或 @任务ID" + ("（可选）" if not spec.required else ""))
+            if os.name == "nt":
+                field.setToolTip("使用 WSL 执行时可输入 wsl:/home/... 或同一发行版内的文件路径。")
             self.input_fields[name] = field
             picker = self._picker(field)
             if spec.kind is DataType.WINDOWS:
@@ -218,6 +246,8 @@ class ResearchPage(QWidget):
                     "windows": '[{"center_nm": 0.5, "structure": "window.gro"}]',
                     "temperatures_K": '[300, 320, 340, 360]',
                     "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
+                    "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
+                    "centers_nm": '[0.45, 0.50, 0.55]',
                 }
                 field.setPlaceholderText(samples.get(name, "[]"))
             elif spec.choices:
@@ -471,11 +501,20 @@ class ResearchPage(QWidget):
             self.status.setText(str(exc))
             return
         self.settings.setValue("output", str(root))
-        self.settings.setValue("gromacs", self.gmx.text().strip() or "gmx")
+        gmx = self.gmx.text().strip() or "gmx"
+        self.settings.setValue("gromacs", gmx)
+        self.settings.setValue("research_wsl_enabled", self.wsl_enabled.isChecked())
+        wsl = None
+        if self.wsl_enabled.isChecked():
+            wsl = {"distribution": self.wsl_distribution.text().strip(), "python": self.wsl_python.text().strip()}
+            gmx = self.wsl_gmx.text().strip()
+            self.settings.setValue("research_wsl_distribution", wsl["distribution"])
+            self.settings.setValue("research_wsl_python", wsl["python"])
+            self.settings.setValue("research_wsl_gromacs", gmx)
         self.log.clear()
         self.status.setText("正在验证并执行所选任务。")
         self.workspaces.open_workspace("log")
-        self.worker = ResearchWorker(definition, selected, root, self.gmx.text().strip() or "gmx")
+        self.worker = ResearchWorker(definition, selected, root, gmx, wsl=wsl)
         self.worker.log.connect(self.log.appendPlainText)
         self.worker.outcome.connect(self.status.setText)
         self.worker.finished.connect(self._finished)

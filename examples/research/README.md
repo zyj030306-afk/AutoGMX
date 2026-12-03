@@ -8,3 +8,7 @@
 4. 可以在同一输出目录里只重新勾选 wham 或 plot。对 plot 双击任务修改图题并保存后，可仅重新生成图表。
 
 相对距离 PMF 仅用于检验工作流和参数绑定。此短采样示例没有经过收敛验收。
+
+## 三窗口 REUS
+
+导入 reus-mpi.json，把 mpi_launcher 改为与所选 GROMACS 配套的 mpirun 绝对路径。Windows 使用 WSL 时，Linux 路径可写作 wsl:/绝对路径。直接在 Linux 启动桌面版时，写普通绝对路径。勾选 reus 与 estimate 可试运行交换和 PMF，或在已有交换输出后只运行 estimate。

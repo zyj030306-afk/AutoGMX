@@ -44,13 +44,18 @@ class DataType(str, Enum):
     ENDPOINT = "endpoint_free_energy_estimate"
     EXECUTABLE = "local_executable"
     REPLICA_EXCHANGE = "temperature_replica_exchange"
+    REUS_RUN = "gromacs_reus_sampling"
+    EXCHANGE_REPORT = "replica_exchange_report"
     BIASED = "plumed_biased_sampling"
     TARGET = "target_conformation"
+    PATH_REFERENCE = "mapped_path_reference"
     FES = "metadynamics_fes"
     AWH_RUN = "gromacs_awh_sampling"
     REDUCED_ENERGIES = "alchemical_reduced_energy_matrix"
     LAMBDA_DERIVATIVES = "alchemical_lambda_derivatives"
     ALCHEMICAL_ESTIMATE = "alchemical_leg_estimate"
+    BINDING_ESTIMATE = "binding_free_energy_cycle"
+    CYCLE_CLOSURE = "binding_free_energy_closure"
     LAMBDA_SAMPLING = "scalar_lambda_sampling"
     KINETIC_FEATURES = "time_ordered_features"
     STATE_ASSIGNMENTS = "time_ordered_state_assignments"
@@ -148,6 +153,13 @@ _COORDINATE_STRUCTURE = Input("起始坐标", DataType.STRUCTURE, (".gro", ".pdb
 _LOCAL_EXECUTABLES = ("", ".exe", ".bat", ".cmd", ".sh", ".py")
 _SEED = Parameter("随机种子", int, default=1729, minimum=1, maximum=2**31-1,
                   native="gen-seed, mdrun -reseed")
+_MPI_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
+               "mpi_launcher": Input("MPI 启动程序 mpirun", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)}
+_MPI_PARAMETERS = {
+    "mpi_ranks": Parameter("MPI rank 总数", int, default=4, minimum=2, maximum=32768, native="mpirun -np"),
+    "exchange_steps": Parameter("交换尝试间隔", int, "step", default=1000, minimum=1, maximum=2**31-1,
+                                native="mdrun -replex"),
+}
 _PULL_PARAMETERS = {
     **_DYNAMICS,
     "reference_group": Parameter("参考原子组", str, native="pull-group1-name"),
@@ -200,7 +212,9 @@ _ENDPOINT_PARAMETERS = {
 }
 
 
-_PLUMED_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE}
+_PLUMED_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
+                  "plumed_kernel": Input("PLUMED 内核动态库（可选）", DataType.EXECUTABLE,
+                                         (".so", ".dylib", ".dll"), required=False)}
 _COLVAR_STRIDE = Parameter("COLVAR 输出间隔", int, "step", default=10, minimum=1, maximum=2**31-1,
                            native="PRINT STRIDE")
 _METAD_PARAMETERS = {
@@ -218,8 +232,42 @@ _TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
 _STRIDE = Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=10**8,
                     hint="可依据自相关时间增大抽帧间隔。")
 _OVERLAP = Parameter("最小双向状态重叠", float, default=0.01, minimum=1e-9, maximum=0.5)
+_FEP_PARAMETERS = {
+    **_DYNAMICS, "temperature_K": _TEMPERATURE, "seed": _SEED,
+    "allow_zero_transform": Parameter("明确允许完全相同的端点", bool, default=False),
+    "lambda_schedule": Parameter("λ 状态表（留空使用 MDP）", list, default=[],
+                                 native="fep-, coul-, vdw-, bonded-, restraint-lambdas",
+                                 hint='示例 [{"coul":0,"vdw":0},{"coul":1,"vdw":0},{"coul":1,"vdw":1}]'),
+    "sc_alpha": Parameter("软核 α（-1 使用 MDP）", float, default=-1.0, minimum=-1, maximum=100, native="sc-alpha"),
+    "sc_sigma_nm": Parameter("软核 σ（0 使用 MDP）", float, "nm", default=0.0, minimum=0, maximum=100,
+                             native="sc-sigma"),
+    "sc_power": Parameter("软核 λ 幂指数", str, default="mdp", choices=("mdp", "1", "2"), native="sc-power"),
+}
+_LEG_IDENTITY = {
+    "leg_role": Parameter("结合循环分支方向", str, default="unassigned",
+                          choices=("unassigned", "rbfe_complex_a_to_b", "rbfe_solution_a_to_b",
+                                   "abfe_solution_decouple", "abfe_complex_decouple_restrained",
+                                   "abfe_complex_attach_restraints")),
+    "ligand_a": Parameter("初始配体 ID（结合循环用）", str, default="unspecified"),
+    "ligand_b": Parameter("终态配体 ID（RBFE 用）", str, default="unspecified"),
+    "receptor_id": Parameter("受体 ID（复合物分支用）", str, default="unspecified"),
+    "restraint_id": Parameter("约束定义 ID（ABFE 复合物分支用）", str, default="unspecified"),
+}
+_BINDING = {
+    "temperature_K": _TEMPERATURE,
+    "cycle_reviewed": Parameter("已核对各分支的端点、方向与参考态", bool, default=False),
+    "net_charge_change_e": Parameter("变换净电荷差", float, "e", default=0.0),
+    "additional_correction_kj_mol": Parameter("加入最终结合自由能的有符号修正", float, "kJ/mol", default=0.0),
+    "correction_reference": Parameter("额外修正方法及出处", str, default="none"),
+    "independent_leg_errors_reviewed": Parameter("已核对分支误差可独立合成", bool, default=False),
+    "correction_uncertainty_reviewed": Parameter("已核对修正项误差", bool, default=False),
+    "correction_se_kj_mol": Parameter("额外修正标准误", float, "kJ/mol", default=0.0, minimum=0),
+}
+_BOUND_COMPLEX = Input("复合物分支估计", DataType.ALCHEMICAL_ESTIMATE, (".json",))
+_FREE_SOLUTION = Input("溶液分支估计", DataType.ALCHEMICAL_ESTIMATE, (".json",))
+_RBFE_EDGE = Input("RBFE 边结果清单", DataType.BINDING_ESTIMATE, (".json",))
 _ALCHEMICAL_TIME = {
-    **_ANALYSIS_TIME,
+    **_ANALYSIS_TIME, **_LEG_IDENTITY,
     "stride_frames": _STRIDE,
     "ensemble_reviewed": Parameter("已核对每个 λ 的平衡样本与输入单位", bool, default=False),
 }
@@ -295,24 +343,59 @@ METHODS = MappingProxyType({method.id: method for method in (
             "measure_group": Parameter("RMSD 测量 NDX 组", str, native="RMSD REFERENCE B-factor"),
             "initial_rmsd_nm": Parameter("起始 RMSD 偏置中心", float, "nm", minimum=1e-9, native="AT0"),
             "target_rmsd_nm": Parameter("终点 RMSD 偏置中心", float, "nm", default=0.0, minimum=0, native="AT1"),
+            "target_tolerance_nm": Parameter("结果判定的 RMSD 容差", float, "nm", default=0.05, minimum=0,
+                                              hint="基于 COLVAR 已输出的帧，记录接近目标与否。"),
             "force_constant": _PULL_PARAMETERS["force_constant"],
             "target_mapping_reviewed": Parameter("已核对原子映射和 PBC 拼合", bool, default=False)},
            DataType.BIASED, (Category.SIMULATION,), validation_status="requires_plumed"),
+    Method("tmd_path", "目标导向轨迹取帧 · TMD Path", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS", ("trjconv",), {"sampling": Input("已完成 TMD 结果", DataType.BIASED, (".json",))},
+           {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
+            "frames_reviewed": Parameter("已核对轨迹时间范围和原子映射", bool, default=False)},
+           DataType.PATH_REFERENCE, validation_status="requires_plumed"),
+    Method("path_metad", "路径良调元动力学 · Path MetaD", Category.PATH, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"),
+           {**_PLUMED_INPUTS, "path": Input("已登记的 TMD 路径清单", DataType.PATH_REFERENCE, (".json",), required=False),
+            "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False)},
+           {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE,
+            "temperature_K": _TEMPERATURE,
+            "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"], "pace": _METAD_PARAMETERS["pace"],
+            "bias_factor": Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR"),
+            "frames_reviewed": Parameter("参考帧的原子映射和周期镜像已核对", bool, default=False),
+            "smoothing_nm_minus2": Parameter("平方 RMSD 路径平滑参数", float, "nm⁻²", minimum=1e-9,
+                                             native="PATHMSD LAMBDA"),
+            "sigma_s": Parameter("路径进度 Gaussian 宽度", float, minimum=1e-9, native="METAD SIGMA"),
+            "bias_path_deviation": Parameter("同时偏置路径偏离量", bool, default=False),
+            "sigma_z_nm2": Parameter("路径偏离 Gaussian 宽度", float, "nm²", default=0.02, minimum=1e-9,
+                                    native="METAD SIGMA")},
+           DataType.BIASED, (Category.SIMULATION,), validation_status="requires_plumed"),
     Method("t_remd", "温度副本交换 · T-REMD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / external MPI", ("grompp", "mdrun"),
-           {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
-            "mpi_launcher": Input("MPI 启动程序 mpirun", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
-           {**_DYNAMICS, "seed": _SEED,
+           _MPI_INPUTS,
+           {**_DYNAMICS, **_MPI_PARAMETERS, "seed": _SEED,
             "ladder": Parameter("温度阶梯", str, default="geometric", choices=("geometric", "linear", "manual")),
             "replicas": Parameter("线性或几何阶梯副本数", int, default=4, minimum=2, maximum=128),
             "low_K": Parameter("最低温度", float, "K", default=300.0, minimum=1, maximum=5000),
             "high_K": Parameter("最高温度", float, "K", default=360.0, minimum=1, maximum=5000),
             "target_K": Parameter("目标分析温度", float, "K", default=300.0, minimum=1, maximum=5000),
-            "temperatures_K": Parameter("手动温度序列", list, "K", default=[]),
-            "mpi_ranks": Parameter("MPI rank 总数", int, default=4, minimum=2, maximum=32768, native="mpirun -np"),
-            "exchange_steps": Parameter("交换尝试间隔", int, "step", default=1000, minimum=1, maximum=2**31-1,
-                                        native="mdrun -replex")},
-           DataType.REPLICA_EXCHANGE, checkpoint_resume=True, validation_status="requires_external_mpi"),
+            "temperatures_K": Parameter("手动温度序列", list, "K", default=[])},
+           DataType.REPLICA_EXCHANGE, checkpoint_resume=True, validation_status="mpi_smoke"),
+    Method("h_remd", "哈密顿量副本交换 · H-REMD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
+           {**_FEP_PARAMETERS, **_MPI_PARAMETERS,
+            "target_state": Parameter("目标分析 λ 槽（起始编号 0）", int, default=0, minimum=0, maximum=63)},
+           DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="mpi_smoke"),
+    Method("reus", "距离窗口副本交换 · REUS", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
+           {**_PULL_PARAMETERS, **_MPI_PARAMETERS, "temperature_K": _TEMPERATURE, "seed": _SEED,
+            "centers_nm": Parameter("距离窗口中心列表", list, "nm",
+                                    hint="输入从小到大的中心数组，所有窗口共用相同力常数。")},
+           DataType.REUS_RUN, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="mpi_smoke"),
+    Method("reus_mbar", "REUS 距离自由能 · MBAR", Category.FREE_ENERGY, Execution.ESTIMATION, "SciPy", (),
+           {"sampling": Input("已有 REUS 采样清单", DataType.REUS_RUN, (".json",))},
+           {**_ANALYSIS_TIME, "min_overlap": _OVERLAP, "stride_frames": _STRIDE,
+            "bins": Parameter("直方图分箱", int, default=30, minimum=2, maximum=10000)},
+           DataType.PMF, validation_status="mpi_smoke"),
     Method("smd", "导向分子动力学 · SMD", Category.PATH, Execution.SAMPLING, "GROMACS",
            ("grompp", "mdrun"),
            {**_PULL_INPUTS, "structure": Input("起始坐标", DataType.STRUCTURE, (".gro", ".pdb"))},
@@ -362,10 +445,9 @@ METHODS = MappingProxyType({method.id: method for method in (
             "stride_frames": _STRIDE,
             "bins": Parameter("直方图分箱", int, default=30, minimum=2, maximum=10000)},
            DataType.PMF, validation_status="analytical_reference"),
-    Method("fep_sampling", "标量炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
+    Method("fep_sampling", "炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS", ("grompp", "mdrun"), {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
-           {**_DYNAMICS, "temperature_K": _TEMPERATURE, "seed": _SEED,
-            "allow_zero_transform": Parameter("明确允许完全相同的端点", bool, default=False)},
+           _FEP_PARAMETERS,
            DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True,
            validation_status="native_smoke"),
     Method("bar", "双态 Bennett 接受率 · BAR", Category.FREE_ENERGY, Execution.ESTIMATION,
@@ -375,11 +457,34 @@ METHODS = MappingProxyType({method.id: method for method in (
            "SciPy", (), _MATRIX,
            {**_REWEIGHT, "states": Parameter("炼金状态数", int, minimum=2, maximum=250)},
            DataType.ALCHEMICAL_ESTIMATE, validation_status="analytical_reference"),
-    Method("ti", "标量路径热力学积分 · TI", Category.FREE_ENERGY, Execution.ESTIMATION,
+    Method("ti", "热力学积分 · TI", Category.FREE_ENERGY, Execution.ESTIMATION,
            "NumPy", (), {"derivatives": Input("λ 导数序列（CSV，kJ/mol）", DataType.LAMBDA_DERIVATIVES,
                                              (".csv",), required=False), "sampling": _LAMBDA_SAMPLING_INPUT},
-           {**_ALCHEMICAL_TIME, "blocks": Parameter("每状态统计块数", int, default=5, minimum=2, maximum=1000)},
+           {**_ALCHEMICAL_TIME, "blocks": Parameter("每状态统计块数", int, default=5, minimum=2, maximum=1000),
+            "temperature_K": Parameter("外部 TI 数据的采样温度（0 为未声明）", float, "K", default=0.0,
+                                       minimum=0, maximum=5000)},
            DataType.ALCHEMICAL_ESTIMATE, validation_status="analytical_reference"),
+    Method("rbfe_cycle", "相对结合自由能循环 · RBFE", Category.FREE_ENERGY, Execution.ESTIMATION, "SciPy", (),
+           {"complex": _BOUND_COMPLEX, "solution": _FREE_SOLUTION}, _BINDING, DataType.BINDING_ESTIMATE,
+           validation_status="analytical_reference"),
+    Method("abfe_cycle", "双去耦合结合循环 · ABFE", Category.FREE_ENERGY, Execution.ESTIMATION, "SciPy", (),
+           {"solvent_decouple": _FREE_SOLUTION, "bound_decouple": _BOUND_COMPLEX,
+            "bound_attach": Input("耦合态复合物施加约束分支", DataType.ALCHEMICAL_ESTIMATE, (".json",))},
+           {**_BINDING,
+            "concentration_M": Parameter("标准态浓度", float, "mol/L", default=1.0, minimum=1e-12, maximum=100),
+            "distance_nm": Parameter("Boresch 距离中心", float, "nm", minimum=1e-6, maximum=100),
+            "angle_1_deg": Parameter("Boresch 夹角 1 中心", float, "deg", minimum=0.001, maximum=179.999),
+            "angle_2_deg": Parameter("Boresch 夹角 2 中心", float, "deg", minimum=0.001, maximum=179.999),
+            "k_distance": Parameter("距离力常数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-8, maximum=1e9),
+            **{f"k_{kind}_{i}": Parameter(f"{'夹角' if kind == 'angle' else '扭角'} {i} 力常数",
+                                         float, "kJ mol⁻¹ rad⁻²", minimum=1e-8, maximum=1e9)
+               for kind, count in (("angle", 2), ("torsion", 3)) for i in range(1, count + 1)}},
+           DataType.BINDING_ESTIMATE, validation_status="analytical_reference"),
+    Method("rbfe_closure", "相对结合自由能闭合检验 · Cycle Closure", Category.FREE_ENERGY,
+           Execution.ESTIMATION, "Python", (),
+           {"edge_ab": _RBFE_EDGE, "edge_bc": _RBFE_EDGE, "edge_ca": _RBFE_EDGE},
+           {f"ligand_{name}": Parameter(f"闭合回路配体 {name.upper()} 的 ID", str) for name in "abc"},
+           DataType.CYCLE_CLOSURE, validation_status="analytical_reference"),
     Method("wham", "一维伞形 PMF · GROMACS WHAM", Category.FREE_ENERGY, Execution.ESTIMATION,
            "GROMACS", ("dump", "wham"),
            {"windows": Input("窗口 TPR/拉伸坐标清单", DataType.WINDOWS, (".json",))},
@@ -394,6 +499,15 @@ METHODS = MappingProxyType({method.id: method for method in (
             "autocorrelation": Parameter("估计窗口自相关并加权", bool, default=False, native="-ac"),
             "min_overlap": Parameter("相邻窗口归一化重叠下限", float, default=0.01, minimum=1e-9, maximum=1.0)},
            DataType.PMF, validation_status="native_smoke"),
+    Method("exchange_report", "副本交换诊断图 · Replica Exchange Report", Category.REPORT,
+           Execution.VISUALIZATION, "Matplotlib", (),
+           {"temperature": Input("已有 T-REMD 结果", DataType.REPLICA_EXCHANGE, (".json",), required=False),
+            "hamiltonian": Input("已有 H-REMD 结果", DataType.LAMBDA_SAMPLING, (".json",), required=False),
+            "umbrella": Input("已有 REUS 结果", DataType.REUS_RUN, (".json",), required=False)},
+           {"title": Parameter("图题", str, default="Replica exchange diagnostics"),
+            "max_walkers": Parameter("最多绘制的副本数", int, default=8, minimum=1, maximum=64),
+            "dpi": Parameter("PNG 分辨率", int, "dpi", default=180, minimum=72, maximum=600)},
+           DataType.EXCHANGE_REPORT, validation_status="mpi_smoke"),
     Method("pmf_plot", "PMF 图表 · PMF Plot", Category.REPORT, Execution.VISUALIZATION,
            "Matplotlib", (),
            {"pmf": Input("带重构来源的 PMF 结果", DataType.PMF, (".json",))},

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
+import os
 import math
 import re
 import shutil
 import tempfile
 from uuid import uuid4
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Collection, Mapping
 
 from analysis.provenance import hash_file_sha256
@@ -34,6 +36,26 @@ def _path(raw: object, base: Path) -> Path:
         raise ValidationError("输入必须是单行文件路径。")
     candidate = Path(raw).expanduser()
     return (base / candidate).resolve()
+
+
+def _plan_file(raw, base, suffixes):
+    if isinstance(raw, str) and raw.startswith("wsl:/"):
+        if raw.startswith("wsl://") or any(char in raw for char in "\0\r\n"):
+            raise ValidationError("WSL 路径需要 wsl:/ 前缀与单行 Linux 路径。")
+        path = PurePosixPath(raw[4:])
+        binding = f"wsl:{path}"
+    else:
+        path = _path(raw, base)
+        binding = str(path)
+    if path.suffix.lower() not in suffixes:
+        raise ValidationError(f"文件类型须为 {', '.join(suffixes)}。")
+    return binding
+
+
+def _native_file(raw):
+    if raw.startswith("wsl:"):
+        raise DependencyError("任务包含 WSL 文件路径，请选择 WSL 执行环境。")
+    return checked_file(Path(raw))
 
 
 def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
@@ -82,13 +104,17 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
                 if producer not in dependencies:
                     dependencies.append(producer)
             else:
-                path = _path(source, base)
-                if path.suffix.lower() not in spec.suffixes:
-                    raise ValidationError(f"{task_id}.{role} 需要 {', '.join(spec.suffixes)}。")
-                inputs[role] = str(path)
+                try:
+                    inputs[role] = _plan_file(source, base, spec.suffixes)
+                except ValidationError as exc:
+                    raise ValidationError(f"{task_id}.{role} · {exc}") from exc
         effective = method.normalize(parameters)
         if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
+        if method.id == "exchange_report" and len(inputs) != 1:
+            raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
+        if method.id == "path_metad" and len({"path", "references"} & set(inputs)) != 1:
+            raise ValidationError(f"{task_id} 需要一个来源：TMD 路径清单或多帧 PDB。")
         if method.id == "umbrella":
             windows = effective["windows"]
             if not 2 <= len(windows) <= 250:
@@ -108,10 +134,7 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
                     raise ValidationError("center_nm 必须是有限的非负距离。")
                 entry = {"center_nm": center}
                 if "structure" in window:
-                    structure = _path(window["structure"], base)
-                    if structure.suffix.lower() not in (".gro", ".pdb"):
-                        raise ValidationError("窗口起始构象需要 GRO 或 PDB。")
-                    entry["structure"] = str(structure)
+                    entry["structure"] = _plan_file(window["structure"], base, (".gro", ".pdb"))
                 elif "path" not in inputs:
                     raise ValidationError("每个窗口需要 structure，或提供可提取窗口的 SMD 路径。")
                 for key in ("force_constant", "steps", "equilibration_steps"):
@@ -187,7 +210,11 @@ def import_window_catalog(path: Path, rows: list[tuple[Path, Path]]) -> Path:
         roles = {"tpr": f"window-{index}/tpr", "pullx": f"window-{index}/pullx"}
         windows.append(roles)
         for key, source in (("tpr", tpr), ("pullx", pullx)):
-            entries[roles[key]] = {"path": str(source), "sha256": hash_file_sha256(source)}
+            try:
+                relation = Path(os.path.relpath(source, path.resolve().parent)).as_posix()
+            except ValueError:
+                relation = str(source)
+            entries[roles[key]] = {"path": relation, "sha256": hash_file_sha256(source)}
     payload = {"schema_version": _VERSION, "type": DataType.WINDOWS.value, "files": entries,
                "metadata": {"method": "import", "paired_same_system_reviewed": True, "windows": windows}}
     _write_text_atomic(path, json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
@@ -198,7 +225,7 @@ def _input_state(node: NodeDefinition) -> dict:
     hashes = {}
     for role, source in node.params["inputs"].items():
         if isinstance(source, str):
-            path = checked_file(Path(source))
+            path = _native_file(source)
             spec = METHODS[node.kind].inputs[role]
             hashes[role] = hash_file_sha256(path)
             if path.suffix.lower() == ".json":
@@ -207,9 +234,13 @@ def _input_state(node: NodeDefinition) -> dict:
         from analysis.free_energy import resolve_mmpbsa_binary
         discovered = Path(resolve_mmpbsa_binary({}))
         hashes["executable"] = hash_file_sha256(checked_file(discovered))
+    if "plumed_kernel" in METHODS[node.kind].inputs and "plumed_kernel" not in hashes:
+        kernel = os.environ.get("PLUMED_KERNEL")
+        if kernel:
+            hashes["plumed_kernel"] = hash_file_sha256(checked_file(Path(kernel)))
     for window in node.params["parameters"].get("windows", ()):
         if "structure" in window:
-            hashes[window["structure"]] = hash_file_sha256(checked_file(Path(window["structure"])))
+            hashes[window["structure"]] = hash_file_sha256(_native_file(window["structure"]))
     return hashes
 
 
@@ -239,14 +270,17 @@ def run_plan(
 ) -> dict[str, Path]:
     """Run selected nodes, with verified existing dependencies and no implicit MD."""
     from analysis.research_analysis import run_endpoint, run_trajectory
+    from analysis.research_binding import run_binding_cycle, run_rbfe_closure
     from analysis.research_estimators import run_pmf_plot, run_wham
+    from analysis.research_exchange_report import run_exchange_report
     from analysis.research_kinetics import run_msm, run_tica
-    from analysis.research_reweighting import run_alchemical_bar_mbar, run_ti, run_umbrella_mbar
+    from analysis.research_reweighting import run_alchemical_bar_mbar, run_reus_mbar, run_ti, run_umbrella_mbar
     from .research_awh import extract_awh, run_awh
     from .research_fep import run_fep
+    from .research_path_metad import extract_tmd_path
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
-    from .research_remd import run_temperature_remd
+    from .research_remd import run_h_remd, run_reus, run_temperature_remd
 
     selected = set(selected)
     if not selected or selected - set(definition.topological_order()):
@@ -262,7 +296,8 @@ def run_plan(
 
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    with _file_lock(root / ".research.lock", timeout=0):
+    transport_lock = _file_lock(root / ".research-bridge.lock", timeout=0) if os.name == "nt" else nullcontext()
+    with transport_lock, _file_lock(root / ".research.lock", timeout=0):
         engine = WorkflowEngine(root, definition)
         if (root / "config" / "project.yaml").exists() or (
             engine.store.state_path.exists()
@@ -298,11 +333,15 @@ def run_plan(
         router = {"smd": run_pulling, "umbrella": run_pulling, "wham": run_wham, "pmf_plot": run_pmf_plot,
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
                   **{key: run_endpoint for key in ("mmgbsa", "mmpbsa")},
-                  "t_remd": run_temperature_remd, "umbrella_mbar": run_umbrella_mbar,
+                  "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,
+                  "umbrella_mbar": run_umbrella_mbar, "reus_mbar": run_reus_mbar,
                   "bar": run_alchemical_bar_mbar, "mbar": run_alchemical_bar_mbar, "ti": run_ti,
                   "metad_fes": reconstruct_fes, "awh": run_awh, "awh_pmf": extract_awh,
                   "fep_sampling": run_fep, "tica": run_tica, "msm": run_msm,
-                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd")}}
+                  "abfe_cycle": run_binding_cycle, "rbfe_cycle": run_binding_cycle, "rbfe_closure": run_rbfe_closure,
+                  "exchange_report": run_exchange_report,
+                  "tmd_path": extract_tmd_path,
+                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad")}}
         probed = {}
         produced = {}
 

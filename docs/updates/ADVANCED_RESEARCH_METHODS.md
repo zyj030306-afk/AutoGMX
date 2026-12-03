@@ -9,22 +9,31 @@
 | pca | 主成分分析 · PCA | 轨迹与结构 · Trajectory Analysis；统计与动力学 · Statistical and Kinetic Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | mmgbsa | MM/GBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
-| metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | plumed_biased_sampling | GROMACS / PLUMED | 本机能力门禁实测，PLUMED 执行待验 |
-| wt_metad | 良调元动力学 · WT-MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | plumed_biased_sampling | GROMACS / PLUMED | 本机能力门禁实测，PLUMED 执行待验 |
-| metad_fes | 从 HILLS 重构自由能景观 · MetaD FES | 自由能 · Free Energy | free_energy_estimation | sampling=plumed_biased_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | 本机能力门禁实测，PLUMED 执行待验 |
-| tmd | 目标导向分子动力学 · TMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；target=target_conformation | plumed_biased_sampling | GROMACS / PLUMED | 本机能力门禁实测，PLUMED 执行待验 |
-| t_remd | 温度副本交换 · T-REMD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | temperature_replica_exchange | GROMACS / external MPI | 本机 thread-MPI 拒绝实测，外部 MPI 实跑待验 |
-| smd | 导向分子动力学 · SMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | nonequilibrium_pull_path | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
-| umbrella | 静态距离伞形采样 · Umbrella Sampling | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；path=nonequilibrium_pull_path（可选） | equilibrium_umbrella_windows | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
-| awh | 加速权重直方图 · AWH 距离采样 | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | gromacs_awh_sampling | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
-| awh_pmf | 提取 AWH 自由能 · AWH PMF | 自由能 · Free Energy | free_energy_estimation | sampling=gromacs_awh_sampling | wham_pmf | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
+| metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
+| wt_metad | 良调元动力学 · WT-MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
+| metad_fes | 从 HILLS 重构自由能景观 · MetaD FES | 自由能 · Free Energy | free_energy_estimation | sampling=plumed_biased_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | 输入构建测试，PLUMED 本机实跑待验 |
+| tmd | 目标导向分子动力学 · TMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；target=target_conformation | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
+| tmd_path | 目标导向轨迹取帧 · TMD Path | 构象转变与路径 · Transition Path | trajectory_analysis | sampling=plumed_biased_sampling | mapped_path_reference | GROMACS | 输入构建测试，PLUMED 本机实跑待验 |
+| path_metad | 路径良调元动力学 · Path MetaD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选）；path=mapped_path_reference（可选）；references=molecular_structure（可选） | plumed_biased_sampling | GROMACS / PLUMED | 输入构建测试，PLUMED 本机实跑待验 |
+| t_remd | 温度副本交换 · T-REMD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | temperature_replica_exchange | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
+| h_remd | 哈密顿量副本交换 · H-REMD | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | scalar_lambda_sampling | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
+| reus | 距离窗口副本交换 · REUS | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；mpi_launcher=local_executable | gromacs_reus_sampling | GROMACS / external MPI | WSL 外部 MPI 小体系实跑 |
+| reus_mbar | REUS 距离自由能 · MBAR | 自由能 · Free Energy | free_energy_estimation | sampling=gromacs_reus_sampling | wham_pmf | SciPy | WSL 外部 MPI 小体系实跑 |
+| smd | 导向分子动力学 · SMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | nonequilibrium_pull_path | GROMACS | 本机原生小体系或独立渲染实跑 |
+| umbrella | 静态距离伞形采样 · Umbrella Sampling | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；path=nonequilibrium_pull_path（可选） | equilibrium_umbrella_windows | GROMACS | 本机原生小体系或独立渲染实跑 |
+| awh | 加速权重直方图 · AWH 距离采样 | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | gromacs_awh_sampling | GROMACS | 本机原生小体系或独立渲染实跑 |
+| awh_pmf | 提取 AWH 自由能 · AWH PMF | 自由能 · Free Energy | free_energy_estimation | sampling=gromacs_awh_sampling | wham_pmf | GROMACS | 本机原生小体系或独立渲染实跑 |
 | umbrella_mbar | 一维伞形 PMF · MBAR | 自由能 · Free Energy | free_energy_estimation | windows=equilibrium_umbrella_windows | wham_pmf | SciPy / GROMACS | 解析/可手算数据检查 |
-| fep_sampling | 标量炼金 λ 采样 · FEP | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | scalar_lambda_sampling | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
+| fep_sampling | 炼金 λ 采样 · FEP | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | scalar_lambda_sampling | GROMACS | 本机原生小体系或独立渲染实跑 |
 | bar | 双态 Bennett 接受率 · BAR | 自由能 · Free Energy | free_energy_estimation | matrix=alchemical_reduced_energy_matrix（可选）；sampling=scalar_lambda_sampling（可选） | alchemical_leg_estimate | SciPy | 解析/可手算数据检查 |
 | mbar | 多态 Bennett 接受率 · MBAR | 自由能 · Free Energy | free_energy_estimation | matrix=alchemical_reduced_energy_matrix（可选）；sampling=scalar_lambda_sampling（可选） | alchemical_leg_estimate | SciPy | 解析/可手算数据检查 |
-| ti | 标量路径热力学积分 · TI | 自由能 · Free Energy | free_energy_estimation | derivatives=alchemical_lambda_derivatives（可选）；sampling=scalar_lambda_sampling（可选） | alchemical_leg_estimate | NumPy | 解析/可手算数据检查 |
-| wham | 一维伞形 PMF · GROMACS WHAM | 自由能 · Free Energy | free_energy_estimation | windows=equilibrium_umbrella_windows | wham_pmf | GROMACS | 本机 GROMACS 小体系或独立渲染实跑 |
-| pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机 GROMACS 小体系或独立渲染实跑 |
+| ti | 热力学积分 · TI | 自由能 · Free Energy | free_energy_estimation | derivatives=alchemical_lambda_derivatives（可选）；sampling=scalar_lambda_sampling（可选） | alchemical_leg_estimate | NumPy | 解析/可手算数据检查 |
+| rbfe_cycle | 相对结合自由能循环 · RBFE | 自由能 · Free Energy | free_energy_estimation | complex=alchemical_leg_estimate；solution=alchemical_leg_estimate | binding_free_energy_cycle | SciPy | 解析/可手算数据检查 |
+| abfe_cycle | 双去耦合结合循环 · ABFE | 自由能 · Free Energy | free_energy_estimation | solvent_decouple=alchemical_leg_estimate；bound_decouple=alchemical_leg_estimate；bound_attach=alchemical_leg_estimate | binding_free_energy_cycle | SciPy | 解析/可手算数据检查 |
+| rbfe_closure | 相对结合自由能闭合检验 · Cycle Closure | 自由能 · Free Energy | free_energy_estimation | edge_ab=binding_free_energy_cycle；edge_bc=binding_free_energy_cycle；edge_ca=binding_free_energy_cycle | binding_free_energy_closure | Python | 解析/可手算数据检查 |
+| wham | 一维伞形 PMF · GROMACS WHAM | 自由能 · Free Energy | free_energy_estimation | windows=equilibrium_umbrella_windows | wham_pmf | GROMACS | 本机原生小体系或独立渲染实跑 |
+| exchange_report | 副本交换诊断图 · Replica Exchange Report | 结果可视化 · Visualization and Reporting | visualization | temperature=temperature_replica_exchange（可选）；hamiltonian=scalar_lambda_sampling（可选）；umbrella=gromacs_reus_sampling（可选） | replica_exchange_report | Matplotlib | WSL 外部 MPI 小体系实跑 |
+| pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 
 ## 参数支持
 
@@ -164,8 +173,38 @@
 | measure_group | RMSD 测量 NDX 组 | — | 必填 | — | RMSD REFERENCE B-factor |
 | initial_rmsd_nm | 起始 RMSD 偏置中心 | nm | 必填 | 1e-09 – 不限 | AT0 |
 | target_rmsd_nm | 终点 RMSD 偏置中心 | nm | 0.0 | 0 – 不限 | AT1 |
+| target_tolerance_nm | 结果判定的 RMSD 容差 | nm | 0.05 | 0 – 不限 | 工作流验证或内部计算 |
 | force_constant | 谐和力常数 | kJ mol⁻¹ nm⁻² | 必填 | 1e-09 – 不限 | pull-coord1-k |
 | target_mapping_reviewed | 已核对原子映射和 PBC 拼合 | — | false | — | 工作流验证或内部计算 |
+
+### tmd_path · 目标导向轨迹取帧 · TMD Path
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| begin_ps | 分析起点 | ps | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
+| end_ps | 分析终点 | ps | 1e+20 | 0 – 不限 | 工作流验证或内部计算 |
+| milestones | 路径里程碑数 | — | 8 | 2 – 64 | 工作流验证或内部计算 |
+| frames_reviewed | 已核对轨迹时间范围和原子映射 | — | false | — | 工作流验证或内部计算 |
+
+### path_metad · 路径良调元动力学 · Path MetaD
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| steps | 采样步数 | step | 必填 | 1 – 2147483647 | nsteps |
+| stride | 输出间隔 | step | 10 | 1 – 2147483647 | nstxout-compressed |
+| threads | OpenMP 线程 | — | 1 | 1 – 128 | mdrun -ntomp |
+| checkpoint_minutes | 保存检查点间隔 | min | 5.0 | 0.01 – 不限 | mdrun -cpt |
+| gpu | GPU 非键合计算 | — | false | — | mdrun -nb |
+| colvar_stride | COLVAR 输出间隔 | step | 10 | 1 – 2147483647 | PRINT STRIDE |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| height_kj_mol | Gaussian 高度 | kJ/mol | 必填 | 1e-09 – 不限 | METAD HEIGHT |
+| pace | Gaussian 沉积间隔 | step | 必填 | 1 – 2147483647 | METAD PACE |
+| bias_factor | 偏置因子 | — | 必填 | 1.00001 – 不限 | METAD BIASFACTOR |
+| frames_reviewed | 参考帧的原子映射和周期镜像已核对 | — | false | — | 工作流验证或内部计算 |
+| smoothing_nm_minus2 | 平方 RMSD 路径平滑参数 | nm⁻² | 必填 | 1e-09 – 不限 | PATHMSD LAMBDA |
+| sigma_s | 路径进度 Gaussian 宽度 | — | 必填 | 1e-09 – 不限 | METAD SIGMA |
+| bias_path_deviation | 同时偏置路径偏离量 | — | false | — | 工作流验证或内部计算 |
+| sigma_z_nm2 | 路径偏离 Gaussian 宽度 | nm² | 0.02 | 1e-09 – 不限 | METAD SIGMA |
 
 ### t_remd · 温度副本交换 · T-REMD
 
@@ -176,6 +215,8 @@
 | threads | OpenMP 线程 | — | 1 | 1 – 128 | mdrun -ntomp |
 | checkpoint_minutes | 保存检查点间隔 | min | 5.0 | 0.01 – 不限 | mdrun -cpt |
 | gpu | GPU 非键合计算 | — | false | — | mdrun -nb |
+| mpi_ranks | MPI rank 总数 | — | 4 | 2 – 32768 | mpirun -np |
+| exchange_steps | 交换尝试间隔 | step | 1000 | 1 – 2147483647 | mdrun -replex |
 | seed | 随机种子 | — | 1729 | 1 – 2147483647 | gen-seed, mdrun -reseed |
 | ladder | 温度阶梯 | — | "geometric" | geometric, linear, manual | 工作流验证或内部计算 |
 | replicas | 线性或几何阶梯副本数 | — | 4 | 2 – 128 | 工作流验证或内部计算 |
@@ -183,8 +224,56 @@
 | high_K | 最高温度 | K | 360.0 | 1 – 5000 | 工作流验证或内部计算 |
 | target_K | 目标分析温度 | K | 300.0 | 1 – 5000 | 工作流验证或内部计算 |
 | temperatures_K | 手动温度序列 | K | [] | — | 工作流验证或内部计算 |
+
+### h_remd · 哈密顿量副本交换 · H-REMD
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| steps | 采样步数 | step | 必填 | 1 – 2147483647 | nsteps |
+| stride | 输出间隔 | step | 10 | 1 – 2147483647 | nstxout-compressed |
+| threads | OpenMP 线程 | — | 1 | 1 – 128 | mdrun -ntomp |
+| checkpoint_minutes | 保存检查点间隔 | min | 5.0 | 0.01 – 不限 | mdrun -cpt |
+| gpu | GPU 非键合计算 | — | false | — | mdrun -nb |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| seed | 随机种子 | — | 1729 | 1 – 2147483647 | gen-seed, mdrun -reseed |
+| allow_zero_transform | 明确允许完全相同的端点 | — | false | — | 工作流验证或内部计算 |
+| lambda_schedule | λ 状态表（留空使用 MDP） | — | [] | — | fep-, coul-, vdw-, bonded-, restraint-lambdas |
+| sc_alpha | 软核 α（-1 使用 MDP） | — | -1.0 | -1 – 100 | sc-alpha |
+| sc_sigma_nm | 软核 σ（0 使用 MDP） | nm | 0.0 | 0 – 100 | sc-sigma |
+| sc_power | 软核 λ 幂指数 | — | "mdp" | mdp, 1, 2 | sc-power |
 | mpi_ranks | MPI rank 总数 | — | 4 | 2 – 32768 | mpirun -np |
 | exchange_steps | 交换尝试间隔 | step | 1000 | 1 – 2147483647 | mdrun -replex |
+| target_state | 目标分析 λ 槽（起始编号 0） | — | 0 | 0 – 63 | 工作流验证或内部计算 |
+
+### reus · 距离窗口副本交换 · REUS
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| steps | 采样步数 | step | 必填 | 1 – 2147483647 | nsteps |
+| stride | 输出间隔 | step | 10 | 1 – 2147483647 | nstxout-compressed |
+| threads | OpenMP 线程 | — | 1 | 1 – 128 | mdrun -ntomp |
+| checkpoint_minutes | 保存检查点间隔 | min | 5.0 | 0.01 – 不限 | mdrun -cpt |
+| gpu | GPU 非键合计算 | — | false | — | mdrun -nb |
+| reference_group | 参考原子组 | — | 必填 | — | pull-group1-name |
+| mobile_group | 移动原子组 | — | 必填 | — | pull-group2-name |
+| force_constant | 谐和力常数 | kJ mol⁻¹ nm⁻² | 必填 | 1e-09 – 不限 | pull-coord1-k |
+| reference_pbcatom | 参考组 PBC 锚点，0 为自动 | — | 0 | 0 – 不限 | pull-group1-pbcatom |
+| mobile_pbcatom | 移动组 PBC 锚点，0 为自动 | — | 0 | 0 – 不限 | pull-group2-pbcatom |
+| mpi_ranks | MPI rank 总数 | — | 4 | 2 – 32768 | mpirun -np |
+| exchange_steps | 交换尝试间隔 | step | 1000 | 1 – 2147483647 | mdrun -replex |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| seed | 随机种子 | — | 1729 | 1 – 2147483647 | gen-seed, mdrun -reseed |
+| centers_nm | 距离窗口中心列表 | nm | 必填 | — | 工作流验证或内部计算 |
+
+### reus_mbar · REUS 距离自由能 · MBAR
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| begin_ps | 分析起点 | ps | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
+| end_ps | 分析终点 | ps | 1e+20 | 0 – 不限 | 工作流验证或内部计算 |
+| min_overlap | 最小双向状态重叠 | — | 0.01 | 1e-09 – 0.5 | 工作流验证或内部计算 |
+| stride_frames | 抽帧间隔 | frame | 1 | 1 – 100000000 | 工作流验证或内部计算 |
+| bins | 直方图分箱 | — | 30 | 2 – 10000 | 工作流验证或内部计算 |
 
 ### smd · 导向分子动力学 · SMD
 
@@ -264,7 +353,7 @@
 | stride_frames | 抽帧间隔 | frame | 1 | 1 – 100000000 | 工作流验证或内部计算 |
 | bins | 直方图分箱 | — | 30 | 2 – 10000 | 工作流验证或内部计算 |
 
-### fep_sampling · 标量炼金 λ 采样 · FEP
+### fep_sampling · 炼金 λ 采样 · FEP
 
 | 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
 | --- | --- | --- | --- | --- | --- |
@@ -276,6 +365,10 @@
 | temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
 | seed | 随机种子 | — | 1729 | 1 – 2147483647 | gen-seed, mdrun -reseed |
 | allow_zero_transform | 明确允许完全相同的端点 | — | false | — | 工作流验证或内部计算 |
+| lambda_schedule | λ 状态表（留空使用 MDP） | — | [] | — | fep-, coul-, vdw-, bonded-, restraint-lambdas |
+| sc_alpha | 软核 α（-1 使用 MDP） | — | -1.0 | -1 – 100 | sc-alpha |
+| sc_sigma_nm | 软核 σ（0 使用 MDP） | nm | 0.0 | 0 – 100 | sc-sigma |
+| sc_power | 软核 λ 幂指数 | — | "mdp" | mdp, 1, 2 | sc-power |
 
 ### bar · 双态 Bennett 接受率 · BAR
 
@@ -283,6 +376,11 @@
 | --- | --- | --- | --- | --- | --- |
 | begin_ps | 分析起点 | ps | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
 | end_ps | 分析终点 | ps | 1e+20 | 0 – 不限 | 工作流验证或内部计算 |
+| leg_role | 结合循环分支方向 | — | "unassigned" | unassigned, rbfe_complex_a_to_b, rbfe_solution_a_to_b, abfe_solution_decouple, abfe_complex_decouple_restrained, abfe_complex_attach_restraints | 工作流验证或内部计算 |
+| ligand_a | 初始配体 ID（结合循环用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| ligand_b | 终态配体 ID（RBFE 用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| receptor_id | 受体 ID（复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| restraint_id | 约束定义 ID（ABFE 复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
 | stride_frames | 抽帧间隔 | frame | 1 | 1 – 100000000 | 工作流验证或内部计算 |
 | ensemble_reviewed | 已核对每个 λ 的平衡样本与输入单位 | — | false | — | 工作流验证或内部计算 |
 | temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
@@ -294,21 +392,76 @@
 | --- | --- | --- | --- | --- | --- |
 | begin_ps | 分析起点 | ps | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
 | end_ps | 分析终点 | ps | 1e+20 | 0 – 不限 | 工作流验证或内部计算 |
+| leg_role | 结合循环分支方向 | — | "unassigned" | unassigned, rbfe_complex_a_to_b, rbfe_solution_a_to_b, abfe_solution_decouple, abfe_complex_decouple_restrained, abfe_complex_attach_restraints | 工作流验证或内部计算 |
+| ligand_a | 初始配体 ID（结合循环用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| ligand_b | 终态配体 ID（RBFE 用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| receptor_id | 受体 ID（复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| restraint_id | 约束定义 ID（ABFE 复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
 | stride_frames | 抽帧间隔 | frame | 1 | 1 – 100000000 | 工作流验证或内部计算 |
 | ensemble_reviewed | 已核对每个 λ 的平衡样本与输入单位 | — | false | — | 工作流验证或内部计算 |
 | temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
 | min_overlap | 最小双向状态重叠 | — | 0.01 | 1e-09 – 0.5 | 工作流验证或内部计算 |
 | states | 炼金状态数 | — | 必填 | 2 – 250 | 工作流验证或内部计算 |
 
-### ti · 标量路径热力学积分 · TI
+### ti · 热力学积分 · TI
 
 | 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
 | --- | --- | --- | --- | --- | --- |
 | begin_ps | 分析起点 | ps | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
 | end_ps | 分析终点 | ps | 1e+20 | 0 – 不限 | 工作流验证或内部计算 |
+| leg_role | 结合循环分支方向 | — | "unassigned" | unassigned, rbfe_complex_a_to_b, rbfe_solution_a_to_b, abfe_solution_decouple, abfe_complex_decouple_restrained, abfe_complex_attach_restraints | 工作流验证或内部计算 |
+| ligand_a | 初始配体 ID（结合循环用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| ligand_b | 终态配体 ID（RBFE 用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| receptor_id | 受体 ID（复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
+| restraint_id | 约束定义 ID（ABFE 复合物分支用） | — | "unspecified" | — | 工作流验证或内部计算 |
 | stride_frames | 抽帧间隔 | frame | 1 | 1 – 100000000 | 工作流验证或内部计算 |
 | ensemble_reviewed | 已核对每个 λ 的平衡样本与输入单位 | — | false | — | 工作流验证或内部计算 |
 | blocks | 每状态统计块数 | — | 5 | 2 – 1000 | 工作流验证或内部计算 |
+| temperature_K | 外部 TI 数据的采样温度（0 为未声明） | K | 0.0 | 0 – 5000 | 工作流验证或内部计算 |
+
+### rbfe_cycle · 相对结合自由能循环 · RBFE
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| cycle_reviewed | 已核对各分支的端点、方向与参考态 | — | false | — | 工作流验证或内部计算 |
+| net_charge_change_e | 变换净电荷差 | e | 0.0 | — | 工作流验证或内部计算 |
+| additional_correction_kj_mol | 加入最终结合自由能的有符号修正 | kJ/mol | 0.0 | — | 工作流验证或内部计算 |
+| correction_reference | 额外修正方法及出处 | — | "none" | — | 工作流验证或内部计算 |
+| independent_leg_errors_reviewed | 已核对分支误差可独立合成 | — | false | — | 工作流验证或内部计算 |
+| correction_uncertainty_reviewed | 已核对修正项误差 | — | false | — | 工作流验证或内部计算 |
+| correction_se_kj_mol | 额外修正标准误 | kJ/mol | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
+
+### abfe_cycle · 双去耦合结合循环 · ABFE
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| temperature_K | 采样温度 | K | 必填 | 1 – 5000 | 工作流验证或内部计算 |
+| cycle_reviewed | 已核对各分支的端点、方向与参考态 | — | false | — | 工作流验证或内部计算 |
+| net_charge_change_e | 变换净电荷差 | e | 0.0 | — | 工作流验证或内部计算 |
+| additional_correction_kj_mol | 加入最终结合自由能的有符号修正 | kJ/mol | 0.0 | — | 工作流验证或内部计算 |
+| correction_reference | 额外修正方法及出处 | — | "none" | — | 工作流验证或内部计算 |
+| independent_leg_errors_reviewed | 已核对分支误差可独立合成 | — | false | — | 工作流验证或内部计算 |
+| correction_uncertainty_reviewed | 已核对修正项误差 | — | false | — | 工作流验证或内部计算 |
+| correction_se_kj_mol | 额外修正标准误 | kJ/mol | 0.0 | 0 – 不限 | 工作流验证或内部计算 |
+| concentration_M | 标准态浓度 | mol/L | 1.0 | 1e-12 – 100 | 工作流验证或内部计算 |
+| distance_nm | Boresch 距离中心 | nm | 必填 | 1e-06 – 100 | 工作流验证或内部计算 |
+| angle_1_deg | Boresch 夹角 1 中心 | deg | 必填 | 0.001 – 179.999 | 工作流验证或内部计算 |
+| angle_2_deg | Boresch 夹角 2 中心 | deg | 必填 | 0.001 – 179.999 | 工作流验证或内部计算 |
+| k_distance | 距离力常数 | kJ mol⁻¹ nm⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+| k_angle_1 | 夹角 1 力常数 | kJ mol⁻¹ rad⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+| k_angle_2 | 夹角 2 力常数 | kJ mol⁻¹ rad⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+| k_torsion_1 | 扭角 1 力常数 | kJ mol⁻¹ rad⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+| k_torsion_2 | 扭角 2 力常数 | kJ mol⁻¹ rad⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+| k_torsion_3 | 扭角 3 力常数 | kJ mol⁻¹ rad⁻² | 必填 | 1e-08 – 1000000000.0 | 工作流验证或内部计算 |
+
+### rbfe_closure · 相对结合自由能闭合检验 · Cycle Closure
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| ligand_a | 闭合回路配体 A 的 ID | — | 必填 | — | 工作流验证或内部计算 |
+| ligand_b | 闭合回路配体 B 的 ID | — | 必填 | — | 工作流验证或内部计算 |
+| ligand_c | 闭合回路配体 C 的 ID | — | 必填 | — | 工作流验证或内部计算 |
 
 ### wham · 一维伞形 PMF · GROMACS WHAM
 
@@ -322,6 +475,14 @@
 | seed | Bootstrap 随机种子 | — | 1729 | 1 – 2147483647 | -bs-seed |
 | autocorrelation | 估计窗口自相关并加权 | — | false | — | -ac |
 | min_overlap | 相邻窗口归一化重叠下限 | — | 0.01 | 1e-09 – 1.0 | 工作流验证或内部计算 |
+
+### exchange_report · 副本交换诊断图 · Replica Exchange Report
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| title | 图题 | — | "Replica exchange diagnostics" | — | 工作流验证或内部计算 |
+| max_walkers | 最多绘制的副本数 | — | 8 | 1 – 64 | 工作流验证或内部计算 |
+| dpi | PNG 分辨率 | dpi | 180 | 72 – 600 | 工作流验证或内部计算 |
 
 ### pmf_plot · PMF 图表 · PMF Plot
 

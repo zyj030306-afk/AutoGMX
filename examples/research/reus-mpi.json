@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "reus",
+      "method": "reus",
+      "inputs": {
+        "topology": "system.top",
+        "index": "index.ndx",
+        "mdp": "exchange.mdp",
+        "structure": "system.gro",
+        "mpi_launcher": "wsl:/usr/bin/mpirun"
+      },
+      "parameters": {
+        "steps": 400,
+        "mpi_ranks": 3,
+        "exchange_steps": 20,
+        "temperature_K": 300,
+        "force_constant": 120,
+        "centers_nm": [
+          0.48,
+          0.5,
+          0.52
+        ],
+        "reference_group": "A",
+        "mobile_group": "B"
+      }
+    },
+    {
+      "id": "estimate",
+      "method": "reus_mbar",
+      "inputs": {
+        "sampling": {
+          "task": "reus"
+        }
+      },
+      "parameters": {
+        "bins": 3
+      }
+    }
+  ]
+}

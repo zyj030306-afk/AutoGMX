@@ -1,14 +1,17 @@
-"""Native temperature replica exchange using one coupled MPI invocation."""
+"""Native replica exchange using one coupled GROMACS MPI invocation."""
 
 from __future__ import annotations
 
 import csv
+import json
 import math
 import re
 from pathlib import Path
 from random import Random
 
 from .errors import DependencyError, ValidationError
+from .research_fep import export_observations, lambda_decks, parse_dhdl, prepare_fep
+from .research_pulling import _pull_base, numeric_xvg, pull_settings
 from .research_pulling import validate_dynamics_mdp, write_mdp
 
 
@@ -66,20 +69,22 @@ def exchange_events(text, count, stride):
         raise ValidationError("没有完整的实际副本交换记录。")
 
 
-def summarize_exchange(log: Path, output: Path, temps, stride):
-    count = len(temps)
+def summarize_exchange(log: Path, output: Path, labels, stride, *, label_name="temperature_K"):
+    count = len(labels)
     attempts = [0] * (count - 1)
     accepts = [0] * (count - 1)
     walker_at_slot = list(range(count))
     round_trips = [0] * count
     phases = [0] * count
     phases[0] = 1
+    transition_counts = [[0] * count for _ in range(count)]
     with log.open(encoding="utf-8", errors="replace") as lines, output.open(
         "w", newline="", encoding="utf-8"
     ) as handle:
         writer = csv.writer(handle)
-        writer.writerow(["step", "time_ps", "walker", "slot", "temperature_K"])
+        writer.writerow(["step", "time_ps", "walker", "slot", label_name])
         for step, time, tried, swapped in exchange_events(lines, count, stride):
+            previous = {walker: i for i, walker in enumerate(walker_at_slot)}
             for edge in tried:
                 attempts[edge] += 1
             for edge in swapped:
@@ -91,36 +96,38 @@ def summarize_exchange(log: Path, output: Path, temps, stride):
             phases[low] = 1
             if phases[high] == 1:
                 phases[high] = 2
-            writer.writerows((step, time, walker, slot, temps[slot]) for slot, walker in enumerate(walker_at_slot))
+            for slot, walker in enumerate(walker_at_slot):
+                transition_counts[previous[walker]][slot] += 1
+                label = labels[slot]
+                writer.writerow((step, time, walker, slot, json.dumps(label) if isinstance(label, (list, tuple)) else label))
     if not any(attempts):
         raise ValidationError("观察到交换调用，但没有相邻副本交换尝试。")
+    pair_label = {"temperature_K": "temperatures_K", "lambda_state": "lambda_states",
+                  "center_nm": "centers_nm"}[label_name]
     return {"adjacent_exchange": [
-        {"temperatures_K": temps[i:i + 2], "attempts": n, "accepted": accepts[i],
+        {pair_label: labels[i:i + 2], "attempts": n, "accepted": accepts[i],
          "acceptance_fraction": accepts[i] / n if n else None}
         for i, n in enumerate(attempts)
-    ], "round_trips_by_walker": round_trips}
+    ], "round_trips_by_walker": round_trips, "slot_transition_counts": transition_counts}
 
 
-def run_temperature_remd(_method, inputs, params, folder, gmx, command):
+def probe_mpi(gmx, mpi_launcher, command):
     result = command([gmx, "--version"], echo_output=False, timeout=30)
     mpi = re.search(r"(?mi)^MPI library:\s*(\S+)", result.stdout + "\n" + result.stderr)
     if not mpi or mpi[1].casefold() != "mpi":
-        raise DependencyError("T-REMD 需要启用外部 MPI 的 GROMACS。请在 Linux 使用配套 mpirun 与 gmx_mpi。")
-    mpi_launcher = inputs["mpi_launcher"]
+        raise DependencyError("此方法需要启用外部 MPI 的 GROMACS。请使用配套 mpirun 与 gmx_mpi。")
     command([str(mpi_launcher), "--version"], required_inputs=[mpi_launcher], echo_output=False, timeout=30)
+
+
+def run_temperature_remd(_method, inputs, params, folder, gmx, command):
+    probe_mpi(gmx, inputs["mpi_launcher"], command)
     temperatures = temperature_ladder(params["ladder"], params["low_K"], params["high_K"],
                                       params["replicas"], params["temperatures_K"])
-    if params["mpi_ranks"] % len(temperatures):
-        raise ValidationError("MPI rank 总数必须是副本数的整数倍。")
-    every, steps, stride = (params[key] for key in ("exchange_steps", "steps", "stride"))
-    if every >= steps or stride > steps:
-        raise ValidationError("交换间隔须小于运行步数，输出间隔不得超过运行步数。")
     target = [idx for idx, temperature in enumerate(temperatures)
               if math.isclose(temperature, params["target_K"], abs_tol=1e-4, rel_tol=0)]
     if not target:
         raise ValidationError("目标温度须是温度阶梯的实际成员。")
-    topology, ndx, structure = (inputs[key] for key in ("topology", "index", "structure"))
-    base, dt = validate_dynamics_mdp(inputs["mdp"], topology)
+    base, dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"])
     if base["integrator"].casefold() != "md" or base.get("tcoupl", "").casefold() not in {"v-rescale", "nose-hoover"}:
         raise ValidationError("温度交换需要 md 和 v-rescale 或 Nose–Hoover 恒温器。")
     pcoupl = base.get("pcoupl", "no").casefold()
@@ -130,16 +137,35 @@ def run_temperature_remd(_method, inputs, params, folder, gmx, command):
         raise ValidationError("T-REMD 要求恒温且所有副本使用同一无位置约束的哈密顿量。")
     groups = base.get("tc-grps", "System").split()
     seeds = Random(params["seed"]).sample(range(1, 2**31), len(temperatures))
+    stride = params["stride"]
+    decks = [{**base, "nsteps": params["steps"], "init-step": 0, "tinit": 0, "continuation": "no",
+              "gen-vel": "yes", "gen-seed": seed, "gen-temp": temperature,
+              "ref-t": " ".join([str(temperature)] * len(groups)),
+              "nstxout-compressed": stride, "compressed-x-grps": "", "nstenergy": stride}
+             for temperature, seed in zip(temperatures, seeds)]
+    outputs, details = run_mpi_exchange(gmx, command, folder, inputs, params, decks, temperatures)
+    slot = target[0]
+    return outputs, {**details, "temperatures_K": temperatures, "time_step_ps": dt,
+                     "target_temperature_K": temperatures[slot],
+                     "target_trajectory": f"replica-{slot:03d}/trajectory",
+                     "time_semantics": "exchange_discontinuous_temperature_slot",
+                     "interpretation": "A temperature-slot ensemble. Exchange time is unsuitable for kinetics."}
+
+
+def run_mpi_exchange(gmx, command, folder, inputs, params, decks, labels, *, label_name="temperature_K",
+                     extra_outputs=(), extra_args=()):
+    if params["mpi_ranks"] % len(decks):
+        raise ValidationError("MPI rank 总数必须是副本数的整数倍。")
+    every, steps, stride = (params[key] for key in ("exchange_steps", "steps", "stride"))
+    if every >= steps or stride > steps:
+        raise ValidationError("交换间隔须小于运行步数，输出间隔不得超过运行步数。")
+    mpi_launcher, topology, ndx, structure = (inputs[key] for key in ("mpi_launcher", "topology", "index", "structure"))
     tprs, checkpoints, outputs, directories, native_outputs = [], [], {}, [], []
-    for slot, (temperature, seed) in enumerate(zip(temperatures, seeds)):
+    for slot, settings in enumerate(decks):
         directory = folder / f"replica-{slot:03d}"
         directory.mkdir(exist_ok=True)
         directories.append(directory.name)
         mdp = directory / "replica.mdp"
-        settings = {**base, "nsteps": steps, "init-step": 0, "tinit": 0, "continuation": "no",
-                    "gen-vel": "yes", "gen-seed": seed, "gen-temp": temperature,
-                    "ref-t": " ".join([str(temperature)] * len(groups)),
-                    "nstxout-compressed": stride, "compressed-x-grps": "", "nstenergy": stride}
         write_mdp(mdp, settings)
         tpr, effective = directory / "rex.tpr", directory / "effective.mdp"
         command([gmx, "grompp", "-f", str(mdp), "-c", str(structure), "-r", str(structure),
@@ -148,9 +174,11 @@ def run_temperature_remd(_method, inputs, params, folder, gmx, command):
         tprs.append(tpr)
         outputs[f"{directory.name}/tpr"] = tpr
         outputs[f"{directory.name}/effective_mdp"] = effective
-        for role, ext in (("trajectory", "xtc"), ("energy", "edr"), ("log", "log"), ("checkpoint", "cpt"),
-                          ("structure", "gro")):
-            file = directory / f"rex.{ext}"
+        outputs[f"{directory.name}/mdp"] = mdp
+        files = [("trajectory", "rex.xtc"), ("energy", "rex.edr"), ("log", "rex.log"),
+                 ("checkpoint", "rex.cpt"), ("structure", "rex.gro"), *extra_outputs]
+        for role, basename in files:
+            file = directory / basename
             outputs[f"{directory.name}/{role}"] = file
             native_outputs.append(file)
             if role == "checkpoint":
@@ -162,15 +190,91 @@ def run_temperature_remd(_method, inputs, params, folder, gmx, command):
              "-replex", str(every), "-nex", "0", "-reseed", str(params["seed"]),
              "-ntomp", str(params["threads"]), "-nb", "gpu" if params["gpu"] else "cpu",
              "-pme", "cpu", "-bonded", "cpu", "-update", "cpu", "-cpi", "rex.cpt",
-             "-cpt", str(params["checkpoint_minutes"])],
+             "-cpt", str(params["checkpoint_minutes"]), *extra_args],
             cwd=folder, required_inputs=[mpi_launcher, *tprs], expected_outputs=native_outputs,
             checkpoint_paths=checkpoints)
     history = folder / "exchange-history.csv"
     outputs["exchange_history"] = history
-    details = summarize_exchange(outputs["replica-000/log"], history, temperatures, every)
-    slot = target[0]
-    return outputs, {**details, "temperatures_K": temperatures, "time_step_ps": dt,
-                     "target_temperature_K": temperatures[slot],
-                     "target_trajectory": f"replica-{slot:03d}/trajectory",
-                     "time_semantics": "exchange_discontinuous_temperature_slot",
-                     "interpretation": "A temperature-slot ensemble. Exchange time is unsuitable for kinetics."}
+    details = summarize_exchange(outputs["replica-000/log"], history, labels, every, label_name=label_name)
+    return outputs, details
+
+
+def run_h_remd(_method, inputs, params, folder, gmx, command):
+    probe_mpi(gmx, inputs["mpi_launcher"], command)
+    base, dt, protocol = prepare_fep(inputs, params, exchange=True)
+    slot = params["target_state"]
+    if slot >= len(protocol.states):
+        raise ValidationError("目标 λ 槽不在输入状态范围内。")
+    labels = [state[0] if protocol.scalar else list(state) for state in protocol.states]
+    outputs, diagnostics = run_mpi_exchange(
+        gmx, command, folder, inputs, params, lambda_decks(base, protocol, params["seed"]),
+        labels, label_name="lambda_state", extra_outputs=(("dhdl", "dhdl.xvg"),),
+        extra_args=("-dhdl", "dhdl.xvg"),
+    )
+    paths = [outputs[f"replica-{i:03d}/dhdl"] for i in range(len(labels))]
+    outputs.update(export_observations(paths, protocol, params, folder))
+    return outputs, {**protocol.metadata(), **diagnostics, "temperature_K": params["temperature_K"],
+                     "time_step_ps": dt, "time_semantics": "exchange_discontinuous_lambda_slot",
+                     "target_state": slot, "target_trajectory": f"replica-{slot:03d}/trajectory",
+                     "energy_difference_unit": "kT"}
+
+
+def reus_pull_config(base, params, low, high):
+    k = params["force_constant"]
+    config = pull_settings(base, params, center=low, rate=0, steps=params["steps"], k=k, restart=False)
+    coord2 = {key.replace("coord1", "coord2"): value for key, value in config.items()
+              if key.startswith("pull-coord1-")}
+    config.update(coord2)
+    config.update({"pull-ncoords": 2, "pull-coord1-kb": 0, "pull-coord2-init": high,
+                   "pull-coord2-k": 0, "pull-coord2-kb": k})
+    return config
+
+
+def run_reus(_method, inputs, params, folder, gmx, command):
+    from analysis.research_reweighting import R
+
+    probe_mpi(gmx, inputs["mpi_launcher"], command)
+    coords, dt = _pull_base(inputs, params)
+    if any(key.endswith("-lambdas") and val.strip() for key, val in coords.items()):
+        raise ValidationError("REUS 使用由距离窗口推导的约束 λ，请移除基础 MDP 里其他炼金分量。")
+    centers = params["centers_nm"]
+    if (not 2 <= len(centers) <= 64 or any(type(c) not in (int, float) or not 0 <= c <= 100 for c in centers)
+            or any(b <= a for a, b in zip(centers, centers[1:]))):
+        raise ValidationError("REUS 需要 2–64 个递增的距离中心，单位 nm。")
+    low, high = centers[0], centers[-1]
+    k = params["force_constant"]
+    lambdas = [(c-low)/(high-low) for c in centers]
+    lam_params = {**params, "lambda_schedule": [{"restraint": value} for value in lambdas],
+                  "sc_alpha": -1.0, "sc_sigma_nm": 0.0, "sc_power": "mdp"}
+    base, _, protocol = prepare_fep(inputs, lam_params, exchange=True)
+    config = reus_pull_config(base, params, low, high)
+    outputs, diagnostics = run_mpi_exchange(
+        gmx, command, folder, inputs, params, lambda_decks(config, protocol, params["seed"]),
+        centers, label_name="center_nm", extra_outputs=(("dhdl", "dhdl.xvg"), ("pullx", "pullx.xvg")),
+        extra_args=("-dhdl", "dhdl.xvg", "-px", "pullx.xvg"),
+    )
+    # Check the engine-computed foreign-state energy differences against the
+    # two interpolating harmonic restraints, including the state constants.
+    rt = R * params["temperature_K"]
+    coordinate_table = folder / "reus-distances.csv"
+    with coordinate_table.open("w", newline="", encoding="ascii") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["slot", "time_ps", "distance_nm"])
+        for slot, own in enumerate(lambdas):
+            prefix = f"replica-{slot:03d}"
+            native = parse_dhdl(outputs[f"{prefix}/dhdl"], protocol, slot, params["temperature_K"])
+            coordinates = numeric_xvg(outputs[f"{prefix}/pullx"], columns=3)
+            for (time, _, energies), (ct, left, right) in zip(native, coordinates, strict=True):
+                if abs(time-ct) > 5.01e-5 or abs(left-right) > 1e-6:
+                    raise ValidationError("REUS 两个约束应使用同一反应坐标，并与 DHDL 时间匹配。")
+                derivative = 0.5*k*((left-high)**2 - (left-low)**2)
+                tolerance = 1e-5 + 1e-5*k*(high-low)/rt
+                if any(abs(energy - (wanted-own)*derivative/rt) > tolerance
+                       for energy, wanted in zip(energies, lambdas)):
+                    raise ValidationError("REUS 的原生外来能量与所声明的约束模型不一致。")
+                writer.writerow([slot, time, left])
+    outputs["coordinates"] = coordinate_table
+    return outputs, {**diagnostics, "centers_nm": centers, "force_constant": k, "time_step_ps": dt,
+                     "temperature_K": params["temperature_K"],
+                     "time_semantics": "exchange_discontinuous_umbrella_slot",
+                     "bias_model": "linear_interpolation_of_two_harmonic_distances"}

@@ -2,6 +2,10 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## v0.6.39 · 副本交换与炼金分析预览
+
+[发布说明](v0.6.39.md) · [操作与验证](ADVANCED_RESEARCH_IMPLEMENTATION.md)
+
 ## v0.6.38 · 高级科研工作流预览
 
 [发布说明](v0.6.38.md) · [操作与科学验证](ADVANCED_RESEARCH_IMPLEMENTATION.md) · [方法与参数矩阵](ADVANCED_RESEARCH_METHODS.md)

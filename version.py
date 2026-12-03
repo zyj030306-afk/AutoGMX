@@ -7,5 +7,5 @@ metadata so extracted archives never advertise conflicting versions.
 
 from __future__ import annotations
 
-__version__ = "0.6.38"
+__version__ = "0.6.39"
 VERSION = __version__
