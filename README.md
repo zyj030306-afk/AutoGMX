@@ -1,16 +1,16 @@
 # AutoGMX
 
-基于 GROMACS 的桌面工具，提供分子动力学模拟、轨迹分析和分子对接。
+基于 GROMACS 的桌面工作台，支持分子对接、分子动力学和轨迹分析。
 
-## 最新版 v0.6.37 · GUI V20
+## 下载 v0.6.38 预览
 
-仓库为私有，请登录有访问权限的 GitHub 账号。下载后完整解压，再按下表启动。
-
-| 平台 | 压缩包 | 解压后启动 |
+| 平台 | 压缩包 | 校验 |
 | --- | --- | --- |
-| Windows | [下载](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.37/AutoGMX-Source-v0.6.37.zip) · [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.37/AutoGMX-Source-v0.6.37.zip.sha256) | 双击 `AutoGMX.bat` |
-| Linux | [下载](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.37/AutoGMX-Linux-v0.6.37.tar.gz) · [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.37/AutoGMX-Linux-v0.6.37.tar.gz.sha256) | 执行 `bash ./AutoGMX.sh` |
+| Windows | [源码 ZIP](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.38/AutoGMX-Source-v0.6.38.zip) | [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.38/AutoGMX-Source-v0.6.38.zip.sha256) |
+| Linux | [桌面 TAR.GZ](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.38/AutoGMX-Linux-v0.6.38.tar.gz) | [SHA-256](https://github.com/zyj030306-afk/AutoGMX/releases/download/v0.6.38/AutoGMX-Linux-v0.6.38.tar.gz.sha256) |
 
-本版加快了长轨迹比较，并扩展了 GROMACS 自动测速的 GPU 任务组合。Vina 受体和配体均可拖入 PDB。
+1. 完整解压到独立文件夹。
+2. Windows 双击 AutoGMX.bat。Linux 在桌面终端执行 ./AutoGMX.sh。
+3. 在左侧打开「高级科研工作流」。首次试用可导入 examples/research/pulling-pmf.json。
 
-[最新发布与更新说明](https://github.com/zyj030306-afk/AutoGMX/releases/latest) · [源码与历史记录](https://github.com/zyj030306-afk/AutoGMX/tree/main)
+[发布说明](https://github.com/zyj030306-afk/AutoGMX/releases/tag/v0.6.38) · [操作与验证范围](https://github.com/zyj030306-afk/AutoGMX/blob/main/docs/updates/ADVANCED_RESEARCH_IMPLEMENTATION.md) · [源码](https://github.com/zyj030306-afk/AutoGMX/tree/main)
