@@ -39,6 +39,13 @@
 | exchange_report | 副本交换诊断图 · Replica Exchange Report | 结果可视化 · Visualization and Reporting | visualization | temperature=temperature_replica_exchange（可选）；hamiltonian=scalar_lambda_sampling（可选）；umbrella=gromacs_reus_sampling（可选） | replica_exchange_report | Matplotlib | WSL 外部 MPI 小体系实跑 |
 | exchange_demux | 副本轨迹解复用 · Replica Demultiplexing | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | temperature、hamiltonian、umbrella 三选一 | replica_exchange_walker_trajectories | Python / GROMACS XTC | 三类 WSL 外部 MPI 小体系实跑及 `gmx check` |
 | exchange_energy | 温度副本势能重叠 · T-REMD Energy Overlap | 统计与动力学 · Statistical and Kinetic Analysis | trajectory_analysis | temperature=temperature_replica_exchange | replica_exchange_energy_overlap | GROMACS / NumPy | WSL 外部 MPI 的 T-REMD 原生 EDR |
+| infrequent_metad | 低频元动力学 · Infrequent MetaD | 分子动力学模拟 | enhanced_sampling | 拓扑、索引、MDP、起始结构、PLUMED 内核（可选） | infrequent_metadynamics_first_passages | GROMACS / PLUMED | WSL 原生加速因子和真实首次到达 |
+| infrequent_statistics | 首次到达时间统计 | 统计与动力学 | kinetic_analysis | sampling=infrequent_metadynamics_first_passages | infrequent_metadynamics_statistics | SciPy | 手算事件、右删失与合成指数样本 |
+| bpmd | 结合姿势元动力学 · Binding Pose MetaD | 分子动力学模拟 | enhanced_sampling | 拓扑、索引、MDP、起始结构、参考姿势与 PLUMED 内核（可选） | binding_pose_metadynamics_replicates | GROMACS / PLUMED | WSL 真实 RMSD 偏置与接触输出 |
+| bpmd_score | 结合姿势稳定性 | 轨迹与结构 | trajectory_analysis | sampling=binding_pose_metadynamics_replicates | binding_pose_stability_metrics | Python | WSL 原生 COLVAR 及独立统计 |
+| funnel_metad | 漏斗良调元动力学 · Funnel MetaD | 分子动力学模拟 | enhanced_sampling | 拓扑、索引、MDP、起始结构、PLUMED 内核（可选） | funnel_metadynamics_sampling | GROMACS / PLUMED | WSL 原生轴向、径向、墙势解析参考 |
+| funnel_pmf | 漏斗轴向自由能 | 自由能 | free_energy_estimation | sampling=funnel_metadynamics_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | WSL 真实 HILLS 生成轴向 PMF |
+| funnel_binding | 漏斗标准态结合自由能 | 自由能 | free_energy_estimation | pmf=metadynamics_fes（漏斗约束系综） | funnel_standard_binding_estimate | SciPy | 横截面积积分和恒定 PMF 解析检查 |
 | pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 
 ## 参数支持

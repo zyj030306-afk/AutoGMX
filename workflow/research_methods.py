@@ -49,6 +49,12 @@ class DataType(str, Enum):
     WALKER_TRAJECTORIES = "replica_exchange_walker_trajectories"
     EXCHANGE_ENERGY = "replica_exchange_energy_overlap"
     BIASED = "plumed_biased_sampling"
+    INFREQUENT_RUN = "infrequent_metadynamics_first_passages"
+    INFREQUENT_STATS = "infrequent_metadynamics_statistics"
+    BPMD_RUN = "binding_pose_metadynamics_replicates"
+    BPMD_SCORE = "binding_pose_stability_metrics"
+    FUNNEL_RUN = "funnel_metadynamics_sampling"
+    FUNNEL_BINDING = "funnel_standard_binding_estimate"
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
     FES = "metadynamics_fes"
@@ -233,6 +239,8 @@ _METAD_PARAMETERS = {
 
 
 _TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
+_BIAS_FACTOR = Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR")
+_REPLICATES = Parameter("独立重复次数", int, default=10, minimum=2, maximum=128)
 _STRIDE = Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=10**8,
                     hint="可依据自相关时间增大抽帧间隔。")
 _OVERLAP = Parameter("最小双向状态重叠", float, default=0.01, minimum=1e-9, maximum=0.5)
@@ -362,6 +370,84 @@ METHODS = MappingProxyType({method.id: method for method in (
             "walker_read_stride": Parameter("读取共享偏置的步数间隔", int, "step", default=500, minimum=1,
                                             maximum=2**31-1, native="WALKERS_RSTRIDE")},
            DataType.BIASED, validation_status="plumed_smoke"),
+    Method("infrequent_metad", "低频元动力学 · Infrequent MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS,
+           {**_DYNAMICS, "temperature_K": _TEMPERATURE, "bias_factor": _BIAS_FACTOR, "seed": _SEED,
+            "replicates": _REPLICATES, "cvs": _METAD_PARAMETERS["cvs"],
+            "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"], "pace": _METAD_PARAMETERS["pace"],
+            "source_bounds": Parameter("起始盆地 CV 区间", list, hint='按 CV 顺序，例如 [[0.35,0.45]]。'),
+            "target_bounds": Parameter("目标盆地 CV 区间", list, hint='按 CV 顺序，例如 [[0.6,1.5]]。')},
+           DataType.INFREQUENT_RUN, validation_status="plumed_smoke"),
+    Method("infrequent_statistics", "首次到达时间统计 · Infrequent MetaD Statistics", Category.STATISTICS,
+           Execution.KINETICS, "SciPy", (),
+           {"sampling": Input("低频元动力学结果清单", DataType.INFREQUENT_RUN, (".json",))},
+           {"min_events": Parameter("进入分布检验所需的最少事件", int, default=20, minimum=5, maximum=128),
+            "significance": Parameter("显著性水平", float, default=0.05, minimum=0.001, maximum=0.25),
+            "bootstrap_repeats": Parameter("参数 Bootstrap 次数", int, default=2000, minimum=200, maximum=100000),
+            "bootstrap_seed": _SEED,
+            "kinetic_assumptions_reviewed": Parameter("已核对起始系综、CV 和过渡态偏置条件", bool, default=False)},
+           DataType.INFREQUENT_STATS, validation_status="analytical_reference"),
+    Method("bpmd", "结合姿势元动力学 · Binding Pose MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"),
+           {**_PLUMED_INPUTS, "reference": Input("同原子映射参考姿势（默认起始结构）", DataType.TARGET,
+                                                (".gro", ".pdb"), required=False)},
+           {**_DYNAMICS, "temperature_K": _TEMPERATURE, "seed": _SEED, "replicates": _REPLICATES,
+            "pose_label": Parameter("姿势标识", str),
+            "colvar_stride": _COLVAR_STRIDE, "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"],
+            "pace": _METAD_PARAMETERS["pace"],
+            "sigma_nm": Parameter("配体 RMSD 的 Gaussian 宽度", float, "nm", minimum=1e-9, native="METAD SIGMA"),
+            "align_group": Parameter("受体对齐 NDX 组", str, native="RMSD REFERENCE occupancy"),
+            "measure_group": Parameter("配体测量 NDX 组", str, native="RMSD REFERENCE B-factor"),
+            "anchor_atom": Parameter("拟合组内靠近配体的周期边界锚点", int, minimum=1, native="WRAPAROUND AROUND"),
+            "target_mapping_reviewed": Parameter("已核对参考原子映射、拟合组顺序和 PBC 镜像", bool, default=False),
+            "contacts": Parameter("接触或氢键原子列表", list, default=[], native="DISTANCE, ANGLE",
+                                  hint='接触 [{"kind":"contact","atoms":[1,10]}]。氢键原子顺序为供体、氢、受体。')},
+           DataType.BPMD_RUN, validation_status="plumed_smoke"),
+    Method("bpmd_score", "结合姿势稳定性 · Pose Stability", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "Python", (), {"sampling": Input("BPMD 重复结果清单", DataType.BPMD_RUN, (".json",))},
+           {**_ANALYSIS_TIME,
+            "rmsd_tolerance_nm": Parameter("RMSD 容差", float, "nm", default=0.2, minimum=1e-9),
+            "min_pose_fraction": Parameter("低于 RMSD 容差的最小帧比例", float, default=0.5, minimum=0, maximum=1),
+            "contact_distance_nm": Parameter("接触距离上限", float, "nm", default=0.45, minimum=1e-9),
+            "hbond_distance_nm": Parameter("氢键供体–受体距离上限", float, "nm", default=0.35, minimum=1e-9),
+            "hbond_angle_deg": Parameter("氢键 D–H–A 角下限", float, "deg", default=150, minimum=0, maximum=180),
+            "min_contact_persistence": Parameter("起始接触平均保持率下限", float, default=0.5, minimum=0, maximum=1)},
+           DataType.BPMD_SCORE, validation_status="plumed_smoke"),
+    Method("funnel_metad", "漏斗良调元动力学 · Funnel MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS,
+           {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE, "temperature_K": _TEMPERATURE, "bias_factor": _BIAS_FACTOR,
+            "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"], "pace": _METAD_PARAMETERS["pace"],
+            "sigma_nm": Parameter("轴向投影 Gaussian 宽度", float, "nm", minimum=1e-9, native="METAD SIGMA"),
+            "align_group": Parameter("受体对齐 NDX 组", str, native="FIT_TO_TEMPLATE"),
+            "ligand_group": Parameter("配体质心 NDX 组", str, native="COM"),
+            "anchor_atom": Parameter("拟合组内靠近配体的周期边界锚点", int, minimum=1, native="WRAPAROUND AROUND"),
+            "axis_start_nm": Parameter("轴原点 [x,y,z]", list, "nm", hint="坐标来自起始结构参考系。"),
+            "axis_end_nm": Parameter("溶剂方向上的轴定向点 [x,y,z]", list, "nm"),
+            "z_min_nm": Parameter("轴向下壁", float, "nm", native="LOWER_WALLS AT"),
+            "z_max_nm": Parameter("轴向上壁", float, "nm", native="UPPER_WALLS AT"),
+            "switch_nm": Parameter("锥体到圆柱的切换投影", float, "nm"),
+            "cone_angle_deg": Parameter("圆锥半角", float, "deg", minimum=0.001, maximum=89),
+            "radius_nm": Parameter("圆柱半径", float, "nm", minimum=1e-6, maximum=100),
+            "radial_kappa": Parameter("径向墙系数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-6, native="UPPER_WALLS KAPPA"),
+            "axial_kappa": Parameter("轴向墙系数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-6),
+            "geometry_reviewed": Parameter("已核对漏斗轴、周期像和模拟盒余量", bool, default=False)},
+           DataType.FUNNEL_RUN, validation_status="plumed_smoke"),
+    Method("funnel_pmf", "漏斗轴向自由能 · Funnel PMF", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "PLUMED sum_hills", (),
+           {"sampling": Input("漏斗元动力学结果", DataType.FUNNEL_RUN, (".json",)),
+            "plumed": Input("本机 PLUMED 命令行程序", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
+           {"bins": Parameter("轴向网格分箱数", int, default=200, minimum=10, maximum=500),
+            "bound_region_nm": Parameter("锥体内结合区 [下界,上界]", list, "nm"),
+            "bulk_region_nm": Parameter("圆柱内体相区 [下界,上界]", list, "nm")},
+           DataType.FES, validation_status="plumed_smoke"),
+    Method("funnel_binding", "漏斗标准态结合自由能 · Funnel Binding Estimate", Category.FREE_ENERGY,
+           Execution.ESTIMATION, "SciPy", (), {"pmf": Input("已有漏斗轴向 PMF", DataType.FES, (".json",))},
+           {"concentration_M": Parameter("标准态浓度", float, "mol/L", default=1, minimum=1e-12, maximum=100),
+            "bulk_flatness_kj_mol": Parameter("体相平台允许起伏", float, "kJ/mol", default=2.5, minimum=0),
+            "min_region_frames": Parameter("每个区间最少 COLVAR 帧数", int, default=20, minimum=2),
+            "min_transitions": Parameter("两区之间最少切换次数", int, default=4, minimum=2),
+            "assumptions_reviewed": Parameter("已核对收敛、结合区未受限及体相区无受体作用", bool, default=False)},
+           DataType.FUNNEL_BINDING, validation_status="analytical_reference"),
     Method("metad_fes", "从 HILLS 重构自由能景观 · MetaD FES", Category.FREE_ENERGY, Execution.ESTIMATION,
            "PLUMED sum_hills", (),
            {"sampling": Input("已有 MetaD 结果清单", DataType.BIASED, (".json",)),

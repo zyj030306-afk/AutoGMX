@@ -12,3 +12,9 @@
 ## 三窗口 REUS
 
 导入 reus-mpi.json，把 mpi_launcher 改为与所选 GROMACS 配套的 mpirun 绝对路径。Windows 使用 WSL 时，Linux 路径可写作 wsl:/绝对路径。直接在 Linux 启动桌面版时，写普通绝对路径。勾选 reus 与 estimate 可试运行交换和 PMF，或在已有交换输出后只运行 estimate。
+
+## 新增 MetaD 示例
+
+- [infrequent-events.json](infrequent-events.json) 使用两粒子体系，演示逐步加速因子、首次到达和右删失统计。示例重复数只用于运行验证。
+- [pose-funnel.json](pose-funnel.json) 使用四原子体系，演示独立的姿势采样、接触保持率和漏斗采样。可继续添加「漏斗轴向自由能」任务，选择两个互不重叠的轴向区间，如 `[0.10,0.28]` 和 `[0.35,0.60]`，并指定已有 PLUMED 命令行程序。样例不适用于定量结合自由能。
+- 在 Windows 使用 WSL 时，选用现有 PLUMED GROMACS 构建。需要显式内核的环境，在采样任务的 PLUMED 内核栏填写 `wsl:/.../libplumedKernel.so`。分析任务可以按需独立运行。

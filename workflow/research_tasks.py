@@ -271,16 +271,21 @@ def run_plan(
     """Run selected nodes, with verified existing dependencies and no implicit MD."""
     from analysis.research_analysis import run_endpoint, run_trajectory
     from analysis.research_binding import run_binding_cycle, run_rbfe_closure
+    from analysis.research_bpmd import run_bpmd_score
     from analysis.research_estimators import run_pmf_plot, run_wham
     from analysis.research_exchange_energy import run_exchange_energy
     from analysis.research_exchange_report import run_exchange_report
     from analysis.research_exchange_trajectories import run_exchange_demux
     from analysis.research_fes_plot import run_fes_plot
+    from analysis.research_funnel import run_funnel_binding, run_funnel_pmf
+    from analysis.research_infrequent import run_infrequent_statistics
     from analysis.research_kinetics import run_msm, run_tica, run_vamp
     from analysis.research_tpt import run_tpt
     from analysis.research_reweighting import run_alchemical_bar_mbar, run_reus_mbar, run_ti, run_umbrella_mbar
     from .research_awh import extract_awh, run_awh
+    from .research_bpmd import run_bpmd
     from .research_fep import run_fep
+    from .research_infrequent import run_infrequent_metad
     from .research_path_metad import extract_tmd_path
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
@@ -347,7 +352,10 @@ def run_plan(
                   "exchange_report": run_exchange_report, "exchange_demux": run_exchange_demux,
                   "exchange_energy": run_exchange_energy,
                   "tmd_path": extract_tmd_path, "mw_metad": run_walkers, "fes_plot": run_fes_plot,
-                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad")}}
+                  "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,
+                  "bpmd": run_bpmd, "bpmd_score": run_bpmd_score,
+                  "funnel_pmf": run_funnel_pmf, "funnel_binding": run_funnel_binding,
+                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad", "funnel_metad")}}
         probed = {}
         produced = {}
 

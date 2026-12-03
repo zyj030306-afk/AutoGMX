@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "infrequent",
+      "method": "infrequent_metad",
+      "inputs": {"structure": "system.gro", "topology": "system.top", "index": "index.ndx", "mdp": "base.mdp"},
+      "parameters": {
+        "steps": 1000, "stride": 20, "replicates": 2, "seed": 1729, "temperature_K": 300,
+        "bias_factor": 8, "height_kj_mol": 0.05, "pace": 200,
+        "cvs": [{"kind": "distance", "atoms": [1, 2], "sigma": 0.03}],
+        "source_bounds": [[0.48, 0.52]], "target_bounds": [[0.63, 1.5]]
+      }
+    },
+    {
+      "id": "events",
+      "method": "infrequent_statistics",
+      "inputs": {"sampling": {"task": "infrequent"}}
+    }
+  ]
+}

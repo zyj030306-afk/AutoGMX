@@ -142,6 +142,38 @@ def test_native_multiple_walkers_exchange_hills_and_reconstruct_fes(tmp_path):
     assert len(list((root / "tasks" / "walk").glob("attempt-*"))) == 1
 
 
+@pytest.mark.integration
+def test_native_bpmd_recovers_ligand_displacement_in_protein_frame(tmp_path):
+    gmx = os.environ.get("AUTOGMX_TEST_PLUMED_GMX")
+    kernel = os.environ.get("AUTOGMX_TEST_PLUMED_KERNEL")
+    if not all((gmx, kernel)):
+        pytest.skip("Requires GROMACS with a loadable PLUMED kernel")
+    inputs = {**_make_structure(tmp_path), "plumed_kernel": kernel, "reference": str(tmp_path / "target.gro")}
+    index = Path(inputs["index"])
+    index.write_text(index.read_text() + "[ Ligand ]\n4\n")
+    params = {"pose_label": "tetrahedron-shift", "steps": 160, "stride": 20, "colvar_stride": 10,
+              "height_kj_mol": .05, "sigma_nm": .03, "pace": 20, "temperature_K": 300, "replicates": 2,
+              "align_group": "Fit", "measure_group": "Ligand", "anchor_atom": 1, "target_mapping_reviewed": True,
+              "contacts": [{"kind": "contact", "atoms": [1, 4]}, {"kind": "hbond", "atoms": [1, 2, 4]}]}
+    tasks = [{"id": "pose", "method": "bpmd", "inputs": inputs, "parameters": params},
+             {"id": "score", "method": "bpmd_score", "inputs": {"sampling": {"task": "pose"}},
+              "parameters": {"begin_ps": .02, "contact_distance_nm": 1.5, "hbond_distance_nm": 1.5,
+                             "hbond_angle_deg": 0}}]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "native-bpmd"
+    result = run_plan(plan, ["pose"], root, gmx=gmx, emit=lambda _: None)
+    info, files = read_bundle(result["pose"], DataType.BPMD_RUN)
+    for role in info["metadata"]["colvar_roles"]:
+        fields, first, *_ = files[role].read_text().splitlines()
+        assert {"pose", "d1", "d2", "a2"} <= set(fields.split())
+        assert float(first.split()[1]) == pytest.approx(.06, abs=1e-6)
+    result = run_plan(plan, ["score"], root, gmx="", emit=lambda _: None)
+    data, artifacts = read_bundle(result["score"], DataType.BPMD_SCORE)
+    assert data["metadata"]["mean_replicate_baseline_contact_persistence"] == pytest.approx(1)
+    assert data["metadata"]["mean_replicate_rmsd_nm"] > 0
+    assert len(artifacts["contact_metrics"].read_text().splitlines()) == 5
+
+
 
 @pytest.mark.parametrize("dims", [1, 2])
 def test_fes_plot_reuses_existing_grid_without_plumed(tmp_path, dims):

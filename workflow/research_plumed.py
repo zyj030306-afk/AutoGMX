@@ -40,7 +40,14 @@ def _atom_list(atoms):
     return ",".join(str(atom) for atom in atoms)
 
 
-def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered):
+def image_ligand(align, ligand, anchor):
+    if set(ligand).intersection(align) or anchor not in align:
+        raise ValidationError("受体拟合组须与配体组分离，PBC 锚点须在拟合组内。")
+    return [f"WHOLEMOLECULES ENTITY0={_atom_list(align)}",
+            f"WRAPAROUND ATOMS={_atom_list(ligand)} AROUND={anchor} GROUPBY={len(ligand)}"]
+
+
+def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered, acceleration=False):
     if not 1 <= len(cvs) <= 4:
         raise ValidationError("MetaD 支持 1–4 个 CV。")
     lines = ["UNITS LENGTH=nm ENERGY=kj/mol TIME=ps"]
@@ -99,9 +106,15 @@ def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered):
     meta = f"meta: METAD ARG={args} SIGMA={widths_string} HEIGHT={params['height_kj_mol']} PACE={params['pace']} FILE=HILLS"
     if well_tempered:
         meta += f" TEMP={params['temperature_K']} BIASFACTOR={params['bias_factor']}"
+    if acceleration:
+        meta += " ACCELERATION"
     lines.append(meta)
     written = [*labels, "meta.bias", *wall_biases]
-    lines.append(f"PRINT ARG={','.join(written)} STRIDE={params['colvar_stride']} FILE=COLVAR")
+    if acceleration:
+        written.append("meta.acc")
+        lines.append(f"PRINT ARG={','.join(written)} STRIDE=1 FILE=COLVAR FMT=%.16g")
+    else:
+        lines.append(f"PRINT ARG={','.join(written)} STRIDE={params['colvar_stride']} FILE=COLVAR")
     return "\n".join(lines) + "\n", units
 
 
@@ -226,6 +239,14 @@ def run_plumed(method, inputs, params, folder, gmx, command):
         outputs["hills"] = folder / "HILLS"
         native_inputs.append(path_reference)
         metadata.update(details)
+    elif method == "funnel_metad":
+        from .research_funnel import build_funnel
+
+        _check_thermostat(base, params["temperature_K"])
+        text, reference, details = build_funnel(inputs, params, folder)
+        outputs["hills"] = folder / "HILLS"
+        native_inputs.append(reference)
+        metadata.update(details)
     elif method == "tmd":
         target = folder / "target-reference.pdb"
         _target_reference(inputs["structure"], inputs["target"], inputs["index"], params, target)
@@ -270,6 +291,8 @@ def run_plumed(method, inputs, params, folder, gmx, command):
         metadata["deposited_hills"] = _plumed_table(files["hills"])[1]
         if method == "path_metad":
             files["path_reference"] = path_reference
+        if method == "funnel_metad":
+            files["funnel_reference"] = reference
     return files, metadata
 
 

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "pose",
+      "method": "bpmd",
+      "inputs": {"structure": "pose-funnel.gro", "topology": "pose-funnel.top", "index": "pose-funnel.ndx", "mdp": "base.mdp"},
+      "parameters": {
+        "pose_label": "tetrahedron", "steps": 160, "stride": 20, "pace": 20,
+        "height_kj_mol": 0.05, "temperature_K": 300, "sigma_nm": 0.03, "replicates": 2,
+        "align_group": "Fit", "measure_group": "Ligand", "anchor_atom": 1,
+        "target_mapping_reviewed": true, "contacts": [{"kind": "contact", "atoms": [1, 4]}]
+      }
+    },
+    {
+      "id": "pose_score",
+      "method": "bpmd_score",
+      "inputs": {"sampling": {"task": "pose"}},
+      "parameters": {"begin_ps": 0.06}
+    },
+    {
+      "id": "funnel",
+      "method": "funnel_metad",
+      "inputs": {"structure": "pose-funnel.gro", "topology": "pose-funnel.top", "index": "pose-funnel.ndx", "mdp": "base.mdp"},
+      "parameters": {
+        "steps": 160, "stride": 20, "pace": 20, "height_kj_mol": 0.05, "temperature_K": 300,
+        "bias_factor": 8, "sigma_nm": 0.04, "align_group": "Fit", "ligand_group": "Ligand", "anchor_atom": 1,
+        "axis_start_nm": [1, 1.15, 1], "axis_end_nm": [1, 1.15, 2], "z_min_nm": 0.05,
+        "z_max_nm": 0.9, "switch_nm": 0.3, "radius_nm": 0.1, "cone_angle_deg": 30,
+        "radial_kappa": 1000, "axial_kappa": 1000, "geometry_reviewed": true
+      }
+    }
+  ]
+}

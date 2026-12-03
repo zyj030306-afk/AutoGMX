@@ -249,6 +249,13 @@ class ResearchPage(QWidget):
                     "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
                     "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
                     "centers_nm": '[0.45, 0.50, 0.55]',
+                    "source_bounds": '[[0.35, 0.45]]',
+                    "target_bounds": '[[0.6, 1.5]]',
+                    "contacts": '[{"kind": "contact", "atoms": [1, 10]}]',
+                    "axis_start_nm": '[1.0, 1.15, 1.0]',
+                    "axis_end_nm": '[1.0, 1.15, 2.0]',
+                    "bound_region_nm": '[0.10, 0.28]',
+                    "bulk_region_nm": '[0.35, 0.60]',
                 }
                 field.setPlaceholderText(samples.get(name, "[]"))
             elif spec.choices:

@@ -18,6 +18,9 @@
     T-REMD → 温度副本势能重叠
     TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES → FES 图表
     MetaD / WT-MetaD / Multiple Walkers → HILLS → FES → FES 图表
+    Infrequent MetaD → 首次到达时间统计
+    Binding Pose MetaD → 姿势稳定性
+    Funnel MetaD → 漏斗轴向 PMF → FES 图表或标准态结合自由能
     MSM → TPT
 
 可以导入各步骤结果清单并只执行后面的分析。WHAM / Umbrella MBAR 的「配对已有窗口」可把外部 TPR 与同一窗口的 pullx 绑定成清单。计算时检查真实 TPR 中的中心、力常数、拉伸原子组、拓扑和主要系综参数。叠加偏置或重叠不足会阻断对应估计。原始输入归属和系综可比性仍需由操作者核对。用于筛选的时间以 ps 表示。
@@ -72,6 +75,24 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 
 「从 HILLS 重构自由能景观」可读取一维或二维、无额外墙势的受支持 MetaD 结果。多行者模式逐一纳入全部已登记 HILLS。图表任务读取已有 FES，接受新的图题、色图和分辨率，可独立导出 CSV、PNG、SVG 和 PDF。Windows 使用 WSL 内核时在方法输入填写 wsl:/绝对路径，纯绘图可直接用 Windows Python。
 
+## 低频元动力学
+
+选择「低频元动力学」，填写按 CV 顺序排列的起始和目标区间。区间互不重叠，当前接受无额外墙势的 1–4 个 CV。每个重复使用相同的起始坐标、独立的速度与动力学随机种子，以及独立的 HILLS。各重复最多运行至设定步数。逐步输出的 COLVAR 保留首次进入目标区时的 PLUMED 原生平均加速因子，重标定时间为进入时刻乘该因子。未进入目标区的重复按最大运行时长登记为右删失。逐步输出会增加磁盘占用。
+
+「首次到达时间统计」可独立读取结果。分布检验对拟合指数分布做参数 Bootstrap，并对每个模拟样本重新拟合均值。仅在没有删失、事件数达标、未见最后离开起始区至到达目标之间的 Gaussian 沉积、通过分布检验且用户已核对科研前提时，才报告平均首次到达时间及指数模型区间。沉积筛查和分布检验均无法确定过渡态实际受到的偏置。生产计算需要单独确认起始系综、选择的 CV、沉积间隔和过渡态区域的影响。
+
+## 结合姿势元动力学
+
+每个 BPMD 任务使用一个已准备的复合物姿势，可选同原子映射的外部参考。通过工作流将多个姿势建成多个可独立运行的任务。每个任务可指定受体对齐组、完整的配体测量组、靠近配体的受体周期边界锚点、Gaussian 参数及独立重复次数。PLUMED 在受体拟合后偏置配体 RMSD，输出每个重复的 HILLS 和 COLVAR。输入接触是配体和受体间两个原子编号，氢键输入按供体、氢、受体编号。
+
+「结合姿势稳定性」独立设置分析时间范围、距离和角度界值、RMSD 容差与保持率。可查看每个重复的均值、RMSD 容差内帧比例、起始接触或氢键的占有率。含多个姿势的工作流可并列查看各任务输出。该实现用用户列出的几何接触和氢键判据，并采用所选分析区间。文献或商业软件中的自动水网络平衡、对称原子重映射和复合评分仍需独立处理。
+
+## 漏斗元动力学
+
+输入受体拟合组、配体质心组和受体锚点。轴原点与定向点在输入结构的参考坐标系给出，单位为 nm。正方向指向溶剂。轴向限制由上下壁定义，锥半角、切换位置和圆柱半径控制形状。实现使用 PLUMED 通用动作构造解析漏斗。轴向进度是唯一受 MetaD 沉积偏置的坐标，径向距离与静态墙势随 COLVAR 输出。配置时须核对配体在选定周期像下能完整访问结合区、通道和圆柱区。
+
+另建「漏斗轴向自由能」任务，选择锥体内结合区、圆柱内体相区和 PLUMED 可执行文件。用 `sum_hills` 重构的是漏斗约束系综的一维 PMF，同时输出两个区间的帧数与切换数。已有 PMF 可独立绘图，或在「漏斗标准态结合自由能」选择标准浓度和平台容差。修正使用软径向壁的有效横截面积积分。计算前会检查区域采样数、切换数和体相平台，并要求用户核对独立收敛、结合区未截断、圆柱体相区没有显著受体相互作用。已用原生小体系核对坐标及力场势能，并用解析数据核对标准态修正。真实蛋白质–配体体系的定量基准仍待完成。
+
 ## VAMP 与 TPT
 
 VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训练 VAMP-2 分数。时间序列须等步长且连续，跨段不会构造样本对。TPT 读取已登记的平稳 MSM，允许输入互不重叠的起点和终点状态集合，输出正向、反向承诺概率、反应概率及净通量。适用性取决于 MSM 的状态定义与时滞。TPT 汇报的每 ps 通量是该平稳模型下的概率通量。
@@ -79,7 +100,7 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 ## 尚未完成
 
 - REST/REST2 及 H-REMD、REUS 的跨哈密顿量能量分布诊断。
-- Funnel、Binding Pose、Infrequent、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
+- Bias Exchange、Parallel Tempering MetaD，以及更广的高维重加权、续算与真实体系科学基准。
 - String Method、NEB、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
 - ABFE/RBFE 的自动原子映射、自动变换拓扑、净电荷修正计算及完整配体基准。
 - 全套高级分析，包括 NMA/QHA、溶剂动力学、口袋与通道。原项目已有的分析入口继续独立使用。
@@ -93,6 +114,8 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 - [GROMACS WHAM](https://manual.gromacs.org/current/onlinehelp/gmx-wham.html)
 - [GROMACS AWH 输出](https://manual.gromacs.org/current/onlinehelp/gmx-awh.html)
 - [PLUMED METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_m_e_t_a_d.html) · [PLUMED RMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_m_s_d.html)
+- [低频 MetaD 加速时间与首次通过](https://doi.org/10.1103/PhysRevLett.111.230602) · [动力学分布检验](https://doi.org/10.1021/ct500040r)
+- [OpenBPMD 方法](https://doi.org/10.1021/acs.jcim.2c01142) · [Funnel MetaD 原始方法](https://doi.org/10.1073/pnas.1303186110)
 - [Boresch 标准态约束项](https://pubmed.ncbi.nlm.nih.gov/38640478/) · [PLUMED PATHMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_p_a_t_h_m_s_d.html)
 - [VAMP 原论文](https://arxiv.org/abs/1707.04659) · [TPT 原论文](https://epubs.siam.org/doi/10.1137/070699500)
 - [Shirts 与 Chodera 的 MBAR 论文](https://pmc.ncbi.nlm.nih.gov/articles/PMC2671659/)
