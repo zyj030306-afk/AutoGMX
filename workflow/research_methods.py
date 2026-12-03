@@ -46,6 +46,8 @@ class DataType(str, Enum):
     REPLICA_EXCHANGE = "temperature_replica_exchange"
     REUS_RUN = "gromacs_reus_sampling"
     EXCHANGE_REPORT = "replica_exchange_report"
+    WALKER_TRAJECTORIES = "replica_exchange_walker_trajectories"
+    EXCHANGE_ENERGY = "replica_exchange_energy_overlap"
     BIASED = "plumed_biased_sampling"
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
@@ -289,6 +291,15 @@ _KINETIC_PARAMETERS = {
 }
 
 
+EXCHANGE_SOURCES = {
+    "temperature": (DataType.REPLICA_EXCHANGE, "t_remd", "T-REMD"),
+    "hamiltonian": (DataType.LAMBDA_SAMPLING, "h_remd", "H-REMD"),
+    "umbrella": (DataType.REUS_RUN, "reus", "REUS"),
+}
+_EXCHANGE_INPUTS = {key: Input(f"已有 {label} 结果", kind, (".json",), required=False)
+                    for key, (kind, _, label) in EXCHANGE_SOURCES.items()}
+
+
 METHODS = MappingProxyType({method.id: method for method in (
     Method("tica", "时滞独立成分分析 · tICA", Category.STATISTICS, Execution.KINETICS, "SciPy", (),
            {"features": Input("按轨迹分段的特征时间序列（CSV）", DataType.KINETIC_FEATURES, (".csv",))},
@@ -529,13 +540,19 @@ METHODS = MappingProxyType({method.id: method for method in (
            DataType.PMF, validation_status="native_smoke"),
     Method("exchange_report", "副本交换诊断图 · Replica Exchange Report", Category.REPORT,
            Execution.VISUALIZATION, "Matplotlib", (),
-           {"temperature": Input("已有 T-REMD 结果", DataType.REPLICA_EXCHANGE, (".json",), required=False),
-            "hamiltonian": Input("已有 H-REMD 结果", DataType.LAMBDA_SAMPLING, (".json",), required=False),
-            "umbrella": Input("已有 REUS 结果", DataType.REUS_RUN, (".json",), required=False)},
+           _EXCHANGE_INPUTS,
            {"title": Parameter("图题", str, default="Replica exchange diagnostics"),
             "max_walkers": Parameter("最多绘制的副本数", int, default=8, minimum=1, maximum=64),
             "dpi": Parameter("PNG 分辨率", int, "dpi", default=180, minimum=72, maximum=600)},
            DataType.EXCHANGE_REPORT, validation_status="mpi_smoke"),
+    Method("exchange_demux", "副本轨迹解复用 · Replica Demultiplexing", Category.TRAJECTORY,
+           Execution.TRAJECTORY, "Python / GROMACS XTC", (), _EXCHANGE_INPUTS, {},
+           DataType.WALKER_TRAJECTORIES, validation_status="mpi_smoke"),
+    Method("exchange_energy", "温度副本势能重叠 · T-REMD Energy Overlap", Category.STATISTICS,
+           Execution.TRAJECTORY, "GROMACS / NumPy", ("energy",),
+           {"temperature": Input("已有 T-REMD 结果", DataType.REPLICA_EXCHANGE, (".json",))},
+           {**_ANALYSIS_TIME, "bins": Parameter("共同能量区间的分箱数", int, default=30, minimum=2, maximum=1000)},
+           DataType.EXCHANGE_ENERGY, validation_status="mpi_smoke"),
     Method("pmf_plot", "PMF 图表 · PMF Plot", Category.REPORT, Execution.VISUALIZATION,
            "Matplotlib", (),
            {"pmf": Input("带重构来源的 PMF 结果", DataType.PMF, (".json",))},

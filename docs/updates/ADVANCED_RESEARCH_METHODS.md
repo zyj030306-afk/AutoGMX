@@ -37,6 +37,8 @@
 | rbfe_closure | 相对结合自由能闭合检验 · Cycle Closure | 自由能 · Free Energy | free_energy_estimation | edge_ab=binding_free_energy_cycle；edge_bc=binding_free_energy_cycle；edge_ca=binding_free_energy_cycle | binding_free_energy_closure | Python | 解析/可手算数据检查 |
 | wham | 一维伞形 PMF · GROMACS WHAM | 自由能 · Free Energy | free_energy_estimation | windows=equilibrium_umbrella_windows | wham_pmf | GROMACS | 本机原生小体系或独立渲染实跑 |
 | exchange_report | 副本交换诊断图 · Replica Exchange Report | 结果可视化 · Visualization and Reporting | visualization | temperature=temperature_replica_exchange（可选）；hamiltonian=scalar_lambda_sampling（可选）；umbrella=gromacs_reus_sampling（可选） | replica_exchange_report | Matplotlib | WSL 外部 MPI 小体系实跑 |
+| exchange_demux | 副本轨迹解复用 · Replica Demultiplexing | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | temperature、hamiltonian、umbrella 三选一 | replica_exchange_walker_trajectories | Python / GROMACS XTC | 三类 WSL 外部 MPI 小体系实跑及 `gmx check` |
+| exchange_energy | 温度副本势能重叠 · T-REMD Energy Overlap | 统计与动力学 · Statistical and Kinetic Analysis | trajectory_analysis | temperature=temperature_replica_exchange | replica_exchange_energy_overlap | GROMACS / NumPy | WSL 外部 MPI 的 T-REMD 原生 EDR |
 | pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 
 ## 参数支持
@@ -533,6 +535,14 @@
 | title | 图题 | — | "Replica exchange diagnostics" | — | 工作流验证或内部计算 |
 | max_walkers | 最多绘制的副本数 | — | 8 | 1 – 64 | 工作流验证或内部计算 |
 | dpi | PNG 分辨率 | dpi | 180 | 72 – 600 | 工作流验证或内部计算 |
+
+### exchange_energy · 温度副本势能重叠 · T-REMD Energy Overlap
+
+| 参数 | 用途 | 单位 | 默认值 | 范围或选项 | 后端字段 |
+| --- | --- | --- | --- | --- | --- |
+| begin_ps | 分析起点 | ps | 0 | 非负 | 势能序列时间筛选 |
+| end_ps | 分析终点 | ps | 末帧 | 大于起点 | 势能序列时间筛选 |
+| bins | 共同能量区间的分箱数 | — | 30 | 2–1000 | 概率质量直方图 |
 
 ### pmf_plot · PMF 图表 · PMF Plot
 

@@ -14,6 +14,8 @@
     FEP λ 采样或 H-REMD → BAR / MBAR / TI → ABFE/RBFE 循环
     3 条 RBFE 边 → 三角闭合误差
     REUS → 窗口 MBAR → PMF 图表
+    T-REMD / H-REMD / REUS → 副本轨迹解复用
+    T-REMD → 温度副本势能重叠
     TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES → FES 图表
     MetaD / WT-MetaD / Multiple Walkers → HILLS → FES → FES 图表
     MSM → TPT
@@ -49,6 +51,10 @@
 
 H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐和势按 λ 插值。有效中心在两个端点之间线性移动，窗口共用力常数。程序逐样本比较原生外来能量和双谐和势解析值，再登记 REUS 坐标。之后可只选择 REUS MBAR 重构 PMF，或导入交换结果生成诊断图。
 
+在「轨迹与结构」选择「副本轨迹解复用」，绑定一份已完成的 T-REMD、H-REMD 或 REUS 清单。任务逐帧检查各槽的 XTC 步数、时间及原子数，再按原生日志把帧分配给初始副本。同一步的帧使用接受交换之前的槽。任务输出每个副本的无损 XTC、逐帧槽位 CSV 与用于读取原子映射的参考 TPR。跨槽轨迹会经历温度或哈密顿量变化。计算单一目标系综的构象统计应使用该状态的原始槽轨迹。
+
+在「统计与动力学」选择「温度副本势能重叠」。任务用 `gmx energy` 从每个温度槽的 EDR 提取势能，根据所选时间范围和共同分箱计算各槽的概率质量，以及相邻槽逐箱取小值后的总和。输出包括每槽势能序列、直方图和 0–1 重叠系数。该系数随采样长度、分析时间和分箱变化。它与原生交换接受率是两项独立的诊断量。
+
 ## 多维 λ 与结合循环
 
 - 在 FEP 或 H-REMD 的 λ 状态表填写 JSON 数组。各行可包含 fep、coul、vdw、bonded、restraint。显式分量从 0 单调到 1，整组向量逐行唯一。留空则读取 MDP 中对应序列。可覆盖软核 sc-alpha、sc-sigma 和 sc-power。核对 GROMACS 实际 DHDL 的分量标签、外来状态和本态能量差。
@@ -72,7 +78,7 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 
 ## 尚未完成
 
-- REST/REST2 及扩展交换诊断，包括跨槽能量分布重叠和完整轨迹解复用。
+- REST/REST2 及 H-REMD、REUS 的跨哈密顿量能量分布诊断。
 - Funnel、Binding Pose、Infrequent、Bias Exchange、Parallel Tempering MetaD，以及针对上述变体的重加权、事件统计和自由能验证。
 - String Method、NEB、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
 - ABFE/RBFE 的自动原子映射、自动变换拓扑、净电荷修正计算及完整配体基准。
@@ -83,6 +89,7 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 
 - [GROMACS 拉伸与非平衡做功](https://manual.gromacs.org/current/reference-manual/special/pulling.html)
 - [GROMACS 多模拟和副本交换](https://manual.gromacs.org/current/user-guide/mdrun-features.html)
+- [GROMACS XTC 与 EDR 文件格式](https://manual.gromacs.org/2025.4/reference-manual/file-formats.html) · [GROMACS 能量提取](https://manual.gromacs.org/2025.4/onlinehelp/gmx-energy.html)
 - [GROMACS WHAM](https://manual.gromacs.org/current/onlinehelp/gmx-wham.html)
 - [GROMACS AWH 输出](https://manual.gromacs.org/current/onlinehelp/gmx-awh.html)
 - [PLUMED METAD](https://www.plumed.org/doc-v2.10/user-doc/html/_m_e_t_a_d.html) · [PLUMED RMSD](https://www.plumed.org/doc-v2.10/user-doc/html/_r_m_s_d.html)

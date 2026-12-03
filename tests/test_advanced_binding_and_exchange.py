@@ -3,6 +3,8 @@
 import csv
 import math
 import os
+import struct
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -135,6 +137,41 @@ def _molecular_inputs(base, *, exchange=False, alchemical=False):
     return {"topology":"system.top", "index":"index.ndx", "structure":"system.gro", "mdp":"basic.mdp"}
 
 
+@pytest.mark.parametrize("broken", [None, "missing_frame", "truncated_log"])
+def test_demux_maps_pre_exchange_frames_and_validates_coverage(tmp_path, broken):
+    def frame(slot, step):
+        return struct.pack(">iiif9fi3f", 1995, 1, step, step / 4, *[1.0] * 9, 1, slot, step, 0)
+
+    log, tpr = tmp_path / "rex.log", tmp_path / "rex.tpr"
+    log.write_text("Replica exchange at step 2 time 0.5\nRepl ex  0 x 1\n" +
+                   ("" if broken == "truncated_log" else "Replica exchange at step 4 time 1\nRepl ex  0 1\n"))
+    tpr.write_text("reference fixture")
+    inputs = {"replica-000/log": log, "replica-000/tpr": tpr}
+    for slot in range(2):
+        path = tmp_path / f"slot-{slot}.xtc"
+        path.write_bytes(b"".join(frame(slot, step) for step in range(6) if
+                                  (slot, step, broken) != (1, 3, "missing_frame")))
+        inputs[f"replica-{slot:03d}/trajectory"] = path
+    source = write_bundle(tmp_path / "source.json", DataType.REPLICA_EXCHANGE, inputs,
+                          {"method": "t_remd", "time_step_ps": 0.25, "adjacent_exchange": [{}],
+                           "parameters": {"steps": 5, "stride": 1, "exchange_steps": 2}})
+    plan = _plan([{"id": "demux", "method": "exchange_demux", "inputs": {"temperature": str(source)}}], tmp_path)
+    root = tmp_path / "result"
+    if broken:
+        with pytest.raises(ValidationError, match="缺少预期积分步|原生交换日志提前结束"):
+            run_plan(plan, ["demux"], root, gmx="", emit=lambda _: None)
+        assert not list(root.rglob("result.json"))
+        return
+    result = run_plan(plan, ["demux"], root, gmx="", emit=lambda _: None)
+    payload, artifacts = read_bundle(result["demux"], DataType.WALKER_TRAJECTORIES)
+    for walker in range(2):
+        assert artifacts[f"walker-{walker:03d}"].read_bytes() == b"".join(
+            frame(walker if step <= 2 else 1 - walker, step) for step in range(6))
+    assert payload["metadata"]["frames_per_walker"] == 6
+    rows = list(csv.DictReader(artifacts["frame_to_slot"].read_text().splitlines()))
+    assert [row["walker_000_slot"] for row in rows] == ["0", "0", "0", "1", "1", "1"]
+
+
 _VECTOR = [{"coul":0,"bonded":0},{"coul":1,"bonded":0},{"coul":1,"bonded":1}]
 
 
@@ -170,6 +207,15 @@ def test_mpi_exchange_registers_actual_swaps_and_reuses_results(tmp_path, method
     if method=="t_remd":
         stages.update(ladder="manual", temperatures_K=[300,305,310], target_K=300)
         kind = DataType.REPLICA_EXCHANGE
+        # Exercise the compressed XTC payload as well as the small uncompressed fixture.
+        structure = tmp_path / "system.gro"
+        lines = structure.read_text().splitlines()
+        coordinates = [f"{mol+1:5}DIM  {name:>5}{2*mol+i+1:5}{x+mol%2:8.3f}{0.6+mol//2:8.3f}{1:8.3f}"
+                       for mol in range(6) for i, (name, x) in enumerate((("A1", .5), ("A2", 1.0)))]
+        structure.write_text("\n".join([lines[0], "   12", *coordinates, lines[-1]]) + "\n")
+        topology = tmp_path / "system.top"
+        topology.write_text(topology.read_text().rstrip().removesuffix("DIM 1") + "DIM 6\n")
+        (tmp_path / "index.ndx").write_text("[ System ]\n" + " ".join(map(str, range(1, 13))) + "\n")
     elif method=="h_remd":
         stages.update(temperature_K=300, lambda_schedule=_VECTOR, target_state=1)
         kind = DataType.LAMBDA_SAMPLING
@@ -183,6 +229,11 @@ def test_mpi_exchange_registers_actual_swaps_and_reuses_results(tmp_path, method
     elif method=="h_remd":
         tasks.append({"id":"pmf","method":"mbar","inputs":{"sampling":{"task":"rx"}},
                       "parameters":{"temperature_K":300,"ensemble_reviewed":True,"states":3}})
+    else:
+        tasks.append({"id": "energy", "method": "exchange_energy", "inputs": {"temperature": {"task": "rx"}},
+                      "parameters": {"bins": 4, "begin_ps": 0.06}})
+    source_role = {"t_remd": "temperature", "h_remd": "hamiltonian", "reus": "umbrella"}[method]
+    tasks.append({"id": "demux", "method": "exchange_demux", "inputs": {source_role: {"task": "rx"}}})
     plan = _plan(tasks,tmp_path)
     root = tmp_path/"mpi"
     result = run_plan(plan, ["rx"], root, gmx=gmx, emit=lambda _: None)
@@ -194,11 +245,27 @@ def test_mpi_exchange_registers_actual_swaps_and_reuses_results(tmp_path, method
     assert matrix.shape == (3,3)
     assert matrix.sum() > np.trace(matrix)
     assert paths["exchange_history"].read_text().splitlines()[0].startswith("step,time_ps,walker,slot,")
-    if len(tasks)>1:
+    if method != "t_remd":
         result = run_plan(plan, ["pmf"], root, gmx="", emit=lambda _: None)
         output_type = DataType.PMF if method=="reus" else DataType.ALCHEMICAL_ESTIMATE
         data, _ = read_bundle(result["pmf"], output_type)
         assert data["metadata"]["estimator"] in {"reus_mbar","mbar"}
+    result = run_plan(plan, ["demux"], root, gmx="", emit=lambda _: None)
+    demux, trajectories = read_bundle(result["demux"], DataType.WALKER_TRAJECTORIES)
+    assert demux["metadata"]["frames_per_walker"] == 41
+    for walker in range(3):
+        check = subprocess.run([gmx, "check", "-f", str(trajectories[f"walker-{walker:03d}"])],
+                               check=True, capture_output=True, text=True, timeout=30)
+        assert "Last frame         40" in check.stderr
+    if method == "t_remd":
+        result = run_plan(plan, ["energy"], root, gmx=gmx, emit=lambda _: None)
+        info, files = read_bundle(result["energy"], DataType.EXCHANGE_ENERGY)
+        assert len(info["metadata"]["samples_by_slot"]) == 3
+        assert all(2 < count < 41 for count in info["metadata"]["samples_by_slot"])
+        recorded = list(csv.DictReader(files["histogram"].read_text().splitlines()))
+        masses = np.array([float(row["probability_mass"]) for row in recorded]).reshape(3, 4)
+        np.testing.assert_allclose(masses.sum(axis=1), 1.0)
+        np.testing.assert_allclose(info["metadata"]["adjacent_overlap"], np.minimum(masses[1:], masses[:-1]).sum(axis=1))
     assert len(list((root/"tasks"/"rx").glob("attempt-*"))) == 1
 
 

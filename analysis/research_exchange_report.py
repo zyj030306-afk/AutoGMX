@@ -8,13 +8,8 @@ import math
 import numpy as np
 
 from workflow.errors import ValidationError
-from workflow.research_methods import DataType
+from workflow.research_methods import EXCHANGE_SOURCES
 from workflow.research_tasks import read_bundle
-
-
-_SOURCES = {"temperature": (DataType.REPLICA_EXCHANGE, "t_remd"),
-            "hamiltonian": (DataType.LAMBDA_SAMPLING, "h_remd"),
-            "umbrella": (DataType.REUS_RUN, "reus")}
 
 
 def run_exchange_report(_method, inputs, params, folder, _gmx, _command):
@@ -22,7 +17,7 @@ def run_exchange_report(_method, inputs, params, folder, _gmx, _command):
     from matplotlib.figure import Figure
 
     key, source = next(iter(inputs.items()))
-    kind, method = _SOURCES[key]
+    kind, method, _ = EXCHANGE_SOURCES[key]
     manifest, artifacts = read_bundle(source, kind)
     metadata = manifest["metadata"]
     if metadata.get("method") != method or "exchange_history" not in artifacts:

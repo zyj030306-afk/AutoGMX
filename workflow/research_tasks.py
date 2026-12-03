@@ -111,7 +111,7 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
         effective = method.normalize(parameters)
         if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
-        if method.id == "exchange_report" and len(inputs) != 1:
+        if method.id in {"exchange_report", "exchange_demux"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
         if method.id == "path_metad" and len({"path", "references"} & set(inputs)) != 1:
             raise ValidationError(f"{task_id} 需要一个来源：TMD 路径清单或多帧 PDB。")
@@ -272,7 +272,9 @@ def run_plan(
     from analysis.research_analysis import run_endpoint, run_trajectory
     from analysis.research_binding import run_binding_cycle, run_rbfe_closure
     from analysis.research_estimators import run_pmf_plot, run_wham
+    from analysis.research_exchange_energy import run_exchange_energy
     from analysis.research_exchange_report import run_exchange_report
+    from analysis.research_exchange_trajectories import run_exchange_demux
     from analysis.research_fes_plot import run_fes_plot
     from analysis.research_kinetics import run_msm, run_tica, run_vamp
     from analysis.research_tpt import run_tpt
@@ -342,7 +344,8 @@ def run_plan(
                   "metad_fes": reconstruct_fes, "awh": run_awh, "awh_pmf": extract_awh,
                   "fep_sampling": run_fep, "tica": run_tica, "vamp": run_vamp, "msm": run_msm, "tpt": run_tpt,
                   "abfe_cycle": run_binding_cycle, "rbfe_cycle": run_binding_cycle, "rbfe_closure": run_rbfe_closure,
-                  "exchange_report": run_exchange_report,
+                  "exchange_report": run_exchange_report, "exchange_demux": run_exchange_demux,
+                  "exchange_energy": run_exchange_energy,
                   "tmd_path": extract_tmd_path, "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad")}}
         probed = {}
