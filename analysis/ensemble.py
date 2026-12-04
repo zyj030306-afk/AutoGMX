@@ -1162,8 +1162,7 @@ def run_unified_conformational_analysis(
         for record, values in zip(records, projection):
             writer.writerow([
                 record.combined_frame, record.replica, record.replica_frame,
-                f"{record.original_time_ps:.12g}", f"{record.display_time_ps:.12g}",
-                f"{values[0]:.12g}", f"{values[1]:.12g}",
+                record.original_time_ps, record.display_time_ps, values[0], values[1],
             ])
     pca_plots = _plot_replica_projection(
         projection, records, plots_dir / "pca_replicas_common_model",
@@ -1203,7 +1202,7 @@ def run_unified_conformational_analysis(
         }, indent=2, ensure_ascii=False), encoding="utf-8",
     )
     from .energy_landscape import (
-        boltzmann_free_energy, build_basins, find_minima,
+        boltzmann_free_energy, build_basins, coordinate_sha256, find_minima,
         plot_free_energy_surface,
     )
 
@@ -1219,7 +1218,8 @@ def run_unified_conformational_analysis(
     )
     fel_npz = fel_dir / "fel.npz"
     np.savez_compressed(
-        fel_npz, free_energy=surface, xedges=xedges, yedges=yedges,
+        fel_npz, free_energy=surface, xedges=xedges, yedges=yedges, energy_unit="kJ/mol",
+        coordinate_sha256=coordinate_sha256(projection[:, 0], projection[:, 1]),
         replica=np.asarray([record.replica for record in records], dtype=int),
     )
     fel_plots = plot_free_energy_surface(

@@ -304,7 +304,9 @@ def run_plan(
     from .research_adaptive_path import freeze_adaptive_path
     from .research_bpmd import run_bpmd
     from .research_boresch import run_boresch_topology
-    from .research_conformation import run_cluster_conformation, run_trajectory_frame, run_vina_conformation
+    from .research_conformation import (
+        run_cluster_conformation, run_fel_conformation, run_trajectory_frame, run_vina_conformation,
+    )
     from .research_fep import run_fep
     from .research_hybrid_topology import run_hybrid_topology
     from .research_terminal_topology import run_terminal_topology
@@ -393,7 +395,8 @@ def run_plan(
                   "exchange_energy": run_exchange_energy, "hamiltonian_overlap": run_hamiltonian_overlap,
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
                   "trajectory_frame": run_trajectory_frame,
-                  "cluster_conformation": run_cluster_conformation, "vina_conformation": run_vina_conformation,
+                  "cluster_conformation": run_cluster_conformation, "fel_conformation": run_fel_conformation,
+                  "vina_conformation": run_vina_conformation,
                   "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   "path_umbrella": run_path_umbrella, "path_umbrella_mbar": run_path_umbrella_mbar,
                   "freeze_adaptive_path": freeze_adaptive_path,

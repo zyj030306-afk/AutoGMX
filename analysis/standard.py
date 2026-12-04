@@ -4084,10 +4084,12 @@ def run_standard_analyses(
             anaeig_pbc_flag = str(
                 dict(features.get("pbc_disable_flags") or {}).get("anaeig") or ""
             ) or None
+            timed_projection = pca / "pc1_pc2_time.xvg"
+            frame_projection = pca / "projection_frames.csv"
             anaeig_command = [
                 gmx, "anaeig", "-s", str(analysis_reference), "-f", str(heavy_trajectory),
                 "-n", str(index), "-v", str(eigenvec), "-first", "1", "-last", "2",
-                "-2d", str(pc12), *anaeig_fit_flag,
+                "-2d", str(pc12), "-proj", str(timed_projection), *anaeig_fit_flag,
             ]
             if anaeig_pbc_flag and anaeig_pbc_flag not in anaeig_command:
                 anaeig_command.append(anaeig_pbc_flag)
@@ -4097,7 +4099,7 @@ def run_standard_analyses(
                     anaeig_execution_command,
                     inputs=[analysis_reference, heavy_trajectory, index, eigenvec],
                 ),
-                cwd=pca, inputs=[analysis_reference, heavy_trajectory, index, eigenvec], outputs=[pc12],
+                cwd=pca, inputs=[analysis_reference, heavy_trajectory, index, eigenvec], outputs=[pc12, timed_projection],
                 # GROMACS releases differ in whether anaeig requests one group
                 # or both a fit and projection group.  Supplying the audited
                 # Backbone index twice is safe when only one prompt is read and
@@ -4147,6 +4149,16 @@ def run_standard_analyses(
             projection_provenance["validation_kind"] = "pca"
             if ok2:
                 produced.append(pc12)
+                from .fel_frames import write_timed_pca_projection
+
+                projection_outputs = [pc12]
+                try:
+                    write_timed_pca_projection(pc12, timed_projection, frame_projection)
+                except (OSError, ValueError) as exc:
+                    warnings.append(f"PCA frame projection unavailable: {_concise_error(exc)}")
+                else:
+                    produced.append(frame_projection)
+                    projection_outputs.append(frame_projection)
                 split_overlap_evidence: dict[str, Any] | None = None
                 sampling_record = options.get("heavy_analysis_sampling") or {}
                 actual_sampling = (
@@ -4429,7 +4441,7 @@ def run_standard_analyses(
                 pca_diagnostics.update(enriched_diagnostics)
                 record_outcome(
                     "pca", "pc1-pc2-projection", "produced",
-                    output_paths=[pc12],
+                    output_paths=projection_outputs,
                     common_provenance=projection_provenance,
                 )
             else:

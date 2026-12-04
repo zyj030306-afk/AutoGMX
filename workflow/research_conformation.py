@@ -3,6 +3,7 @@
 import csv
 import math
 import re
+from zipfile import BadZipFile
 
 from .errors import ValidationError
 
@@ -97,6 +98,68 @@ def run_cluster_conformation(_method, inputs, params, folder, gmx, command):
         table.writerows((i, size, size/total, middle) for i, (size, middle) in sorted(clusters.items()))
     return {"structure": target, "clusters": catalog}, {"cluster_id": cluster, "members": count,
         "fraction": count/total, "time_ps": time, "cluster_middle_time_ps": requested, "atom_count": len(atoms)}
+
+
+def _match_projection_times(records, trajectory, tolerance):
+    import numpy as np
+
+    from analysis.trajectory import read_actual_sampling_evidence
+
+    try:
+        evidence = read_actual_sampling_evidence(trajectory)
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError) as exc:
+        raise ValidationError(f"无法读取原轨迹时间：{exc}") from exc
+    if not evidence.frame_count or evidence.monotonicity != "strictly_increasing":
+        raise ValidationError("原轨迹时间必须有限且严格递增，不能包含重复时间或重置。")
+    times = np.asarray(evidence.timestamps_ps)
+    requested = np.array([record.time_ps for record in records])
+    left = np.searchsorted(times, requested - tolerance, side="left")
+    right = np.searchsorted(times, requested + tolerance, side="right")
+    if np.any(right - left != 1) or np.any(np.diff(left) <= 0):
+        raise ValidationError("每条投影记录必须唯一对应一个原轨迹时间。请核对轨迹、时间单位和容差。")
+    if any(record.frame_index is not None and index != record.frame_index for record, index in zip(records, left)):
+        raise ValidationError("原轨迹时间和投影表记录的帧号不一致。请核对源轨迹及副本。")
+    return {record.time_ps: (int(index) + 1, float(times[index])) for record, index in zip(records, left)}
+
+
+def run_fel_conformation(_method, inputs, params, folder, gmx, command):
+    from analysis.fel_frames import read_fel_histogram, read_projection_frames, select_fel_frame
+
+    if not params["mapping_reviewed"]:
+        raise ValidationError("请核对 FEL 网格、投影表、源轨迹、副本及 TPR 的原子映射。")
+    bounds = None
+    if params["selection"] == "region":
+        bounds = tuple(params[key] for key in ("x_min", "x_max", "y_min", "y_max"))
+        if bounds[0] >= bounds[1] or bounds[2] >= bounds[3]:
+            raise ValidationError("FEL 区域的 X 和 Y 下限必须分别小于上限。")
+    energy_limit = params["max_relative_energy"]
+    try:
+        surface, xedges, yedges, unit, coordinate_digest = read_fel_histogram(
+            inputs["landscape"], legacy_grid_kj_mol=params["legacy_grid_kj_mol"],
+        )
+        records = read_projection_frames(inputs["projection"])
+        selected, energy, cell, candidate_count = select_fel_frame(
+            records, surface, xedges, yedges, replica=params["replica"], bounds=bounds,
+            max_energy=None if energy_limit < 0 else energy_limit, coordinate_digest=coordinate_digest,
+        )
+    except (OSError, ValueError, KeyError, EOFError, BadZipFile) as exc:
+        raise ValidationError(f"FEL 构象选择失败。{exc}") from exc
+    source_records = [record for record in records if record.replica == selected.replica]
+    matched = _match_projection_times(source_records, inputs["trajectory"], params["tolerance_ps"])
+    frame, time = matched[selected.time_ps]
+    target = folder / "structure.gro"
+    extracted_time, atoms = extract_trajectory_gro(gmx, command, target, inputs["tpr"], inputs["trajectory"],
+                                                   frame_number=frame, time_ps=time, tolerance_ps=params["tolerance_ps"])
+    summary = {"replica": selected.replica, "frame_number": frame, "time_ps": time,
+               "projection_time_ps": selected.time_ps, "gro_time_ps": extracted_time,
+               "x": selected.x, "y": selected.y, "relative_energy": energy, "energy_unit": unit,
+               "bin_index_zero_based": list(cell), "candidate_count": candidate_count, "atom_count": len(atoms)}
+    report = folder / "fel-representative.csv"
+    with report.open("w", newline="", encoding="ascii") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(summary))
+        writer.writeheader()
+        writer.writerow(summary)
+    return {"structure": target, "selection_report": report}, summary
 
 
 def run_vina_conformation(_method, inputs, params, folder, _gmx, _command):

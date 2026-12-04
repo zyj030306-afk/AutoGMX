@@ -23,6 +23,7 @@ analysis flow, so enabling it can only add outputs, never change existing ones.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -35,6 +36,14 @@ KJ_PER_KCAL = 4.184
 
 class LandscapeError(ValueError):
     """Raised when the supplied coordinates cannot form a free-energy surface."""
+
+
+def coordinate_sha256(x, y) -> str:
+    """Hash the ordered coordinate pairs in an architecture-independent format."""
+    import numpy as np
+
+    pairs = np.column_stack((x, y)).astype("<f8", copy=False)
+    return hashlib.sha256(pairs.tobytes()).hexdigest()
 
 
 @dataclass
@@ -379,7 +388,9 @@ def analyze_energy_landscape(
         warnings.append(f"landscape plot: {exc}")
 
     npz = output_base.with_suffix(".npz")
-    np.savez_compressed(npz, free_energy=free_energy, xedges=xedges, yedges=yedges)
+    np.savez_compressed(npz, free_energy=free_energy, xedges=xedges, yedges=yedges,
+                        energy_unit="dimensionless" if temperature_K is None else "kJ/mol",
+                        coordinate_sha256=coordinate_sha256(x_values, y_values))
     outputs.append(str(npz))
 
     if isinstance(pca_confidence, dict):
