@@ -164,13 +164,14 @@ def checked_file(path: Path) -> Path:
     return path
 
 
-def read_bundle(path: Path, kind: DataType) -> tuple[dict, dict[str, Path]]:
+def read_bundle(path: Path, kind: DataType | tuple[DataType, ...]) -> tuple[dict, dict[str, Path]]:
     try:
         data = json.loads(checked_file(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValidationError(f"无法读取结果清单 {path}") from exc
-    if not isinstance(data, dict) or data.get("schema_version") != _VERSION or data.get("type") != kind.value:
-        raise ValidationError(f"{path} 未声明兼容的数据类型 {kind.value}。")
+    allowed = (kind.value,) if isinstance(kind, DataType) else tuple(value.value for value in kind)
+    if not isinstance(data, dict) or data.get("schema_version") != _VERSION or data.get("type") not in allowed:
+        raise ValidationError(f"{path} 未声明兼容的数据类型 {' / '.join(allowed)}。")
     entries = data.get("files")
     if not isinstance(data.get("metadata"), dict):
         raise ValidationError(f"结果清单缺少来源元数据 {path}")
@@ -286,12 +287,16 @@ def run_plan(
     from analysis.research_funnel import run_funnel_binding, run_funnel_pmf
     from analysis.research_infrequent import run_infrequent_statistics
     from analysis.research_kinetics import run_msm, run_tica, run_vamp
+    from analysis.research_pocket_discovery import run_pocket_discovery
     from analysis.research_spatial import run_pocket_volume, run_tunnel
     from analysis.research_spatial_plot import render_spatial_result, render_structure
+    from analysis.research_solvent_density import run_solvent_density
     from analysis.research_tpt import run_tpt
+    from analysis.research_tunnel_series import run_tunnel_series
     from analysis.research_transport import fit_diffusion, run_msd, run_rdf
     from analysis.research_vibrations import run_nma, run_qha
     from analysis.research_water import run_water_residence
+    from analysis.research_water_bridge import run_water_bridge
     from analysis.research_reweighting import (
         run_alchemical_bar_mbar, run_path_umbrella_mbar, run_reus_mbar, run_ti, run_umbrella_mbar,
     )
@@ -368,7 +373,9 @@ def run_plan(
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
                   "rdf": run_rdf, "msd": run_msd, "diffusion": fit_diffusion, "nma": run_nma, "qha": run_qha,
                   "pocket_volume": run_pocket_volume, "tunnel": run_tunnel,
+                  "pocket_discovery": run_pocket_discovery, "tunnel_tracking": run_tunnel_series,
                   "water_residence": run_water_residence, "spatial_view": render_spatial_result,
+                  "water_bridge": run_water_bridge, "solvent_density": run_solvent_density,
                   "structure_view": render_structure,
                   **{key: run_endpoint for key in ("mmgbsa", "mmpbsa")},
                   "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,

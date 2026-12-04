@@ -48,7 +48,11 @@ class DataType(str, Enum):
     QHA = "trajectory_quasi_harmonic_modes"
     POCKET_VOLUME = "seed_connected_pocket_volume"
     TUNNEL = "grid_tunnel_centerline"
+    POCKET_CATALOG = "automatic_geometric_pocket_catalog"
+    TUNNEL_SERIES = "grid_tunnel_track_series"
     WATER_RESIDENCE = "water_shell_residence_distribution"
+    WATER_BRIDGES = "single_water_hydrogen_bond_bridges"
+    SOLVENT_DENSITY = "receptor_aligned_solvent_density"
     SPATIAL_VIEW = "interactive_spatial_view"
     ENDPOINT = "endpoint_free_energy_estimate"
     BORESCH_TOPOLOGY = "boresch_restraint_topologies"
@@ -227,6 +231,7 @@ _GRID_GEOMETRY = {
     "probe_radius_nm": Parameter("球形探针半径", float, "nm", default=.14, minimum=0, maximum=2),
     "element_radii_nm": Parameter("自定义元素半径", list, default=[], hint='例如 [{"element":"ZN","radius_nm":0.15}]。'),
 }
+_EXIT_FACE = Parameter("通道出口所在的网格面", str, choices=("x-", "x+", "y-", "y+", "z-", "z+"))
 _ANALYSIS_PARAMETERS = {
     **_ANALYSIS_TIME,
     "system_type": Parameter("体系类型", str, default="protein-ligand",
@@ -475,9 +480,24 @@ METHODS = MappingProxyType({method.id: method for method in (
            DataType.POCKET_VOLUME, validation_status="native_smoke"),
     Method("tunnel", "格点通道与瓶颈 · Tunnel", Category.TRAJECTORY, Execution.TRAJECTORY,
            "MDAnalysis / SciPy", (), _SPATIAL_INPUTS,
-           {**_GRID_GEOMETRY, "exit_face": Parameter("通道出口所在的网格面", str,
-                                                     choices=("x-", "x+", "y-", "y+", "z-", "z+"))},
+           {**_GRID_GEOMETRY, "exit_face": _EXIT_FACE},
            DataType.TUNNEL, validation_status="native_smoke"),
+    Method("pocket_discovery", "自动候选口袋发现 · Pocket Discovery", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / SciPy", (), _SPATIAL_INPUTS,
+           {**{key: _GRID_GEOMETRY[key] for key in ("obstacle_group", "geometry_reviewed", "element_radii_nm")},
+            "grid_spacing_nm": Parameter("全受体搜索网格间距", float, "nm", default=.2, minimum=.02, maximum=1),
+            "small_probe_nm": Parameter("小探针半径", float, "nm", default=.10, minimum=.01, maximum=1),
+            "large_probe_nm": Parameter("大探针半径", float, "nm", default=.40, minimum=.03, maximum=2),
+            "min_volume_nm3": Parameter("最小候选体积", float, "nm³", default=.03, minimum=0),
+            "max_candidates": Parameter("最多导出的候选数", int, default=10, minimum=1, maximum=20)},
+           DataType.POCKET_CATALOG, validation_status="analytical_reference"),
+    Method("tunnel_tracking", "逐帧通道追踪 · Tunnel Tracking", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / SciPy", (), {**_SPATIAL_INPUTS, "trajectory": _SPATIAL_TRAJECTORY},
+           {**_GRID_GEOMETRY, **_ANALYSIS_TIME, "exit_face": _EXIT_FACE,
+            "frame_stride": Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=100000),
+            "track_rmsd_nm": Parameter("同一轨迹通道的中心线 RMS 距离容差", float, "nm", default=.25, minimum=.001, maximum=10),
+            "max_gap_frames": Parameter("允许暂时中断的分析帧数", int, "frame", default=1, minimum=0, maximum=1000)},
+           DataType.TUNNEL_SERIES, validation_status="native_smoke"),
     Method("water_residence", "水分子连续驻留 · Water Residence", Category.STATISTICS, Execution.KINETICS,
            "MDAnalysis / NumPy", (), {**_SPATIAL_INPUTS, "trajectory": _SPATIAL_TRAJECTORY},
            {**_ANALYSIS_TIME, "site_group": Parameter("位点的 NDX 原子组", str),
@@ -485,9 +505,36 @@ METHODS = MappingProxyType({method.id: method for method in (
             "shell_radius_nm": Parameter("到任一位点原子的壳层半径", float, "nm", default=.35, minimum=.01, maximum=2),
             "kinetics_reviewed": Parameter("已核对连续无偏轨迹及水分子身份", bool, default=False)},
            DataType.WATER_RESIDENCE, (Category.TRAJECTORY,), validation_status="native_smoke"),
+    Method("water_bridge", "显式氢键水桥 · Water Bridge", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / NumPy", (), {**_SPATIAL_INPUTS, "trajectory": _SPATIAL_TRAJECTORY},
+           {**_ANALYSIS_TIME, "site_a_group": Parameter("位点 A 的 NDX 原子组", str),
+            "site_b_group": Parameter("位点 B 的 NDX 原子组", str),
+            "water_oxygen_group": Parameter("水氧 NDX 组，每个水只选一个氧", str),
+            "donor_bonds_a": Parameter("A 的显式供体–氢键表", list, default=[], hint="例如 [[4,5],[11,12]]，采用全体系原子编号。"),
+            "donor_bonds_b": Parameter("B 的显式供体–氢键表", list, default=[], hint="例如 [[4,5],[11,12]]，采用全体系原子编号。"),
+            "acceptors_a": Parameter("A 的受体原子编号", list, default=[]),
+            "acceptors_b": Parameter("B 的受体原子编号", list, default=[]),
+            "distance_cutoff_nm": Parameter("供体–受体最大距离", float, "nm", default=.35, minimum=.15, maximum=1),
+            "angle_cutoff_deg": Parameter("D–H···A 最小角度", float, "°", default=150., minimum=90, maximum=180),
+            "frame_stride": Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=100000),
+            "chemistry_reviewed": Parameter("已核对原子映射、供体键与受体质子化", bool, default=False)},
+           DataType.WATER_BRIDGES, validation_status="native_smoke"),
+    Method("solvent_density", "受体对齐溶剂三维密度 · Solvent Density", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / SciPy / OpenDX", (), {**_SPATIAL_INPUTS, "trajectory": _SPATIAL_TRAJECTORY},
+           {**_ANALYSIS_TIME, "fit_group": Parameter("受体拟合 NDX 原子组", str),
+            "solvent_group": Parameter("溶剂标记原子的 NDX 组", str),
+            "center_nm": Parameter("参考结构中的网格中心 x、y、z", list, "nm", hint="例如 [2.1,3.0,1.8]。"),
+            "grid_spacing_nm": _GRID_GEOMETRY["grid_spacing_nm"], "half_grid_steps": _GRID_GEOMETRY["half_grid_steps"],
+            "frame_stride": Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=100000),
+            "isosurface_nm3": Parameter("VMD 等值面密度，0 为自动", float, "atoms/nm³", default=0., minimum=0, maximum=1e7),
+            "geometry_reviewed": Parameter("已核对全原子映射与受体周期拼合", bool, default=False)},
+           DataType.SOLVENT_DENSITY, validation_status="native_smoke"),
     Method("spatial_view", "口袋或通道三维图", Category.REPORT, Execution.VISUALIZATION,
            "Plotly / VMD 会话", (), {"pocket": Input("口袋体积结果", DataType.POCKET_VOLUME, (".json",), required=False),
-                          "tunnel": Input("通道结果", DataType.TUNNEL, (".json",), required=False)}, {},
+                          "tunnel": Input("通道结果", DataType.TUNNEL, (".json",), required=False),
+                          "pocket_catalog": Input("自动发现的口袋候选", DataType.POCKET_CATALOG, (".json",), required=False),
+                          "tunnel_series": Input("逐帧追踪通道结果", DataType.TUNNEL_SERIES, (".json",), required=False)},
+           {"candidate_rank": Parameter("自动口袋的候选排名", int, default=1, minimum=1, maximum=20)},
            DataType.SPATIAL_VIEW, validation_status="native_smoke"),
     Method("structure_view", "单帧构象三维预览", Category.REPORT, Execution.VISUALIZATION,
            "MDAnalysis / Plotly / VMD 会话", (), {"structure": _SPATIAL_INPUTS["structure"]},

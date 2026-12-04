@@ -44,7 +44,7 @@ class ResearchWorker(QThread):
             results = executor(self.definition, self.selected, self.root, gmx=self.gmx,
                                emit=self.log.emit, stop_scope=self.scope, **(self.wsl or {}))
             views = {key: path for key, path in results.items()
-                     if METHODS[self.definition.node(key).kind].output is DataType.SPATIAL_VIEW}
+                     if METHODS[self.definition.node(key).kind].output in (DataType.SPATIAL_VIEW, DataType.SOLVENT_DENSITY)}
             self.spatial_views.emit(views)
             self.outcome.emit("已完成所选任务。\n" + "\n".join(str(path) for path in results.values()))
         except WorkflowCancelled:
@@ -213,6 +213,7 @@ class ResearchPage(QWidget):
         self.spatial_choose_vmd.clicked.connect(self._choose_spatial_vmd)
         self.spatial_open = QPushButton("网页预览")
         self.spatial_open.clicked.connect(self._open_spatial_view)
+        self.spatial_results.currentIndexChanged.connect(self._update_spatial_view_buttons)
         view_layout.addWidget(self.spatial_results, 1)
         view_layout.addWidget(self.spatial_vmd)
         view_layout.addWidget(self.spatial_choose_vmd)
@@ -596,6 +597,11 @@ class ResearchPage(QWidget):
         for task, manifest in views.items():
             self.spatial_results.addItem(task, str(manifest))
         self.spatial_result_bar.setVisible(bool(views))
+        self._update_spatial_view_buttons()
+
+    def _update_spatial_view_buttons(self):
+        manifest = self.spatial_results.currentData()
+        self.spatial_open.setEnabled(bool(manifest and Path(manifest).with_name("spatial-view.html").is_file()))
 
     def _open_spatial_view(self):
         manifest = self.spatial_results.currentData()

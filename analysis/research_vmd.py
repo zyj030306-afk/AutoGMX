@@ -1,5 +1,6 @@
 """Portable VMD sessions for the advanced workbench's three-dimensional results."""
 
+import hashlib
 import shutil
 
 import numpy as np
@@ -33,6 +34,21 @@ proc autogmx_preview {} {
         mol modselect 0 $molecule $selection
         mol modcolor 0 $molecule Element
         mol modstyle 0 $molecule CPK 0.8 0.25 12 12
+    } elseif {$mode eq "density-pdb" || $mode eq "density-gro"} {
+        set format [string range $mode 8 end]
+        set molecule [mol new [file join $root preview.$format] type $format waitfor all]
+        if {$molecule < 0 || [molinfo $molecule get numatoms] < 1} {error "Empty density reference"}
+        if {![string is double -strict $style] || !($style >= 0 && $style < 1e8)} {error "Invalid density level"}
+        mol modselect 0 $molecule {not water and not hydrogen}
+        mol modstyle 0 $molecule Lines 2.0
+        mol addfile [file join $root density.dx] type dx waitfor all molid $molecule
+        if {$style > 0} {
+            mol representation Isosurface $style 0 0 0 1 1
+            mol color ColorID 10
+            mol selection all
+            mol material Transparent
+            mol addrep $molecule
+        }
     } elseif {$mode eq "geometry"} {
         set molecule [mol new [file join $root preview.xyz] type xyz waitfor all]
         if {$molecule < 0 || [molinfo $molecule get numatoms] < 1} {error "Empty geometry"}
@@ -94,6 +110,13 @@ def structure_scene(folder, source, show_hydrogen):
     return _write_scene(folder, [mode, "all" if show_hydrogen else "heavy"], payload)
 
 
+def density_scene(folder, source, grid, level):
+    mode = source.suffix.lower().lstrip(".")
+    payload = folder / f"preview.{mode}"
+    shutil.copyfile(source, payload)
+    return {**_write_scene(folder, [f"density-{mode}", f"{level:.9g}"], payload), "density_dx": grid}
+
+
 def geometry_scene(folder, obstacles, overlay, seed, is_pocket):
     # Coordinates in the analysis CSV are nm. XYZ and VMD graphics use Å.
     blocks = [("obstacle", 2, obstacles)]
@@ -121,7 +144,7 @@ def geometry_scene(folder, obstacles, overlay, seed, is_pocket):
 
 
 def checked_scene_script(manifest):
-    _, files = read_bundle(manifest, DataType.SPATIAL_VIEW)
+    _, files = read_bundle(manifest, (DataType.SPATIAL_VIEW, DataType.SOLVENT_DENSITY))
     script, layout, coordinates = (files.get(key) for key in ("vmd_script", "vmd_layout", "vmd_coordinates"))
     if script is None or layout is None or coordinates is None:
         raise ValidationError("此预览没有 VMD 会话，请用当前版本重新运行三维预览任务。")
@@ -130,7 +153,15 @@ def checked_scene_script(manifest):
         raise ValidationError("VMD 会话文件必须位于预览任务目录。")
     with layout.open(encoding="ascii") as handle:
         mode = handle.readline().strip()
-    expected = {"pdb": "preview.pdb", "gro": "preview.gro", "geometry": "preview.xyz"}
-    if coordinates.name != expected.get(mode) or script.read_text(encoding="ascii") != SCENE_TCL:
+    expected = {"pdb": "preview.pdb", "gro": "preview.gro", "geometry": "preview.xyz",
+                "density-pdb": "preview.pdb", "density-gro": "preview.gro"}
+    program = script.read_text(encoding="ascii")
+    legacy = (mode in {"pdb", "gro", "geometry"} and hashlib.sha256(program.encode("ascii")).hexdigest() ==
+              "0a8bb88c88e8215a7a1617508f76f03b445a140cdb58e33130dd47c8f1d498a0")
+    if coordinates.name != expected.get(mode) or (program != SCENE_TCL and not legacy):
         raise ValidationError("VMD 会话格式或脚本内容与当前 AutoGMX 不一致。请重新生成预览。")
+    if mode.startswith("density-"):
+        density = files.get("density_dx")
+        if density is None or density.resolve().parent != folder or density.name != "density.dx":
+            raise ValidationError("VMD 会话缺少同目录的 OpenDX 密度文件。")
     return script

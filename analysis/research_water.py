@@ -12,9 +12,19 @@ from .research_spatial import selected_frames, selected_group, structure_univers
 from .residue_interactions import _normalized_element
 
 
+def periodic_box(matrix):
+    from MDAnalysis.lib.mdamath import triclinic_box
+
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or np.linalg.det(matrix) <= 0:
+        raise ValidationError("溶剂分析需要每帧有效的周期盒。")
+    box = triclinic_box(*matrix)
+    if not np.isfinite(box).all() or not np.all(box[:3] > 0):
+        raise ValidationError("溶剂分析需要每帧有效的周期盒。")
+    return box
+
+
 def _observations(trajectory, atom_count, site, water, params, command):
     from MDAnalysis.lib.distances import capped_distance
-    from MDAnalysis.lib.mdamath import triclinic_box
 
     cutoff = params["shell_radius_nm"]
     previous = interval = None
@@ -28,9 +38,7 @@ def _observations(trajectory, atom_count, site, water, params, command):
             if not math.isclose(delta, interval, rel_tol=0, abs_tol=tolerance):
                 raise ValidationError("水驻留需要连续、等时间间隔的轨迹，检测到不一致的帧间距。")
         previous = time
-        box = triclinic_box(*box_matrix)
-        if not np.isfinite(box).all() or not np.all(box[:3] > 0) or np.linalg.det(box_matrix) <= 0:
-            raise ValidationError("水驻留需要每帧有效的周期盒。")
+        box = periodic_box(box_matrix)
         site_positions, water_positions = positions[site], positions[water]
         if not np.isfinite(site_positions).all() or not np.isfinite(water_positions).all():
             raise ValidationError("水或位点的轨迹坐标存在非有限值。")

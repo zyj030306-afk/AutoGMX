@@ -17,6 +17,10 @@
 | pocket_volume | 指定区域的口袋体积 · Pocket Volume | 轨迹与结构 | trajectory_analysis | 单帧结构、NDX、轨迹（可选） | seed_connected_pocket_volume | MDAnalysis / SciPy | 已知网格的体积和占据比例 |
 | tunnel | 格点通道与瓶颈 · Tunnel | 轨迹与结构 | trajectory_analysis | 单帧结构、NDX | grid_tunnel_centerline | MDAnalysis / SciPy | 绕行、阻断、出口和保守瓶颈 |
 | water_residence | 水分子连续驻留 · Water Residence | 统计与动力学；轨迹与结构 | kinetic_analysis | 全原子结构、轨迹、NDX | water_shell_residence_distribution | MDAnalysis / NumPy | XTC/TRR 周期映射、驻留及删失 |
+| water_bridge | 显式氢键水桥 · Water Bridge | 轨迹与结构 | trajectory_analysis | 全原子结构、轨迹、NDX、供受体编号 | single_water_hydrogen_bond_bridges | MDAnalysis / NumPy | 同一水、周期边界、角度和帧占有率 |
+| solvent_density | 受体对齐溶剂三维密度 · Solvent Density | 轨迹与结构 | trajectory_analysis | 全原子结构、轨迹、拟合组与溶剂组 | receptor_aligned_solvent_density | MDAnalysis / SciPy / OpenDX | 旋转和周期穿越对齐、积分和 DX 读取 |
+| pocket_discovery | 自动候选口袋发现 · Pocket Discovery | 轨迹与结构 | trajectory_analysis | 单帧结构、NDX | automatic_geometric_pocket_catalog | MDAnalysis / SciPy | 封闭空腔的种子、体积和轮廓 |
+| tunnel_tracking | 逐帧通道追踪 · Tunnel Tracking | 轨迹与结构 | trajectory_analysis | 参考结构、已对齐轨迹、NDX | grid_tunnel_track_series | MDAnalysis / SciPy | 开闭、重开、路径编号与瓶颈 |
 | spatial_view | 口袋或通道三维图 | 结果可视化 | visualization | 口袋或通道分析结果清单 | interactive_spatial_view | VMD / Plotly | 已登记结果生成 VMD 会话及离线 HTML |
 | structure_view | 单帧构象三维预览 | 结果可视化 | visualization | 单帧 GRO/PDB | interactive_spatial_view | MDAnalysis / VMD / Plotly | 单帧结构生成 VMD 会话及离线 HTML |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |

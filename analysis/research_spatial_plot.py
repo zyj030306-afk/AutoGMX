@@ -69,21 +69,34 @@ def render_structure(_method, inputs, params, folder, _gmx, command):
     }
 
 
-def render_spatial_result(_method, inputs, _params, folder, _gmx, command):
+def render_spatial_result(_method, inputs, params, folder, _gmx, command):
     if len(inputs) != 1:
         raise ValidationError("请选择一份口袋体积或通道分析结果。")
-    is_pocket = "pocket" in inputs
-    kind = DataType.POCKET_VOLUME if is_pocket else DataType.TUNNEL
-    bundle, files = read_bundle(next(iter(inputs.values())), kind)
+    role, source = next(iter(inputs.items()))
+    kinds = {"pocket": DataType.POCKET_VOLUME, "tunnel": DataType.TUNNEL,
+             "pocket_catalog": DataType.POCKET_CATALOG, "tunnel_series": DataType.TUNNEL_SERIES}
+    kind = kinds[role]
+    is_pocket = role in {"pocket", "pocket_catalog"}
+    bundle, files = read_bundle(source, kind)
     meta = bundle["metadata"]
+    seed = meta.get("seed_nm")
+    overlay_key = "occupancy" if is_pocket else "centerline"
+    if role == "pocket_catalog":
+        rank = params["candidate_rank"]
+        seeds = meta.get("candidate_seeds_nm", [])
+        overlay_key = f"candidate-{rank:02d}"
+        if not isinstance(seeds, list) or rank > len(seeds) or overlay_key not in files:
+            raise ValidationError("口袋结果中没有指定排名的候选。")
+        seed = seeds[rank-1]
+    if "obstacles" not in files or overlay_key not in files:
+        raise ValidationError("该结果没有可预览的空间通道或口袋。")
     obstacles = _coordinates(files["obstacles"], "radius_nm")
     x, y, z, radii = obstacles
     figure = _plotly().Figure()
     figure.add_scatter3d(x=x, y=y, z=z, name="参考帧障碍原子", mode="markers",
                          marker={"color": "#50657a", "size": 2, "opacity": .3},
                          customdata=radii, hovertemplate="原子半径 %{customdata:.3f} nm<extra></extra>")
-    overlay = (_coordinates(files["occupancy"], "frame_fraction") if is_pocket else
-               _coordinates(files["centerline"], "center_clearance_nm"))
+    overlay = _coordinates(files[overlay_key], "frame_fraction" if is_pocket else "center_clearance_nm")
     if is_pocket:
         x, y, z, fraction = overlay
         if len(x):
@@ -99,16 +112,17 @@ def render_spatial_result(_method, inputs, _params, folder, _gmx, command):
                                  marker={"size": 4, "color": clearance, "colorscale": "Viridis",
                                          "colorbar": {"title": "中心净空 (nm)"}},
                                  hovertemplate="中心净空 %{marker.color:.3f} nm<extra></extra>")
-    seed = meta["seed_nm"]
     if not isinstance(seed, list) or len(seed) != 3 or any(
         type(value) not in (int, float) or not -1e5 <= value <= 1e5 for value in seed
     ):
         raise ValidationError("结果清单缺少有效的网格种子坐标。")
     figure.add_scatter3d(x=[seed[0]], y=[seed[1]], z=[seed[2]], name="种子", mode="markers",
                          marker={"color": "#d05228", "symbol": "diamond", "size": 6})
-    title = "口袋体素占据" if is_pocket else "通道中心线"
+    title = ("候选口袋体素" if role == "pocket_catalog" else "口袋体素占据") if is_pocket else "通道中心线"
     rendered = _write_view(figure, title, folder, command)
     rendered.update(geometry_scene(folder, obstacles[:3].T, overlay, seed, is_pocket))
     return rendered, {
-        "quantity": "interactive_spatial_geometry", "source": kind.value, "reference": "first_analyzed_frame",
+        "quantity": "interactive_spatial_geometry", "source": kind.value,
+        "reference": "first_open_frame" if role == "tunnel_series" else "reference_or_first_analyzed_frame",
+        **({"candidate_rank": rank} if role == "pocket_catalog" else {}),
     }

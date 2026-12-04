@@ -6,7 +6,7 @@ from time import sleep
 import numpy as np
 import pytest
 
-from analysis.research_vmd import checked_scene_script, geometry_scene, structure_scene
+from analysis.research_vmd import checked_scene_script, density_scene, geometry_scene, structure_scene
 from analysis.vmd_integration import VmdInstallation
 from workflow.errors import ValidationError
 from workflow.research_methods import DataType
@@ -27,13 +27,18 @@ def tcl_engine():
             sleep(.05)
 
 
-@pytest.mark.parametrize("kind", ["pocket", "route", "blocked", "pdb", "gro"])
+@pytest.mark.parametrize("kind", ["pocket", "route", "blocked", "pdb", "gro", "density"])
 def test_generated_scene_runs_in_tcl_with_vmd_command_contract(tmp_path, kind, tcl_engine):
 
     folder = tmp_path / "结果 space [fixture]"
     folder.mkdir()
     overlay = np.array([[.1, .2], [.2, .3], [.3, .4], [.5, .95]]) if kind != "blocked" else np.empty((4, 0))
-    if kind in {"pdb", "gro"}:
+    if kind == "density":
+        source, grid = tmp_path / "input.pdb", folder / "density.dx"
+        source.write_text("test molecule\n", encoding="ascii")
+        grid.write_text("test DX\n", encoding="ascii")
+        files = density_scene(folder, source, grid, 250.)
+    elif kind in {"pdb", "gro"}:
         source = tmp_path / f"input.{kind}"
         source.write_text("test molecule\n", encoding="ascii")
         files = structure_scene(folder, source, kind == "gro")
@@ -61,6 +66,10 @@ def test_generated_scene_runs_in_tcl_with_vmd_command_contract(tmp_path, kind, t
     assert len(cylinders) == (1 if kind == "route" else 0)
     if kind in {"pdb", "gro"}:
         assert ("mol", "modselect", "0", "0", "all" if kind == "gro" else "not hydrogen") in calls
+    if kind == "density":
+        addfile = next(call for call in calls if call[:2] == ("mol", "addfile"))
+        assert Path(addfile[2]) == files["density_dx"] and addfile[3:5] == ("type", "dx")
+        assert ("mol", "representation", "Isosurface", "250", "0", "0", "0", "1", "1") in calls
 
 
 def test_launch_verifies_script_even_if_modified_script_is_rehashed(tmp_path):

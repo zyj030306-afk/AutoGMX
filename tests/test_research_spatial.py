@@ -5,7 +5,9 @@ import csv
 import numpy as np
 import pytest
 
-from analysis.research_spatial import geometric_clearance, widest_grid_path
+from analysis.research_pocket_discovery import cavity_components
+from analysis.research_spatial import geometric_clearance, grid_geometry, widest_grid_path
+from analysis.research_tunnel_series import assign_track, route_profile
 from analysis.research_vmd import checked_scene_script
 from test_research_transport_vibrations import _write_xtc
 from workflow.research_methods import DataType
@@ -35,6 +37,27 @@ def test_widest_route_detours_to_opening_and_checks_edges():
     # Adjacent open centers alone do not certify enough space along their edge.
     clearance = np.full((3, 1, 1), .14)
     assert widest_grid_path(clearance, (1, 0, 0), 0, True, .1, .12, lambda: None) == ([], None)
+
+
+def test_open_geometric_pocket_is_marked_exterior_connected():
+    from itertools import product
+
+    lattice = product(range(-3, 4), repeat=3)
+    walls = np.array([p for p in lattice if max(map(abs, p)) == 3 and not (
+        p[0] == 3 and abs(p[1]) <= 1 and abs(p[2]) <= 1
+    )])*.2
+    grid, seed = grid_geometry({"seed_nm": [0, 0, 0], "half_grid_steps": [15]*3, "grid_spacing_nm": .1})
+    clearance = geometric_clearance(grid, walls, np.full(len(walls), .17))
+    components, exterior = cavity_components(grid, clearance, walls, .1, .35, .1)
+    assert components[seed] > 0 and exterior[seed]
+
+
+def test_tracking_distinguishes_routes_with_same_source_and_exit():
+    route_a = route_profile(np.array([[0, 0, 0], [.3, .3, 0], [.5, 0, 0]]))
+    route_b = route_profile(np.array([[0, 0, 0], [.3, -.3, 0], [.5, 0, 0]]))
+    tracks = []
+    ids = [assign_track(tracks, i, float(i), path, .2, .15, 1) for i, path in enumerate((route_a, route_b, route_a), 1)]
+    assert ids == [1, 2, 1]
 
 
 def _inputs(tmp_path):
@@ -127,3 +150,52 @@ def test_water_identity_continuous_durations_and_censoring(tmp_path, format):
     values = [float(row["survival"]) for row in _rows(files["survival"])]
     assert values == pytest.approx([1, 2/3, 0])
     assert not list(tmp_path.glob(".*_offsets.*"))
+
+
+def test_automatic_pocket_finds_seed_and_lining_of_known_cage(tmp_path):
+    pytest.importorskip("MDAnalysis")
+    from itertools import product
+
+    from test_research_solvent import _source
+
+    lattice = np.array([p for p in product(range(-3, 4), repeat=3) if max(map(abs, p)) == 3])
+    xyz = lattice*.2 + 2.
+    topology = _source(tmp_path, xyz, [("C", "ALA", i+1, "C") for i in range(len(xyz))])
+    index = tmp_path / "cage.ndx"
+    index.write_text("[ wall ]\n" + " ".join(map(str, range(1, len(xyz)+1))) + "\n", encoding="ascii")
+    tasks = [{"id": "cage", "method": "pocket_discovery", "inputs": {"structure": str(topology), "index": str(index)},
+              "parameters": {"geometry_reviewed": True, "obstacle_group": "wall", "grid_spacing_nm": .1,
+                             "small_probe_nm": .1, "large_probe_nm": .35, "min_volume_nm3": .04}},
+             {"id": "view", "method": "spatial_view", "inputs": {"pocket_catalog": {"task": "cage"}}}]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    result = run_plan(plan, ["cage", "view"], tmp_path / "results", gmx="", emit=lambda _: None)
+    info, files = read_bundle(result["cage"], DataType.POCKET_CATALOG)
+    assert info["metadata"]["candidates"] == 1
+    candidate, = _rows(files["catalog"])
+    assert [float(candidate[f"seed_{axis}_nm"]) for axis in "xyz"] == pytest.approx([2., 2., 2.])
+    assert float(candidate["seed_clearance_nm"]) == pytest.approx(.43, abs=1e-5)
+    assert candidate["small_probe_connected_to_exterior"] == "0"
+    assert len(_rows(files["lining"])) > 10
+    assert len(_rows(files["candidate-01"])) == int(candidate["voxels"])
+    assert checked_scene_script(result["view"]).is_file()
+
+
+def test_tunnel_tracks_reopening_and_exports_first_open_preview(tmp_path):
+    pytest.importorskip("MDAnalysis")
+    inputs, reference = _inputs(tmp_path)
+    trajectory = tmp_path / "gating.xtc"
+    shut = reference.copy()
+    shut[0, 0] = 1.1
+    _write_xtc(trajectory, [reference, shut, reference])
+    tasks = [{"id": "track", "method": "tunnel_tracking", "inputs": {**inputs, "trajectory": str(trajectory)},
+              "parameters": {"geometry_reviewed": True, "obstacle_group": "Site", "seed_nm": [1.1, 1, 1],
+                             "half_grid_steps": [2, 2, 2], "probe_radius_nm": .14, "exit_face": "x+"}},
+             {"id": "view", "method": "spatial_view", "inputs": {"tunnel_series": {"task": "track"}}}]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    result = run_plan(plan, ["track", "view"], tmp_path / "results", gmx="", emit=lambda _: None)
+    info, files = read_bundle(result["track"], DataType.TUNNEL_SERIES)
+    assert info["metadata"]["open_fraction"] == pytest.approx(2/3)
+    assert [row["track"] for row in _rows(files["frames"])] == ["1", "", "1"]
+    assert _rows(files["tracks"])[0]["observed_frames"] == "2"
+    assert float(_rows(files["tracks"])[0]["min_bottleneck_nm"]) == pytest.approx(.83)
+    assert checked_scene_script(result["view"]).is_file()
