@@ -23,6 +23,7 @@
 | tunnel_tracking | 逐帧通道追踪 · Tunnel Tracking | 轨迹与结构 | trajectory_analysis | 参考结构、已对齐轨迹、NDX | grid_tunnel_track_series | MDAnalysis / SciPy | 多出口独立开闭、路线编号与瓶颈 |
 | spatial_view | 口袋或通道三维图 | 结果可视化 | visualization | 口袋或通道分析结果清单 | interactive_spatial_view | VMD / Plotly | 已登记结果生成 VMD 会话及离线 HTML |
 | structure_view | 单帧构象三维预览 | 结果可视化 | visualization | 单帧 GRO/PDB | interactive_spatial_view | MDAnalysis / VMD / Plotly | VMD 会话、离线点击选原子与 NDX 导出 |
+| structure_compare | 构象叠合与差异比较 · Structure Comparison | 结果可视化、构象转变与路径、轨迹与结构 | visualization | 两份同映射单帧 GRO/PDB、NDX | interactive_spatial_view | NumPy / MDAnalysis / VMD | 已知刚体变换、配体位移与残基接触差异 |
 | fel_conformation | 选择自由能景观构象 · FEL Representative | 构象转变与路径、自由能、轨迹与结构 | trajectory_analysis | TPR、全原子 XTC/TRR、二维 FEL NPZ、投影 CSV | molecular_structure | GROMACS trjconv / MDAnalysis / NumPy | Windows 原生 PCA、抽帧映射和路径绑定 |
 | fes_conformation | 选择 MetaD 自由能构象 · FES Representative | 构象转变与路径、自由能、轨迹与结构 | trajectory_analysis | 已登记的 MetaD FES 和生成它的采样清单 | molecular_structure | PLUMED FES / SciPy / GROMACS trjconv | WSL 实跑一维、二维、多行者及两种交换 MetaD |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |

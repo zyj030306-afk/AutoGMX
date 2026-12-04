@@ -73,7 +73,8 @@ def test_page_cancellation_at_every_handshake(tmp_path, monkeypatch, when):
         assert state['state'] == 'cancelled'
         if when != 'commit': assert state['resume_count'] == 1
     assert resume.read_frozen_request(root) == request
-    assert page.run_button.isEnabled() and page.start_ns.isEnabled()
+    assert page.resume_analysis_button.isEnabled() and page.start_ns.isEnabled()
+    assert not page.run_button.isEnabled()  # No fresh-analysis inputs or verified environment in this fixture.
     with resume.acquire_output_lease(root, request['request_digest']): pass
     page.deleteLater()
 

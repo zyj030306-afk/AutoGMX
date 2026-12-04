@@ -1,5 +1,7 @@
 """Regression for checked dataset activation and non-scientific ligand labels."""
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +11,7 @@ from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
 
 from app.gui.analysis_dataset_panel import AnalysisDatasetPanel
 from analysis.standalone import AnalysisInputs
+from analysis.vmd_integration import VmdInstallation
 from test_analysis_dataset_panel_v0601 import discovery, panel, _click_cell
 from test_selected_residue_analysis_gui_v0601 import (
     _two_dataset_discovery, _cache_catalog, assert_residue_controls_enabled,
@@ -56,7 +59,9 @@ def test_page_check_enables_catalog_and_vmd(tmp_path, monkeypatch, keep_qapplica
     monkeypatch.setattr(page, '_refresh_multimer_detection', lambda: None)
     discovery = _two_dataset_discovery(tmp_path)
     page._install_dataset_discovery(discovery)
-    page._vmd_installation = SimpleNamespace(validated=True)
+    page._vmd_installation = VmdInstallation(Path(sys.executable), "fixture", "fixture", True)
+    page._analysis_environment_payload = {"gromacs": {"commands": {"trjconv": True}}}
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     for key in ('one', 'two'):
         _cache_catalog(page, key, make_catalog())
     try:
@@ -166,7 +171,9 @@ def test_actual_checkbox_loads_once_and_keeps_draft(tmp_path, monkeypatch, keep_
     monkeypatch.setattr(page, '_refresh_multimer_detection', lambda: None)
     discovery = _two_dataset_discovery(tmp_path)
     page._install_dataset_discovery(discovery)
-    page._vmd_installation = SimpleNamespace(validated=True)
+    page._vmd_installation = VmdInstallation(Path(sys.executable), "fixture", "fixture", True)
+    page._analysis_environment_payload = {"gromacs": {"commands": {"trjconv": True}}}
+    monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
     requests = []
 
     def request_catalog(dataset_id, generation, topology):

@@ -349,7 +349,32 @@ def test_real_page_freezes_before_environment_and_scientific_start(
     source = _page(tmp_path)
     page._inputs = source._inputs
     page.output.setText(str(tmp_path / "analysis"))
-    page._analysis_env_ready = environment_ready
+    from workflow.task_readiness import file_stamp
+
+    runtime = tmp_path / "runtime"
+    install = runtime / "install"
+    install.mkdir(parents=True)
+    tool = tmp_path / "gmx"
+    tool.write_text("fixture")
+    interpreter = runtime / ("python.exe" if gui.os.name == "nt" else "bin/python")
+    interpreter.parent.mkdir(parents=True, exist_ok=True)
+    interpreter.write_text("fixture")
+    payload = {"gromacs_command": str(tool), "environment_prefix": str(runtime), "core_ready": True}
+    (install / "installation.json").write_text(json.dumps(payload))
+    record = install / "analysis-environment.json"
+    record.write_text(json.dumps(payload))
+    monkeypatch.setattr(gui, "RUNTIME_PREFIX", runtime)
+    page._analysis_env_ready = True
+    page._analysis_env_verified_identity = page._analysis_environment_identity()
+    page._analysis_environment_record_stamp = file_stamp(record)
+    if not environment_ready:
+        initialize = page._initialize_single_freeze
+
+        def expire_after_admission(*args):
+            page._analysis_env_ready = False
+            initialize(*args)
+
+        monkeypatch.setattr(page, "_initialize_single_freeze", expire_after_admission)
     monkeypatch.setattr(page, "_selected_flags", lambda: ["rmsd"])
     monkeypatch.setattr(page, "_selected_residue_workflow_request", lambda *a, **k: None)
     events, errors = [], []
@@ -375,10 +400,8 @@ def test_real_page_freezes_before_environment_and_scientific_start(
         page._analysis_env_process = SimpleNamespace(deleteLater=lambda: None)
         page._run_after_env_repair = True
         monkeypatch.setattr(page, "_read_analysis_environment_output", lambda: None)
-        install = tmp_path / "runtime/install"
-        install.mkdir(parents=True)
-        (install / "analysis-environment.json").write_text('{"core_ready": true}')
-        monkeypatch.setattr(gui, "RUNTIME_PREFIX", tmp_path / "runtime")
+        page._analysis_env_request_identity = page._analysis_environment_identity()
+        record.write_text(json.dumps(payload))
         page._analysis_environment_finished(0, False)
 
     monkeypatch.setattr(page, "_start_analysis_environment_process", environment)

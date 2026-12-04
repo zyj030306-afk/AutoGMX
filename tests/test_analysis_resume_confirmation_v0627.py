@@ -607,7 +607,8 @@ def test_resume_setup_failure_keeps_stop_and_resumable_state(
         assert page._analysis_output_lease is None
         until(lambda: bool(warnings))
         assert not getattr(page, "_resume_scientific_controls_locked", False)
-        assert page.run_button.isEnabled()
+        assert page.resume_analysis_button.isEnabled()
+        assert not page.run_button.isEnabled()  # The environment was not verified for a fresh analysis.
         with resume.acquire_output_lease(root, request["request_digest"]):
             pass
     finally:

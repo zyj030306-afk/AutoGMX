@@ -26,7 +26,17 @@ proc autogmx_preview {} {
     set style [gets $config]
     set ranges [split [string trim [read $config]] "\n"]
     close $config
-    if {$mode eq "pdb" || $mode eq "gro"} {
+    if {[regexp {^compare-(pdb|gro)-(pdb|gro)$} $mode -> reference_format target_format]} {
+        set molecule [mol new [file join $root preview.$reference_format] type $reference_format waitfor all]
+        set aligned [mol new [file join $root aligned.$target_format] type $target_format waitfor all]
+        if {$molecule < 0 || $aligned < 0 || [molinfo $molecule get numatoms] < 1 ||
+            [molinfo $molecule get numatoms] != [molinfo $aligned get numatoms]} {error "Structure comparison atom counts differ"}
+        foreach {item color} [list $molecule 0 $aligned 3] {
+            mol modselect 0 $item {not hydrogen}
+            mol modcolor 0 $item ColorID $color
+            mol modstyle 0 $item VDW 0.35 12.0
+        }
+    } elseif {$mode eq "pdb" || $mode eq "gro"} {
         set format [expr {$mode eq "gro" ? "gro" : "pdb"}]
         set molecule [mol new [file join $root preview.$mode] type $format waitfor all]
         if {$molecule < 0 || [molinfo $molecule get numatoms] < 1} {error "Empty molecular structure"}
@@ -112,6 +122,19 @@ def structure_scene(folder, source, show_hydrogen):
     return _write_scene(folder, [mode, "all" if show_hydrogen else "heavy"], payload)
 
 
+def comparison_scene(folder, reference, aligned_atoms, target_suffix):
+    first = reference.suffix.casefold().lstrip(".")
+    second = target_suffix.lstrip(".")
+    payload = folder / f"preview.{first}"
+    aligned = folder / f"aligned.{second}"
+    shutil.copyfile(reference, payload)
+    # The aligned file is a display copy in the reference's Cartesian frame.
+    # Its original box would have a different orientation after fitting.
+    aligned_atoms.universe.dimensions = None
+    aligned_atoms.write(str(aligned))
+    return {**_write_scene(folder, [f"compare-{first}-{second}", "heavy"], payload), "vmd_aligned": aligned}
+
+
 def density_scene(folder, source, grid, level):
     mode = source.suffix.lower().lstrip(".")
     payload = folder / f"preview.{mode}"
@@ -157,9 +180,15 @@ def checked_scene_script(manifest):
         mode = handle.readline().strip()
     expected = {"pdb": "preview.pdb", "gro": "preview.gro", "geometry": "preview.xyz",
                 "density-pdb": "preview.pdb", "density-gro": "preview.gro"}
+    for first in ("pdb", "gro"):
+        for second in ("pdb", "gro"):
+            expected[f"compare-{first}-{second}"] = f"preview.{first}"
     program = script.read_text(encoding="ascii")
     digest = hashlib.sha256(program.encode("ascii")).hexdigest()
-    legacy = (digest == "28798cb7abd1e7916fb874407909656285c6c52aeb45d7b38cfe46ab2af6e20b" or
+    legacy = (mode in {"pdb", "gro", "geometry", "density-pdb", "density-gro"} and digest in {
+              "28798cb7abd1e7916fb874407909656285c6c52aeb45d7b38cfe46ab2af6e20b",
+              "c43a85faea03ffab0575cd4725c787c1e82d6b9fe3cc72b518c82f377567c7b9",
+              } or
               (mode in {"pdb", "gro", "geometry"} and digest ==
                "0a8bb88c88e8215a7a1617508f76f03b445a140cdb58e33130dd47c8f1d498a0"))
     if coordinates.name != expected.get(mode) or (program != SCENE_TCL and not legacy):
@@ -168,4 +197,8 @@ def checked_scene_script(manifest):
         density = files.get("density_dx")
         if density is None or density.resolve().parent != folder or density.name != "density.dx":
             raise ValidationError("VMD 会话缺少同目录的 OpenDX 密度文件。")
+    if mode.startswith("compare-"):
+        aligned = files.get("vmd_aligned")
+        if aligned is None or aligned.resolve().parent != folder or aligned.name != f"aligned.{mode.rsplit('-', 1)[1]}":
+            raise ValidationError("VMD 叠合会话缺少同目录的已对齐目标结构。")
     return script

@@ -292,6 +292,7 @@ def run_plan(
     from analysis.research_pocket_discovery import run_pocket_discovery
     from analysis.research_spatial import run_pocket_volume, run_tunnel
     from analysis.research_spatial_plot import render_spatial_result, render_structure
+    from analysis.research_structure_compare import run_structure_compare
     from analysis.research_solvent_density import run_solvent_density
     from analysis.research_tpt import run_tpt
     from analysis.research_tunnel_series import run_tunnel_series
@@ -381,7 +382,7 @@ def run_plan(
                   "pocket_discovery": run_pocket_discovery, "tunnel_tracking": run_tunnel_series,
                   "water_residence": run_water_residence, "spatial_view": render_spatial_result,
                   "water_bridge": run_water_bridge, "solvent_density": run_solvent_density,
-                  "structure_view": render_structure,
+                  "structure_view": render_structure, "structure_compare": run_structure_compare,
                   **{key: run_endpoint for key in ("mmgbsa", "mmpbsa")},
                   "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,
                   "rest2": run_rest2,

@@ -831,7 +831,7 @@ def test_reuse_summary_exposes_required_hit_and_uninstrumented_counters() -> Non
     assert counters["complete_analysis_cache_hit"] is False
 
 
-def test_scientific_report_displays_measured_frame_sources_only(
+def test_scientific_report_ignores_frame_sources_without_frozen_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from analysis import scientific_report
@@ -858,9 +858,10 @@ def test_scientific_report_displays_measured_frame_sources_only(
     markdown = Path(report["markdown"]).read_text(encoding="utf-8")
     frame_record = json.loads(Path(report["frame_sources"]).read_text(encoding="utf-8"))
     assert "指标实际轨迹来源" in markdown
-    assert "未测得" in markdown
-    assert "heavy.xtc" in markdown
-    assert frame_record["frame_sources"] == sources
+    assert "未知/未记录" in markdown
+    assert "heavy.xtc" not in markdown
+    assert "report_evidence_missing" in frame_record["reason"]
+    assert frame_record["frame_sources"] == []
 
 
 def test_reuse_summary_records_physical_counters_not_estimates(tmp_path: Path) -> None:
