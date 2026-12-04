@@ -114,6 +114,8 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
         if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and len({"topology", "hybrid", "boresch"} & inputs.keys()) != 1:
             raise ValidationError(f"{task_id} 需要一份直接输入或已登记拓扑。")
+        if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and "hybrid" not in inputs and not {"structure", "index"} <= inputs.keys():
+            raise ValidationError(f"{task_id} 需要起始坐标和原子组索引。")
         if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
         if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
@@ -292,9 +294,10 @@ def run_plan(
     from .research_adaptive_path import freeze_adaptive_path
     from .research_bpmd import run_bpmd
     from .research_boresch import run_boresch_topology
-    from .research_conformation import run_trajectory_frame
+    from .research_conformation import run_cluster_conformation, run_trajectory_frame, run_vina_conformation
     from .research_fep import run_fep
     from .research_hybrid_topology import run_hybrid_topology
+    from .research_terminal_topology import run_terminal_topology
     from .research_infrequent import run_infrequent_metad
     from .research_metad_exchange import run_metad_exchange
     from .research_neb import run_potential_path
@@ -303,6 +306,7 @@ def run_plan(
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
     from .research_rest2 import run_rest2
+    from .research_swarm_string import run_swarm_string
     from .research_walkers import run_walkers
     from .research_remd import run_h_remd, run_reus, run_temperature_remd
 
@@ -360,7 +364,8 @@ def run_plan(
                   "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,
                   "rest2": run_rest2,
                   "umbrella_mbar": run_umbrella_mbar, "reus_mbar": run_reus_mbar,
-                  "hybrid_topology": run_hybrid_topology, "boresch_topology": run_boresch_topology,
+                  "hybrid_topology": run_hybrid_topology, "terminal_topology": run_terminal_topology,
+                  "boresch_topology": run_boresch_topology,
                   "bar": run_alchemical_bar_mbar, "mbar": run_alchemical_bar_mbar, "ti": run_ti,
                   "metad_fes": reconstruct_fes, "exchange_metad_fes": reconstruct_fes,
                   "awh": run_awh, "awh_pmf": extract_awh,
@@ -371,10 +376,12 @@ def run_plan(
                   "exchange_energy": run_exchange_energy, "hamiltonian_overlap": run_hamiltonian_overlap,
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
                   "trajectory_frame": run_trajectory_frame,
+                  "cluster_conformation": run_cluster_conformation, "vina_conformation": run_vina_conformation,
                   "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   "path_umbrella": run_path_umbrella, "path_umbrella_mbar": run_path_umbrella_mbar,
                   "freeze_adaptive_path": freeze_adaptive_path,
                   "neb": run_potential_path, "potential_string": run_potential_path,
+                  "swarm_string": run_swarm_string,
                   "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,
                   "bias_exchange_metad": run_metad_exchange, "parallel_tempering_metad": run_metad_exchange,
                   "bpmd": run_bpmd, "bpmd_score": run_bpmd_score,

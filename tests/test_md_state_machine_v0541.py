@@ -287,6 +287,33 @@ def test_atomic_state_write_does_not_retry_other_os_errors(
     assert path.read_text(encoding="utf-8") == '{"status": "old"}'
 
 
+def test_append_only_log_retries_windows_sharing_without_duplicate_records(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from workflow import file_access
+
+    log = tmp_path / "workflow_events.jsonl"
+    original = Path.open
+    attempts = []
+    delays = []
+
+    def transient_open(path, mode, **kwargs):
+        attempts.append((path, mode))
+        if len(attempts) <= 2:
+            raise PermissionError("transient sharing violation")
+        return original(path, mode, **kwargs)
+
+    monkeypatch.setattr(file_access, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(file_access, "time", SimpleNamespace(sleep=delays.append))
+    with monkeypatch.context() as reader:
+        reader.setattr(Path, "open", transient_open)
+        with file_access.open_text_log(log) as handle:
+            handle.write('{"event":"passed"}\n')
+    assert attempts == [(log, "a")] * 3
+    assert delays == [0.025, 0.05]
+    assert log.read_text(encoding="utf-8").splitlines() == ['{"event":"passed"}']
+
+
 def test_engine_failure_never_leaves_running_state(tmp_path: Path) -> None:
     definition = WorkflowDefinition(
         id="failure_test", template_id="custom", template_version=1,

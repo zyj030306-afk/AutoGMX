@@ -1,5 +1,6 @@
 """Extract one audited, full-system frame for structure and target inputs."""
 
+import csv
 import math
 import re
 
@@ -42,3 +43,125 @@ def run_trajectory_frame(_method, inputs, params, folder, gmx, command):
                                        time_ps=requested, frame_number=frame, tolerance_ps=params["tolerance_ps"])
     return {"structure": target}, {"time_ps": time, "frame_number": frame, "requested_time_ps": requested,
                                    "atom_count": len(atoms), "selection": params["selection"]}
+
+
+def _cluster_catalog(path):
+    header = False
+    declared = None
+    records = {}
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if match := re.fullmatch(r"\s*Found (\d+) clusters\s*", raw):
+            declared = int(match[1])
+        head, sep, tail = raw.partition("|")
+        if not header:
+            header = head.strip() == "cl." and "#st" in tail and "middle" in tail
+            continue
+        cluster = head.strip()
+        if not sep or not cluster.isdecimal():
+            continue
+        columns = tail.split("|")
+        if len(columns) != 3:
+            raise ValidationError("GROMACS 聚类表的列数无效。")
+        try:
+            cluster_id = int(cluster)
+            count = int(columns[0].split()[0])
+            # Native cluster prints the middle time followed by a width-five RMSD.
+            middle = float(columns[1][:-5].strip())
+        except (IndexError, ValueError) as exc:
+            raise ValidationError("GROMACS 聚类表缺少簇大小或代表帧时间。") from exc
+        if cluster_id in records or count <= 0 or not math.isfinite(middle):
+            raise ValidationError("GROMACS 聚类表的簇编号、大小或代表帧时间无效。")
+        records[cluster_id] = (count, middle)
+    if not records or declared != len(records) or set(records) != set(range(1, len(records) + 1)):
+        raise ValidationError("输入不是包含完整代表帧时间的 GROMACS 聚类日志。")
+    return records
+
+
+def run_cluster_conformation(_method, inputs, params, folder, gmx, command):
+    if not params["mapping_reviewed"]:
+        raise ValidationError("请核对聚类日志、原轨迹时间轴与 TPR 的全体系原子映射。")
+    clusters = _cluster_catalog(inputs["cluster_log"])
+    total = sum(count for count, _ in clusters.values())
+    cluster = (max(clusters, key=lambda i: (clusters[i][0], -i))
+               if params["selection"] == "largest" else params["cluster_id"])
+    if cluster not in clusters:
+        raise ValidationError(f"聚类日志中没有簇 {cluster}。")
+    count, requested = clusters[cluster]
+    target = folder / "structure.gro"
+    time, atoms = extract_trajectory_gro(gmx, command, target, inputs["tpr"], inputs["trajectory"],
+                                         time_ps=requested, tolerance_ps=params["tolerance_ps"])
+    catalog = folder / "clusters.csv"
+    with catalog.open("w", newline="", encoding="ascii") as handle:
+        table = csv.writer(handle)
+        table.writerow(["cluster_id", "members", "fraction", "representative_time_ps"])
+        table.writerows((i, size, size/total, middle) for i, (size, middle) in sorted(clusters.items()))
+    return {"structure": target, "clusters": catalog}, {"cluster_id": cluster, "members": count,
+        "fraction": count/total, "time_ps": time, "cluster_middle_time_ps": requested, "atom_count": len(atoms)}
+
+
+def run_vina_conformation(_method, inputs, params, folder, _gmx, _command):
+    from .docking import read_vina_poses
+    from .research_plumed import _structure_atoms
+    from .system_builder import read_index_atom_groups
+
+    if not params["mapping_reviewed"]:
+        raise ValidationError("请核对对接与复合物使用相同坐标系，并核对配体化学身份及原子映射。")
+    try:
+        poses = read_vina_poses(inputs["poses"])
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    rank = params["pose_rank"]
+    if rank > len(poses):
+        raise ValidationError(f"Vina 结果只有 {len(poses)} 个构象。")
+    pose, model = poses[rank-1]
+    positions = {}
+    try:
+        for row in model.splitlines():
+            if row.startswith(("ATOM  ", "HETATM")):
+                ordinal = int(row[6:11])
+                xyz = tuple(float(row[i:i+8]) / 10 for i in (30, 38, 46))
+                if ordinal in positions or ordinal < 1 or row[16:17].strip() or not all(map(math.isfinite, xyz)):
+                    raise ValueError("invalid pose atom")
+                positions[ordinal] = xyz
+    except ValueError as exc:
+        raise ValidationError("Vina 构象含无效或重复的 PDBQT 原子坐标。") from exc
+    template = inputs["structure"]
+    atoms = _structure_atoms(template)
+    group = read_index_atom_groups(inputs["index"]).get(params["ligand_group"], [])
+    if not group or len(set(group)) != len(group) or min(group) < 1 or max(group) > len(atoms):
+        raise ValidationError("NDX 配体组缺失或包含无效原子编号。")
+    mapping = {}
+    with inputs["atom_map"].open(newline="", encoding="utf-8-sig") as handle:
+        rows = csv.reader(handle)
+        if next(rows, []) != ["pose_atom", "system_atom"]:
+            raise ValidationError("映射 CSV 需要 pose_atom,system_atom 两列。")
+        for row in rows:
+            try:
+                a, b = map(int, row)
+            except ValueError as exc:
+                raise ValidationError("原子映射须由两个整数编号构成。") from exc
+            if a in mapping:
+                raise ValidationError("原子映射重复使用同一个 Vina 原子。")
+            mapping[a] = b
+    if set(mapping) != set(positions) or len(mapping) != len(group) or set(mapping.values()) != set(group):
+        raise ValidationError("映射须覆盖所选 Vina 构象及模板配体的所有原子。包括缺氢的情况，需先准备同原子集合。")
+    lines = template.read_text(encoding="utf-8-sig").splitlines()
+    if any(len(line) not in {44, 68} for line in lines[2:-1]):
+        raise ValidationError("复合物模板需使用标准 8.3 位宽的 GRO 坐标。")
+    for serial, target_atom in mapping.items():
+        coord = [f"{value:8.3f}" for value in positions[serial]]
+        if any(len(value) != 8 for value in coord):
+            raise ValidationError("对接构象超出 GRO 坐标格式。")
+        lines[1 + target_atom] = lines[1 + target_atom][:20] + "".join(coord)
+    # Write coordinates only. A new pose must not inherit template velocities.
+    target = folder / "structure.gro"
+    target.write_text("\n".join([f"Mapped Vina pose {rank}", lines[1], *(line[:44] for line in lines[2:-1]), lines[-1]]) + "\n",
+                      encoding="utf-8")
+    _structure_atoms(target)
+    catalog = folder / "vina-poses.csv"
+    with catalog.open("w", newline="", encoding="ascii") as handle:
+        table = csv.writer(handle)
+        table.writerow(["rank", "affinity_kcal_mol", "rmsd_lower_angstrom", "rmsd_upper_angstrom"])
+        table.writerows((p.rank, p.affinity, p.rmsd_lower, p.rmsd_upper) for p, _ in poses)
+    return {"structure": target, "pose_catalog": catalog}, {"pose_rank": rank, "affinity_kcal_mol": pose.affinity,
+        "mapped_atom_count": len(mapping), "ligand_group": params["ligand_group"]}

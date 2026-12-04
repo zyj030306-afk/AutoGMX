@@ -138,8 +138,15 @@ def resolve_fep_topology(inputs):
     from .research_tasks import read_bundle
 
     bundle, files = read_bundle(inputs["hybrid"], DataType.ALCHEMICAL_TOPOLOGY)
-    if bundle["metadata"].get("method") != "hybrid_topology" or "topology" not in files:
+    method = bundle["metadata"].get("method")
+    if method not in {"hybrid_topology", "terminal_topology"} or "topology" not in files:
         raise ValidationError("请选择已登记且通过校验的 A/B 拓扑。")
+    if method == "terminal_topology":
+        if not {"structure", "index"} <= files.keys() or {"structure", "index"} & inputs.keys():
+            raise ValidationError("末端原子炼金拓扑与其生成的联合 GRO、NDX 须一起使用。请留空单独的坐标和索引输入。")
+        return {**inputs, **{key: files[key] for key in ("topology", "structure", "index")}, "terminal_hybrid": True}
+    if not {"structure", "index"} <= inputs.keys():
+        raise ValidationError("固定骨架 A/B 拓扑需要端态 A 顺序的结构和索引文件。")
     return {**inputs, "topology": files["topology"]}
 
 
@@ -167,6 +174,9 @@ def _decoupling_settings(topology, params):
 def prepare_fep(inputs, params, *, exchange=False, coupling=None):
     base, dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"], alchemical=True)
     schedule = params["lambda_schedule"]
+    terminal = inputs.get("terminal_hybrid", False)
+    if terminal and not schedule and not any(base.get(f"{axis}-lambdas", "").strip() for axis in AXES):
+        schedule = [{"vdw": fraction} for fraction in (0, .25, .5, .75, 1)]
     if coupling and not schedule:
         schedule = [{"coul": c, "vdw": v} for c, v in ((0, 0), (.5, 0), (1, 0), (1, .2), (1, .4), (1, .6), (1, .8), (1, 1))]
     protocol = lambda_path(base, schedule)
@@ -188,6 +198,15 @@ def prepare_fep(inputs, params, *, exchange=False, coupling=None):
         base["sc-sigma"] = params["sc_sigma_nm"]
     if params["sc_power"] != "mdp":
         base["sc-power"] = params["sc_power"]
+    if terminal:
+        try:
+            alpha = float(base.setdefault("sc-alpha", .5))
+        except ValueError as exc:
+            raise ValidationError("末端原子转换需要正的软核 α。") from exc
+        if not math.isfinite(alpha) or alpha <= 0 or protocol.axes not in {("fep",), ("vdw",)}:
+            raise ValidationError("末端原子转换须使用正的软核 α，以及仅含 vdw 或 fep 的完整 λ 路径。")
+        if base.get("constraints", "none").casefold() != "none" or base.get("define", "").strip():
+            raise ValidationError("末端炼金拓扑需关闭 MDP 自动键约束并使用无宏的拓扑。")
     if coupling:
         if protocol.axes != ("coul", "vdw") or any(c != 1 and v > 0 for c, v in protocol.states):
             raise ValidationError("自动去耦合需要先完成 coul 再启动 vdw 的分阶段 λ 表。")

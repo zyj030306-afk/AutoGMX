@@ -29,6 +29,7 @@ from .control import (
     update_stop_request_status,
 )
 from .errors import CommandExecutionError, ValidationError, WorkflowCancelled
+from .file_access import open_text_log
 from . import checkpoint_verifier
 from .process_control import (
     PosixProcessController,
@@ -1194,7 +1195,7 @@ class CommandRunner:
         """Append one intact JSONL record when independent replicas finish together."""
         encoded = json.dumps(record, ensure_ascii=False) + "\n"
         with self._command_log_lock:
-            with self.command_log.open("a", encoding="utf-8") as handle:
+            with open_text_log(self.command_log) as handle:
                 handle.write(encoded)
 
     @staticmethod

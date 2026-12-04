@@ -252,7 +252,7 @@ class DockingPose:
     rmsd_upper: float
 
 
-def _read_pose_blocks(target: Path) -> list[tuple[DockingPose, str]]:
+def read_vina_poses(target: Path) -> list[tuple[DockingPose, str]]:
     """Validate Vina MODEL blocks for publication and selected pose export."""
     if not target.is_file():
         raise ValueError("Vina 没有生成 poses.pdbqt。")
@@ -284,7 +284,7 @@ def _read_pose_blocks(target: Path) -> list[tuple[DockingPose, str]]:
 
 
 def selected_docking_pose(directory: Path, rank: int) -> str:
-    poses = _read_pose_blocks(directory / "poses.pdbqt")
+    poses = read_vina_poses(directory / "poses.pdbqt")
     if not 1 <= rank <= len(poses):
         raise ValueError("所选构象不存在。")
     return poses[rank - 1][1]
@@ -292,7 +292,7 @@ def selected_docking_pose(directory: Path, rank: int) -> str:
 
 def save_docking_results(directory: Path) -> list[DockingPose]:
     """Validate Vina MODEL blocks and export the top pose and ranking."""
-    blocks = _read_pose_blocks(directory / "poses.pdbqt")
+    blocks = read_vina_poses(directory / "poses.pdbqt")
     poses = [pose for pose, _ in blocks]
     with (directory / "scores.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)

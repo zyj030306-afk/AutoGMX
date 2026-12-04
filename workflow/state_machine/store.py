@@ -13,6 +13,7 @@ from typing import Any, Collection, Iterator, Mapping
 
 import yaml
 
+from ..file_access import open_text_log
 from .fingerprint import definition_fingerprint
 from .schema import NodeStatus, WorkflowDefinition, can_transition
 
@@ -239,7 +240,7 @@ class WorkflowStore:
 
     def _event_unlocked(self, payload: Mapping[str, Any]) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
-        with self.events_path.open("a", encoding="utf-8") as handle:
+        with open_text_log(self.events_path) as handle:
             handle.write(json.dumps(dict(payload), ensure_ascii=False, default=str) + "\n")
 
     def transition(
@@ -283,12 +284,15 @@ class WorkflowStore:
                 record["error"] = dict(error)
             state["nodes"][node_id] = record
             state["updated_at_utc"] = now
-            self._write_state_unlocked(state)
-            self._event_unlocked({
+            event = {
                 "time_utc": now, "node": node_id,
                 "from": current.value, "to": target_status.value,
                 "detail": str(detail),
-            })
+            }
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            with open_text_log(self.events_path) as handle:
+                self._write_state_unlocked(state)
+                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
             return record
 
     def update_progress(
