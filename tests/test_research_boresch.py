@@ -12,7 +12,8 @@ from workflow.research_tasks import compile_plan, read_bundle, run_plan
 
 
 @pytest.mark.integration
-def test_native_boresch_topology_attachment_zero_and_off_center_energy(tmp_path):
+@pytest.mark.parametrize("auto", [False, True], ids=["manual", "topology-selected"])
+def test_native_boresch_topology_attachment_zero_and_off_center_energy(tmp_path, auto):
     gmx = os.environ.get("AUTOGMX_RESEARCH_TEST_GMX")
     if not gmx:
         pytest.skip("Requires native GROMACS")
@@ -30,12 +31,14 @@ def test_native_boresch_topology_attachment_zero_and_off_center_energy(tmp_path)
         top += "".join(f"{local} X 1 {name} A{i} {local} 0 20\n" for local, i in enumerate(ids, 1))
         top += "[ bonds ]\n1 2 1 0.2 1000\n2 3 1 0.2 1000\n"
     (tmp_path / "base.top").write_text(top + "[ system ]\nToy\n[ molecules ]\nREC 1\nLIG 1\n")
-    (tmp_path / "index.ndx").write_text("[ System ]\n1 2 3 4 5 6\n")
+    (tmp_path / "index.ndx").write_text("[ System ]\n1 2 3 4 5 6\n[ Receptor ]\n1 2 3\n[ Ligand ]\n4 5 6\n")
     mdp = Path(__file__).resolve().parents[1] / "examples/research/base.mdp"
     (tmp_path / "base.mdp").write_bytes(mdp.read_bytes())
     plan = compile_plan({"schema_version": 1, "tasks": [
-        {"id": "prepare", "method": "boresch_topology", "inputs": {"topology": "base.top", "structure": "start.gro"},
-         "parameters": {"ligand_molecule": "LIG", "receptor_atoms": [1, 2, 3], "ligand_atoms": [4, 5, 6],
+        {"id": "prepare", "method": "boresch_topology", "inputs": {"topology": "base.top", "structure": "start.gro",
+                                                               **({"index": "index.ndx"} if auto else {})},
+         "parameters": {"ligand_molecule": "LIG", **({"anchor_mode": "covalent_geometry"} if auto else {
+             "receptor_atoms": [1, 2, 3], "ligand_atoms": [4, 5, 6]}),
                         "anchors_reviewed": True, "k_distance": 100, "k_angle_1": 20, "k_angle_2": 20,
                         "k_torsion_1": 20, "k_torsion_2": 20, "k_torsion_3": 20}},
         {"id": "attach", "method": "fep_sampling", "inputs": {"boresch": {"task": "prepare"},
@@ -49,11 +52,18 @@ def test_native_boresch_topology_attachment_zero_and_off_center_energy(tmp_path)
     root = tmp_path / "work"
     results = run_plan(plan, ["prepare", "attach"], root, gmx=gmx, emit=lambda _: None)
     meta, prepared = read_bundle(results["prepare"], DataType.BORESCH_TOPOLOGY)
-    assert meta["metadata"]["distance_nm"] == pytest.approx(.4)
+    assert set(meta["metadata"]["receptor_atoms"]) == {1, 2, 3}
+    assert set(meta["metadata"]["ligand_atoms"]) == {4, 5, 6}
     _, files = read_bundle(results["attach"], DataType.LAMBDA_SAMPLING)
     with files["energy_matrix"].open() as handle:
         first = next(csv.DictReader(handle))
-    assert float(first["u_1_kT"]) * (0.00831446261815324 * 300) == pytest.approx(.5, abs=1e-4)
+    energy = float(first["u_1_kT"]) * (0.00831446261815324 * 300)
+    if auto:
+        assert energy > .01
+        assert meta["metadata"]["anchor_mode"] == "covalent_geometry"
+    else:
+        assert meta["metadata"]["distance_nm"] == pytest.approx(.4)
+        assert energy == pytest.approx(.5, abs=1e-4)
     energies = []
     for name, topology, geometry in (("raw", tmp_path / "base.top", "start.gro"),
                                      ("restrained", prepared["restrained_topology"], "start.gro")):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-import re
 
 import numpy as np
 
@@ -54,6 +53,7 @@ def read_path_frames(path, atom_count, *, minimum_frames=2):
 
 
 def extract_tmd_path(_method, inputs, params, folder, gmx, command):
+    from .research_conformation import extract_trajectory_gro
     from .research_plumed import _reference_records, _structure_atoms
 
     if not params["frames_reviewed"]:
@@ -81,13 +81,8 @@ def extract_tmd_path(_method, inputs, params, folder, gmx, command):
         for position, frame in enumerate(indices, 1):
             time = float(frame * frame_ps)
             sample = folder / f"milestone-{position:03d}.gro"
-            command([gmx, "trjconv", "-s", str(tpr), "-f", str(xtc), "-dump", str(time), "-o", sample.name],
-                    cwd=folder, stdin="0\n", required_inputs=[tpr, xtc], expected_outputs=[sample])
-            title = sample.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-            actual = re.search(r"\bt=\s*([-+\d.eE]+)", title)
-            if actual is None or abs(float(actual[1])-time) > max(1e-5, frame_ps/100):
-                raise ValidationError("无法确认 GROMACS 提取的是预期路径帧。")
-            atoms = _structure_atoms(sample)
+            _, atoms = extract_trajectory_gro(gmx, command, sample, tpr, xtc, time_ps=time,
+                                              tolerance_ps=max(1e-5, frame_ps/100))
             if len(atoms) != atom_count:
                 raise ValidationError("里程碑与 TMD 体系的原子计数不一致。")
             handle.writelines(_reference_records(atoms, weights))
@@ -149,7 +144,7 @@ def interpolate_path(_method, inputs, params, folder, _gmx, _command):
         "time_semantics": "geometric_reference_milestones"}
 
 
-def prepare_path_reference(inputs, params, folder):
+def stage_path_reference(inputs, params, folder, *, minimum_frames=2):
     from .research_plumed import _structure_atoms
 
     if not params["frames_reviewed"]:
@@ -162,16 +157,21 @@ def prepare_path_reference(inputs, params, folder):
     else:
         source = inputs["references"]
     atoms = _structure_atoms(inputs["structure"])
-    frames, _ = read_path_frames(source, len(atoms))
+    frames, _ = read_path_frames(source, len(atoms), minimum_frames=minimum_frames)
     target = folder / "path-reference.pdb"
     with target.open("w", encoding="ascii") as handle:
         for frame in frames:
             for i, occ, beta, (x, y, z) in frame:
                 handle.write(f"ATOM  {i:5d}  C   UNK A   1    {x:8.3f}{y:8.3f}{z:8.3f}{occ:6.2f}{beta:6.2f}\n")
             handle.write("END\n")
+    return target, len(frames), len(atoms)
+
+
+def prepare_path_reference(inputs, params, folder):
+    target, milestones, _ = stage_path_reference(inputs, params, folder)
     definition = ("UNITS LENGTH=nm ENERGY=kj/mol TIME=ps\n"
                   f"path: PATHMSD REFERENCE={target.name} LAMBDA={params['smoothing_nm_minus2']} NOPBC\n")
-    return definition, target, len(frames)
+    return definition, target, milestones
 
 
 def build_path_metadynamics(inputs, params, folder):

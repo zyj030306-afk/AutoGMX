@@ -138,6 +138,87 @@ def test_interpolate_path_produces_mapped_equally_spaced_milestones(tmp_path):
     assert [rows[3][3][0] for rows in frames] == pytest.approx([10, 10.2, 10.4, 10.6])
 
 
+@pytest.mark.integration
+def test_native_trajectory_frame_selects_by_time_and_number_as_typed_coordinates(tmp_path):
+    from test_research_hybrid_topology import _native
+
+    gmx = os.environ.get("AUTOGMX_RESEARCH_TEST_GMX")
+    if not gmx:
+        pytest.skip("Requires native GROMACS")
+    native = _make_structure(tmp_path)
+    mdp = Path(native["mdp"])
+    mdp.write_text(mdp.read_text() + "nsteps = 40\nnstxout-compressed = 10\n")
+    _native(gmx, tmp_path, "grompp", "-f", mdp, "-c", native["structure"], "-p", native["topology"], "-o", "sample.tpr")
+    _native(gmx, tmp_path, "mdrun", "-s", "sample.tpr", "-deffnm", "sample", "-nb", "cpu", "-ntomp", 1)
+    tasks = [{"id": key, "method": "trajectory_frame", "inputs": {"tpr": "sample.tpr", "trajectory": "sample.xtc"},
+              "parameters": {"mapping_reviewed": True, **params}}
+             for key, params in (("first", {"time_ps": 0}), ("middle_time", {"time_ps": .04}),
+                                 ("middle_frame", {"selection": "frame", "frame_number": 3}))]
+    tasks.append({"id": "nodes", "method": "interpolate_path", "inputs": {"structure": {"task": "first"},
+        "target": {"task": "middle_frame"}, "topology": native["topology"], "index": native["index"]},
+        "parameters": {"align_group": "Fit", "measure_group": "Measure", "frames_reviewed": True}})
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "selected-frames"
+    result = run_plan(plan, ["first", "middle_time", "middle_frame"], root, gmx=gmx, emit=lambda _: None)
+    structures = []
+    for key in ("middle_time", "middle_frame"):
+        info, files = read_bundle(result[key], DataType.STRUCTURE)
+        assert info["metadata"]["time_ps"] == pytest.approx(.04)
+        structures.append(files["structure"].read_bytes())
+    assert structures[0] == structures[1]
+    result = run_plan(plan, ["nodes"], root, gmx="", emit=lambda _: None)
+    info, _ = read_bundle(result["nodes"], DataType.PATH_REFERENCE)
+    assert set(info["metadata"]["input_bundle_sha256"]) == {"structure", "target"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bias_deviation", [False, True], ids=["progress", "progress-and-deviation"])
+def test_native_adaptive_path_moves_interior_and_exports_frozen_reference(tmp_path, bias_deviation):
+    gmx = os.environ.get("AUTOGMX_TEST_ADAPTIVE_PATH_GMX")
+    kernel = os.environ.get("AUTOGMX_TEST_ADAPTIVE_PATH_KERNEL")
+    if not all((gmx, kernel)):
+        pytest.skip("Requires PLUMED mapping module in the GROMACS runtime")
+    reference = tmp_path / "path.pdb"
+    _write_reference(reference)
+    inputs = {**_make_structure(tmp_path), "plumed_kernel": kernel, "references": str(reference)}
+    coordinates = Path(inputs["structure"])
+    rows = coordinates.read_text().splitlines()
+    rows[5] = rows[5][:20] + f"{1.08:8.3f}{1.03:8.3f}{1.4:8.3f}"
+    coordinates.write_text("\n".join(rows) + "\n", encoding="ascii")
+    steps = 120
+    plan = compile_plan({"schema_version": 1, "tasks": [
+        {"id": "adapt", "method": "adaptive_path_metad", "inputs": inputs, "parameters": {
+            "steps": steps, "stride": 10, "colvar_stride": 5, "temperature_K": 300, "frames_reviewed": True,
+            "path_update_steps": 20, "pace": 10, "height_kj_mol": .03, "bias_factor": 8, "sigma_s": .1,
+            "bias_path_deviation": bias_deviation,
+        }},
+        {"id": "freeze", "method": "freeze_adaptive_path", "inputs": {"sampling": {"task": "adapt"}},
+         "parameters": {"frames_reviewed": True}},
+    ]}, tmp_path)
+    root = tmp_path / "adaptive"
+    result = run_plan(plan, ["adapt"], root, gmx=gmx, emit=lambda _: None)
+    bundle, files = read_bundle(result["adapt"], DataType.ADAPTIVE_PATH_RUN)
+    assert bundle["metadata"]["final_path_step"] == steps
+    assert bundle["metadata"]["interior_nodes_moved"] > 0
+    assert max(bundle["metadata"]["fixed_endpoint_max_shift_nm"]) <= 3e-4
+    assert bundle["metadata"]["deposited_hills"] >= 2
+    assert ("path.z" in files["hills"].read_text().splitlines()[0]) == bias_deviation
+    assert files["colvar"].read_text().splitlines()[0] == "#! FIELDS time path.s path.z meta.bias"
+    result = run_plan(plan, ["freeze"], root, gmx="", emit=lambda _: None)
+    _, frozen = read_bundle(result["freeze"], DataType.PATH_REFERENCE)
+    assert frozen["path_reference"].read_bytes() == files["adapted_path"].read_bytes()
+    staged = tmp_path / "fixed-input"
+    staged.mkdir()
+    definition, _, details = build_path_metadynamics(
+        {"path": result["freeze"], "topology": Path(inputs["topology"]), "structure": Path(inputs["structure"])},
+        {"frames_reviewed": True, "smoothing_nm_minus2": 100, "pace": 10, "steps": 120, "sigma_s": .1,
+         "height_kj_mol": .03, "temperature_K": 300, "bias_factor": 8, "colvar_stride": 5,
+         "bias_path_deviation": False}, staged,
+    )
+    assert "PATHMSD REFERENCE=path-reference.pdb" in definition
+    assert details["path_milestones"] == 3
+
+
 def test_path_metad_builder_binds_mapping_and_plumed_physical_units(tmp_path):
     inputs = {key:Path(val) for key,val in _make_structure(tmp_path).items()}
     references = tmp_path/"three.pdb"

@@ -231,7 +231,17 @@ def run_plumed(method, inputs, params, folder, gmx, command):
     plumed = folder / "plumed.dat"
     outputs = {"colvar": colvar}
     metadata = {"time_semantics": "biased_or_driven", "time_step_ps": dt}
-    if method == "path_metad":
+    if method == "adaptive_path_metad":
+        from .research_adaptive_path import build_adaptive_path
+
+        _check_thermostat(base, params["temperature_K"])
+        text, path_reference, adapted, details = build_adaptive_path(inputs, params, folder)
+        outputs.update({"hills": folder / "HILLS", "adapted_path": adapted})
+        native_inputs.append(path_reference)
+        metadata.update(details, topology_sha256=hash_file_sha256(inputs["topology"]),
+                        time_semantics="time_dependent_geometric_path_and_bias",
+                        cv_units=["dimensionless", "nm"] if params["bias_path_deviation"] else ["dimensionless"])
+    elif method == "path_metad":
         from .research_path_metad import build_path_metadynamics
 
         _check_thermostat(base, params["temperature_K"])
@@ -289,8 +299,12 @@ def run_plumed(method, inputs, params, folder, gmx, command):
     else:
         metadata["colvar_rows"] = _plumed_table(files["colvar"])[1]
         metadata["deposited_hills"] = _plumed_table(files["hills"])[1]
-        if method == "path_metad":
+        if method in {"path_metad", "adaptive_path_metad"}:
             files["path_reference"] = path_reference
+        if method == "adaptive_path_metad":
+            from .research_adaptive_path import audit_adaptive_path
+
+            metadata.update(audit_adaptive_path(path_reference, adapted, metadata["atom_count"], params["steps"], dt))
         if method == "funnel_metad":
             files["funnel_reference"] = reference
     return files, metadata

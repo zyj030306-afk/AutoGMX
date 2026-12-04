@@ -219,6 +219,7 @@ class ResearchPage(QWidget):
             "requires_external_mpi": "预览 · 需要外部 MPI 构建",
             "mpi_smoke": "已用外部 MPI 完成小体系实跑",
             "plumed_smoke": "已在 WSL 使用真实 GROMACS / PLUMED 验证",
+            "mapping_smoke": "已在 WSL 实跑验证，需要带 mapping 模块的 PLUMED",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
             "mmpbsa_smoke": "已在 WSL 实跑验证 gmx_MMPBSA 1.7.1 与 GROMACS 2025.4",
             "existing_backend": "复用独立轨迹分析后端",

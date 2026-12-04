@@ -98,7 +98,8 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
                 producer = source.get("task")
                 if set(source) != {"task"} or not isinstance(producer, str) or producer not in methods:
                     raise ValidationError(f"{task_id}.{role} 的任务引用无效。")
-                if methods[producer].output is not spec.kind:
+                output = methods[producer].output
+                if output is not spec.kind and not (output is DataType.STRUCTURE and spec.kind is DataType.TARGET):
                     raise ValidationError(f"{task_id}.{role} 需要 {spec.kind.value}，{producer} 的输出类型不同。")
                 inputs[role] = source.copy()
                 if producer not in dependencies:
@@ -113,9 +114,10 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
         if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and len({"topology", "hybrid", "boresch"} & inputs.keys()) != 1:
             raise ValidationError(f"{task_id} 需要一份直接输入或已登记拓扑。")
-        if method.id in {"exchange_report", "exchange_demux"} and len(inputs) != 1:
+        if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
-        if method.id in {"path_metad", "path_umbrella"} and len({"path", "references"} & set(inputs)) != 1:
+        if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
+                and len({"path", "references"} & set(inputs)) != 1):
             raise ValidationError(f"{task_id} 需要一个来源：已登记的路径参考清单或多帧 PDB。")
         if method.id == "umbrella":
             windows = effective["windows"]
@@ -275,7 +277,7 @@ def run_plan(
     from analysis.research_binding import run_binding_cycle, run_rbfe_closure
     from analysis.research_bpmd import run_bpmd_score
     from analysis.research_estimators import run_pmf_plot, run_wham
-    from analysis.research_exchange_energy import run_exchange_energy
+    from analysis.research_exchange_energy import run_exchange_energy, run_hamiltonian_overlap
     from analysis.research_exchange_report import run_exchange_report
     from analysis.research_exchange_trajectories import run_exchange_demux
     from analysis.research_fes_plot import run_fes_plot
@@ -287,8 +289,10 @@ def run_plan(
         run_alchemical_bar_mbar, run_path_umbrella_mbar, run_reus_mbar, run_ti, run_umbrella_mbar,
     )
     from .research_awh import extract_awh, run_awh
+    from .research_adaptive_path import freeze_adaptive_path
     from .research_bpmd import run_bpmd
     from .research_boresch import run_boresch_topology
+    from .research_conformation import run_trajectory_frame
     from .research_fep import run_fep
     from .research_hybrid_topology import run_hybrid_topology
     from .research_infrequent import run_infrequent_metad
@@ -364,16 +368,18 @@ def run_plan(
                   "abfe_decouple": run_fep,
                   "abfe_cycle": run_binding_cycle, "rbfe_cycle": run_binding_cycle, "rbfe_closure": run_rbfe_closure,
                   "exchange_report": run_exchange_report, "exchange_demux": run_exchange_demux,
-                  "exchange_energy": run_exchange_energy,
+                  "exchange_energy": run_exchange_energy, "hamiltonian_overlap": run_hamiltonian_overlap,
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
+                  "trajectory_frame": run_trajectory_frame,
                   "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   "path_umbrella": run_path_umbrella, "path_umbrella_mbar": run_path_umbrella_mbar,
+                  "freeze_adaptive_path": freeze_adaptive_path,
                   "neb": run_potential_path, "potential_string": run_potential_path,
                   "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,
                   "bias_exchange_metad": run_metad_exchange, "parallel_tempering_metad": run_metad_exchange,
                   "bpmd": run_bpmd, "bpmd_score": run_bpmd_score,
                   "funnel_pmf": run_funnel_pmf, "funnel_binding": run_funnel_binding,
-                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad", "funnel_metad")}}
+                  **{key: run_plumed for key in ("metad", "wt_metad", "tmd", "path_metad", "funnel_metad", "adaptive_path_metad")}}
         probed = {}
         produced = {}
 
@@ -409,6 +415,14 @@ def run_plan(
             parent.mkdir(parents=True, exist_ok=True)
             dependency_hashes = {role: hash_file_sha256(sources[role]) for role, value in
                                  node.params["inputs"].items() if isinstance(value, dict)}
+            for role in dependency_hashes:
+                producer = node.params["inputs"][role]["task"]
+                if METHODS[definition.node(producer).kind].output is DataType.STRUCTURE:
+                    _, files = read_bundle(sources[role], DataType.STRUCTURE)
+                    structure = files.get("structure")
+                    if structure is None or structure.suffix.casefold() not in method.inputs[role].suffixes:
+                        raise ValidationError(f"{node.id}.{role} 的构象文件格式不兼容。")
+                    sources[role] = structure
             explicit_rest2_ladder = method.id == "rest2" and node.params["parameters"]["scales"]
             if method.checkpoint_resume and not explicit_rest2_ladder:
                 attempt = sampling_attempt(parent, {"node": node.to_dict(), "scope": scopes[node.id],

@@ -50,6 +50,7 @@ class DataType(str, Enum):
     EXCHANGE_REPORT = "replica_exchange_report"
     WALKER_TRAJECTORIES = "replica_exchange_walker_trajectories"
     EXCHANGE_ENERGY = "replica_exchange_energy_overlap"
+    HAMILTONIAN_OVERLAP = "neighbor_hamiltonian_reduced_energy_overlap"
     BIASED = "plumed_biased_sampling"
     METAD_EXCHANGE_RUN = "plumed_metadynamics_replica_exchange"
     INFREQUENT_RUN = "infrequent_metadynamics_first_passages"
@@ -61,6 +62,7 @@ class DataType(str, Enum):
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
     PATH_WINDOWS = "equilibrium_path_umbrella_windows"
+    ADAPTIVE_PATH_RUN = "adaptive_metadynamics_path_sampling"
     POTENTIAL_PATH = "minimum_potential_energy_path"
     FES = "metadynamics_fes"
     FES_FIGURE = "fes_visualization"
@@ -537,6 +539,14 @@ METHODS = MappingProxyType({method.id: method for method in (
            {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
             "frames_reviewed": Parameter("已核对轨迹时间范围和原子映射", bool, default=False)},
            DataType.PATH_REFERENCE, validation_status="plumed_smoke"),
+    Method("trajectory_frame", "选择轨迹构象 · Trajectory Frame", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS trjconv", ("trjconv",), {key: _TRAJECTORY[key] for key in ("tpr", "trajectory")},
+           {"selection": Parameter("按帧编号或时间选择", str, default="time", choices=("time", "frame")),
+            "frame_number": Parameter("轨迹帧编号（从 1 开始）", int, default=1, minimum=1, maximum=2**31-1),
+            "time_ps": Parameter("目标时间", float, "ps", default=0, minimum=0),
+            "tolerance_ps": Parameter("匹配时间的最大误差", float, "ps", default=.001, minimum=0),
+            "mapping_reviewed": Parameter("已核对 TPR 与轨迹原子映射", bool, default=False)},
+           DataType.STRUCTURE, (Category.TRAJECTORY,), validation_status="native_smoke"),
     Method("interpolate_path", "构象路径插值 · Path Reference", Category.PATH, Execution.TRAJECTORY,
            "NumPy / PLUMED PATHMSD PDB", (), {key: value for key, value in _POTENTIAL_PATH_INPUTS.items() if key != "mdp"},
            {"align_group": Parameter("构象对齐 NDX 组", str), "measure_group": Parameter("进度测量 NDX 组", str),
@@ -565,6 +575,25 @@ METHODS = MappingProxyType({method.id: method for method in (
             "sigma_z_nm2": Parameter("路径偏离 Gaussian 宽度", float, "nm²", default=0.02, minimum=1e-9,
                                     native="METAD SIGMA")},
            DataType.BIASED, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("adaptive_path_metad", "自适应路径元动力学 · Adaptive Path MetaD", Category.PATH, Execution.SAMPLING,
+           "GROMACS / PLUMED mapping", ("grompp", "mdrun"), _PATH_CV_INPUTS,
+           {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE, "temperature_K": _TEMPERATURE,
+            "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"], "pace": _METAD_PARAMETERS["pace"],
+            "bias_factor": _BIAS_FACTOR, "frames_reviewed": _PATH_CV_PARAMETERS["frames_reviewed"],
+            "path_update_steps": Parameter("路径更新间隔", int, "step", default=500, minimum=1, native="UPDATE"),
+            "halflife_steps": Parameter("平均位移的半衰期（0 为无限记忆）", int, "step", default=0, minimum=0,
+                                        native="HALFLIFE"),
+            "reparameterize_tolerance": Parameter("路径等距重参数化容差", float, default=1e-4, minimum=1e-10,
+                                                  maximum=.1, native="TOLERANCE"),
+            "sigma_s": Parameter("几何进度 Gaussian 宽度", float, minimum=1e-9, native="METAD SIGMA"),
+            "bias_path_deviation": Parameter("同时偏置几何路径偏离量", bool, default=False),
+            "sigma_z_nm": Parameter("几何路径偏离 Gaussian 宽度", float, "nm", default=.05, minimum=1e-9,
+                                    native="METAD SIGMA")},
+           DataType.ADAPTIVE_PATH_RUN, (Category.SIMULATION,), validation_status="mapping_smoke"),
+    Method("freeze_adaptive_path", "冻结自适应路径 · Freeze Path Reference", Category.PATH, Execution.TRAJECTORY,
+           "PLUMED path PDB", (),
+           {"sampling": Input("已完成的自适应路径结果", DataType.ADAPTIVE_PATH_RUN, (".json",))},
+           {"frames_reviewed": Parameter("已核对末步路径构象和节点变化", bool, default=False)}, DataType.PATH_REFERENCE),
     Method("path_umbrella", "路径伞形采样 · Path Umbrella", Category.PATH, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"), _PATH_CV_INPUTS,
            {**_DYNAMICS, **_PATH_CV_PARAMETERS, "colvar_stride": _COLVAR_STRIDE, "temperature_K": _TEMPERATURE,
@@ -597,7 +626,9 @@ METHODS = MappingProxyType({method.id: method for method in (
            "GROMACS MPI / PLUMED HREX", ("grompp", "mdrun"),
            {**_MPI_INPUTS, "plumed_kernel": _PLUMED_INPUTS["plumed_kernel"]},
            {**_DYNAMICS, **_MPI_PARAMETERS, "seed": _SEED, "temperature_K": _TEMPERATURE,
-            "hot_group": Parameter("回火的完整分子 NDX 组", str),
+            "hot_group": Parameter("回火的 NDX 原子组", str),
+            "hot_scope": Parameter("热区范围", str, default="whole_molecules", choices=("whole_molecules", "local_atoms"),
+                                   hint="局部原子模式需要 HREX 缩放梯度与显式热区键合参数。"),
             "scale": Parameter("双副本模式的回火缩放因子", float, default=.8, minimum=.01, maximum=.9999),
             "scales": Parameter("HREX 多副本缩放梯度", list, default=[],
                                 hint="留空使用 GROMACS 双副本模式。多副本需 PLUMED 补丁，例如 [1, 0.85, 0.7]。")},
@@ -670,10 +701,16 @@ METHODS = MappingProxyType({method.id: method for method in (
             "allow_charge_change": Parameter("净电荷变化已核对修正方案", bool, default=False)},
            DataType.ALCHEMICAL_TOPOLOGY, validation_status="native_smoke"),
     Method("boresch_topology", "Boresch 约束拓扑 · ABFE Restraints", Category.PREPARATION, Execution.TRAJECTORY,
-           "GROMACS TOP / NumPy", (), {"topology": _PULL_INPUTS["topology"], "structure": _POTENTIAL_PATH_INPUTS["structure"]},
+           "GROMACS TOP / NumPy", (), {"topology": _PULL_INPUTS["topology"], "structure": _POTENTIAL_PATH_INPUTS["structure"],
+                                       "index": Input("自动选锚点的候选原子组", DataType.INDEX, (".ndx",), required=False)},
            {"ligand_molecule": Parameter("配体 moleculetype", str),
-            "receptor_atoms": Parameter("三个有序受体锚点 [p1, p2, p3]", list),
-            "ligand_atoms": Parameter("三个有序配体锚点 [l1, l2, l3]", list),
+            "anchor_mode": Parameter("锚点选择方式", str, default="manual", choices=("manual", "covalent_geometry")),
+            "receptor_atoms": Parameter("三个有序受体锚点 [p1, p2, p3]", list, default=[]),
+            "ligand_atoms": Parameter("三个有序配体锚点 [l1, l2, l3]", list, default=[]),
+            "receptor_group": Parameter("自动选点的受体候选组", str, default="Receptor"),
+            "ligand_group": Parameter("自动选点的配体候选组", str, default="Ligand"),
+            "anchor_distance_min_nm": Parameter("自动选点的跨分子距离下限", float, "nm", default=.25, minimum=.001),
+            "anchor_distance_max_nm": Parameter("自动选点的跨分子距离上限", float, "nm", default=.8, minimum=.001),
             "anchors_reviewed": Parameter("已核对锚点映射、周期像和稳定性", bool, default=False), **_BORESCH_CONSTANTS},
            DataType.BORESCH_TOPOLOGY, validation_status="native_smoke"),
     Method("fep_sampling", "炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
@@ -749,6 +786,11 @@ METHODS = MappingProxyType({method.id: method for method in (
            {"temperature": Input("已有 T-REMD 结果", DataType.REPLICA_EXCHANGE, (".json",))},
            {**_ANALYSIS_TIME, "bins": Parameter("共同能量区间的分箱数", int, default=30, minimum=2, maximum=1000)},
            DataType.EXCHANGE_ENERGY, validation_status="mpi_smoke"),
+    Method("hamiltonian_overlap", "相邻哈密顿量重叠 · H-REMD / REUS", Category.STATISTICS,
+           Execution.TRAJECTORY, "GROMACS DHDL / NumPy", (),
+           {key: _EXCHANGE_INPUTS[key] for key in ("hamiltonian", "umbrella")},
+           {**_ANALYSIS_TIME, "bins": Parameter("各相邻槽共用分箱数", int, default=30, minimum=2, maximum=1000)},
+           DataType.HAMILTONIAN_OVERLAP, validation_status="mpi_smoke"),
     Method("pmf_plot", "PMF 图表 · PMF Plot", Category.REPORT, Execution.VISUALIZATION,
            "Matplotlib", (),
            {"pmf": Input("带重构来源的 PMF 结果", DataType.PMF, (".json",))},

@@ -233,6 +233,9 @@ def test_mpi_exchange_registers_actual_swaps_and_reuses_results(tmp_path, method
         tasks.append({"id": "energy", "method": "exchange_energy", "inputs": {"temperature": {"task": "rx"}},
                       "parameters": {"bins": 4, "begin_ps": 0.06}})
     source_role = {"t_remd": "temperature", "h_remd": "hamiltonian", "reus": "umbrella"}[method]
+    if method != "t_remd":
+        tasks.append({"id": "gaps", "method": "hamiltonian_overlap", "inputs": {source_role: {"task": "rx"}},
+                      "parameters": {"bins": 4, "begin_ps": .06}})
     tasks.append({"id": "demux", "method": "exchange_demux", "inputs": {source_role: {"task": "rx"}}})
     plan = _plan(tasks,tmp_path)
     root = tmp_path/"mpi"
@@ -266,6 +269,32 @@ def test_mpi_exchange_registers_actual_swaps_and_reuses_results(tmp_path, method
         masses = np.array([float(row["probability_mass"]) for row in recorded]).reshape(3, 4)
         np.testing.assert_allclose(masses.sum(axis=1), 1.0)
         np.testing.assert_allclose(info["metadata"]["adjacent_overlap"], np.minimum(masses[1:], masses[:-1]).sum(axis=1))
+    else:
+        result = run_plan(plan, ["gaps"], root, gmx="", emit=lambda _: None)
+        info, files = read_bundle(result["gaps"], DataType.HAMILTONIAN_OVERLAP)
+        pairs = info["metadata"]["adjacent_pairs"]
+        assert len(pairs) == 2 and all(2 < pair["samples_low"] < 41 for pair in pairs)
+        hist = list(csv.DictReader(files["histogram"].read_text().splitlines()))
+        mass = np.array([float(row["probability_mass"]) for row in hist]).reshape(2, 2, 4)
+        np.testing.assert_allclose(mass.sum(axis=2), 1.)
+        np.testing.assert_allclose([pair["histogram_overlap"] for pair in pairs], np.minimum(mass[:, 0], mass[:, 1]).sum(axis=1))
+        trace = list(csv.DictReader(files["energy_gaps"].read_text().splitlines()))
+        # Validate the reported high-minus-low sign independently against the engine export.
+        matrix = list(csv.DictReader(paths["energy_matrix" if method == "h_remd" else "coordinates"].read_text().splitlines()))
+        for row in (trace[0], trace[-1]):
+            i, j, slot = (int(row[key]) for key in ("slot_low", "slot_high", "sampled_slot"))
+            native = next(sample for sample in matrix if sample.get("state", sample.get("slot")) == str(slot)
+                          and float(sample["time_ps"]) == float(row["time_ps"]))
+            if method == "h_remd":
+                expected = float(native[f"u_{j}_kT"]) - float(native[f"u_{i}_kT"])
+            else:
+                from analysis.research_reweighting import R
+
+                distance = float(native["distance_nm"])
+                low, high = stages["centers_nm"][0], stages["centers_nm"][-1]
+                width = (stages["centers_nm"][j] - stages["centers_nm"][i]) / (high - low)
+                expected = .5 * stages["force_constant"] * width * ((distance-high)**2 - (distance-low)**2) / (300 * R)
+            assert float(row["u_high_minus_u_low_kT"]) == pytest.approx(expected, abs=1e-5)
     assert len(list((root/"tasks"/"rx").glob("attempt-*"))) == 1
 
 
