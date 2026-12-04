@@ -21,6 +21,7 @@ from analysis.resume import acquire_output_lease
 from app.gui.analysis_command_log import LogFragment
 from app.gui.main_window import AnalysisPage
 from test_analysis_command_log_v0634 import record_bytes
+from workflow.task_readiness import TaskReadiness
 
 
 def wait_until(app, predicate, milliseconds=5000):
@@ -163,7 +164,9 @@ def test_finish_drains_backlog_before_releasing_lease(page, keep_qapplication_al
     assert 0 < sentinel[0][1] < 160
     assert close_calls == [page.thread()]
     assert lease.owner["state"] == "abandoned_unbound"
-    assert (root / "logs" / "analysis_live.log").read_text(encoding="utf-8").count("命令完成（退出码 0）") == 160
+    assert (root / "logs" / "analysis_live.log").read_text(encoding="utf-8").count("命令完成（退出码 0）") == 160, (
+        page.analysis_log_path_label.text(), turns[-1],
+    )
     limits = tail.limits
     assert all(turn.bytes_read <= limits.read_bytes for turn in turns)
     assert all(turn.records_scanned <= limits.records for turn in turns)
@@ -209,7 +212,7 @@ def test_large_record_and_visible_block_cap_keep_derived_messages(
     wait_until(keep_qapplication_alive, lambda: page._analysis_log_run.cleanup_started, milliseconds=30000)
     elapsed = time.perf_counter() - started
     live = (root / "logs" / "analysis_live.log").read_text(encoding="utf-8")
-    assert live.count("命令完成（退出码 0）") == produced
+    assert live.count("命令完成（退出码 0）") == produced, (page.analysis_log_path_label.text(), turns[-1])
     assert live.count("超大命令记录未完整展示") == 1
     assert page.log.document().maximumBlockCount() == 2000
     assert page.log.document().blockCount() <= 2000
@@ -230,7 +233,8 @@ def test_large_record_and_visible_block_cap_keep_derived_messages(
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-def test_empty_finish_is_synchronous_and_once(page, tmp_path, monkeypatch, prepared):
+@pytest.mark.parametrize("ready", [False, True])
+def test_empty_finish_is_synchronous_and_once(page, tmp_path, monkeypatch, prepared, ready):
     root = tmp_path / "out"
     token = page._begin_analysis_log_run(root)
     if prepared:
@@ -243,14 +247,27 @@ def test_empty_finish_is_synchronous_and_once(page, tmp_path, monkeypatch, prepa
         original(current)
 
     monkeypatch.setattr(page, "_finalize_analysis_log_run", finalize)
+    monkeypatch.setattr(page, "_analysis_start_readiness", lambda: TaskReadiness.evaluate((ready, "缺少输入")))
     page._analysis_finished(token)
     page._analysis_finished(token)
     assert calls == [token]
     assert page._analysis_log_run.cleanup_started
-    assert page.run_button.isEnabled()
+    assert page.run_button.isEnabled() == ready
 
 
-@pytest.mark.parametrize("fault", ["reader", "derived", "partial", "oversize"])
+def test_queued_readiness_refresh_leaves_destroyed_page_alone(page, keep_qapplication_alive, monkeypatch):
+    calls = []
+    monkeypatch.setattr(page, "_refresh_analysis_start", lambda: calls.append(True))
+    page._queue_analysis_start_refresh()
+    assert page._analysis_refresh_timer.isActive()
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(page, QEvent.DeferredDelete)
+    keep_qapplication_alive.processEvents()
+    assert not shiboken6.isValid(page)
+    assert not calls
+
+
+@pytest.mark.parametrize("fault", ["reader", "derived", "derived_transient", "partial", "oversize"])
 def test_log_faults_release_real_lease_once_without_changing_terminal_state(
     page, keep_qapplication_alive, tmp_path, monkeypatch, fault,
 ):
@@ -277,8 +294,17 @@ def test_log_faults_release_real_lease_once_without_changing_terminal_state(
     page._analysis_output_lease = lease
     page._analysis_log_run.owned_lease = lease
     original_open = type(commands).open
+    transient = fault == "derived_transient"
+    if transient:
+        from workflow import file_access
+
+        monkeypatch.setattr(file_access, "os", SimpleNamespace(name="nt"))
 
     def fault_open(self, mode="r", *args, **kwargs):
+        nonlocal transient
+        if transient and self == live and mode == "a":
+            transient = False
+            raise PermissionError("test-owned temporary sharing conflict")
         if (fault == "reader" and self == commands and mode == "rb") or (
             fault == "derived" and self == live and mode == "a"
         ):
@@ -300,6 +326,9 @@ def test_log_faults_release_real_lease_once_without_changing_terminal_state(
     elif fault == "derived":
         assert "实时日志写入失败" in page.analysis_log_path_label.text()
         assert "gmx kept" in page.log.toPlainText()
+    elif fault == "derived_transient":
+        assert not transient
+        assert live.read_text(encoding="utf-8").count("gmx kept") == 1
     elif fault == "partial":
         assert "尾部记录未完整写入" in page.log.toPlainText()
     else:

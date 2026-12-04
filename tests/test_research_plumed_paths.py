@@ -77,7 +77,9 @@ def test_native_bias_aware_metad_replica_exchange(tmp_path, method):
     demux = {"id": "demux", "method": "exchange_demux", "inputs": {
         "bias_metad" if bias_exchange else "pt_metad": {"task": "run"},
     }}
-    plan = compile_plan({"schema_version": 1, "tasks": [task, fes, demux]}, tmp_path)
+    pick = {"id": "pick", "method": "fes_conformation",
+            "inputs": {"fes": {"task": "fes"}, "exchange_sampling": {"task": "run"}}}
+    plan = compile_plan({"schema_version": 1, "tasks": [task, fes, demux, pick]}, tmp_path)
     root = tmp_path / "run-exchange"
     result = run_plan(plan, ["run"], root, gmx=gmx, emit=lambda _: None)
     bundle, files = read_bundle(result["run"], DataType.METAD_EXCHANGE_RUN)
@@ -85,11 +87,15 @@ def test_native_bias_aware_metad_replica_exchange(tmp_path, method):
     assert all(pair["accepted"] > 0 for pair in info["adjacent_exchange"])
     assert all(row["nonzero_bias_terms"] > 0 for row in info["grex_bias_evidence"])
     assert all(files[f"replica-{i:03d}/hills"].stat().st_size > 0 for i in range(task["parameters"]["mpi_ranks"]))
-    result = run_plan(plan, ["fes", "demux"], root, gmx="", emit=lambda _: None)
+    result = run_plan(plan, ["fes", "demux", "pick"], root, gmx=gmx, emit=lambda _: None)
     out, artifacts = read_bundle(result["fes"], DataType.FES)
     assert out["metadata"]["grid_rows"] >= 20
     assert artifacts["fes"].stat().st_size > 0
     read_bundle(result["demux"], DataType.WALKER_TRAJECTORIES)
+    picked, structures = read_bundle(result["pick"], DataType.STRUCTURE)
+    selection = picked["metadata"]
+    assert selection["source_slot"] == 1 and selection["atom_count"] == 4
+    _check_picked_distance(structures["structure"], selection["cv_values"]["cv1"], 2 if bias_exchange else 4)
 
 
 @pytest.mark.integration
@@ -264,6 +270,7 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
         {"id":"path","method":"path_metad","inputs":{**inputs,"path":{"task":"nodes"}},"parameters":path},
         {"id":"fes","method":"metad_fes","inputs":{"sampling":{"task":"path"},"plumed":plumed},
          "parameters":{"bins":20}},
+        {"id":"pick","method":"fes_conformation","inputs":{"sampling":{"task":"path"},"fes":{"task":"fes"}}},
     ]
     plan=compile_plan({"schema_version":1,"tasks":tasks},tmp_path)
     out=run_plan(plan,[task["id"] for task in tasks],tmp_path/"real-plumed",gmx=gmx,emit=lambda _:None)
@@ -276,6 +283,23 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
     data, _=read_bundle(out["fes"],DataType.FES)
     assert data["metadata"]["grid_rows"]>100
     assert data["metadata"]["cv_units"] == ["dimensionless", "nm²"]
+    picked, files = read_bundle(out["pick"], DataType.STRUCTURE)
+    assert picked["metadata"]["atom_count"] == 4
+    assert len(picked["metadata"]["cv_values"]) == 2
+    assert files["selection_report"].is_file()
+    bad = {"id": "bad", "method": "fes_conformation", "inputs": {"fes": str(out["fes"]), "sampling": str(out["meta"])}}
+    invalid = compile_plan({"schema_version": 1, "tasks": [bad]}, tmp_path)
+    with pytest.raises(ValidationError, match="同一份"):
+        run_plan(invalid, ["bad"], tmp_path / "wrong-source", gmx=gmx, emit=lambda _: None)
+
+
+def _check_picked_distance(structure, cv_value, other):
+    from workflow.system_builder import parse_gro
+
+    atoms, box = parse_gro(structure)
+    delta = [atoms[0][key] - atoms[other - 1][key] for key in ("x", "y", "z")]
+    distance = math.sqrt(sum((value - length * round(value / length)) ** 2 for value, length in zip(delta, box)))
+    assert distance == pytest.approx(cv_value, abs=.003)
 
 
 
@@ -294,6 +318,8 @@ def test_native_multiple_walkers_exchange_hills_and_reconstruct_fes(tmp_path):
             "cvs": [{"kind": "distance", "atoms": [1, 4], "sigma": 0.05}]}},
         {"id": "fes", "method": "metad_fes", "inputs": {"sampling": {"task": "walk"}, "plumed": plumed},
          "parameters": {"bins": 20}},
+        {"id": "pick", "method": "fes_conformation", "inputs": {"fes": {"task": "fes"}, "sampling": {"task": "walk"}},
+         "parameters": {"walker_index": 1}},
     ]
     plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
     root = tmp_path / "walkers"
@@ -302,12 +328,16 @@ def test_native_multiple_walkers_exchange_hills_and_reconstruct_fes(tmp_path):
     peers = info["metadata"]["peer_hills_read"]
     assert peers[0][1] > 0 and peers[1][0] > 0
     assert artifacts["walker-000/hills"] != artifacts["walker-001/hills"]
-    result = run_plan(plan, ["fes"], root, gmx="", emit=lambda _: None)
+    result = run_plan(plan, ["fes", "pick"], root, gmx=gmx, emit=lambda _: None)
     info, artifacts = read_bundle(result["fes"], DataType.FES)
     assert info["metadata"]["hills_files"] == 2
     assert info["metadata"]["grid_rows"] > 10
     assert {"HILLS.0", "HILLS.1", "fes"} <= artifacts.keys()
     assert len(list((root / "tasks" / "walk").glob("attempt-*"))) == 1
+    picked, structures = read_bundle(result["pick"], DataType.STRUCTURE)
+    selection = picked["metadata"]
+    assert selection["walker_index"] == 1 and selection["matched_frames"] == 101
+    _check_picked_distance(structures["structure"], selection["cv_values"]["cv1"], 4)
 
 
 @pytest.mark.integration

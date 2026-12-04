@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import shutil
 import struct
 from contextlib import ExitStack
@@ -46,6 +47,27 @@ def _xtc_frame(handle):
     if not math.isfinite(precision) or precision <= 0 or not 0 < size <= 16 * atoms:
         raise ValidationError("XTC 压缩帧的精度或长度无效。")
     return step, time, atoms, header + extension, (size + 3) & ~3
+
+
+def read_xtc_timestamps(path, check_cancel=None):
+    """Read verified XTC frame times without decompressing coordinates."""
+    times = []
+    atom_count = None
+    with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        while frame := _xtc_frame(handle):
+            _, time, atoms, _, remaining = frame
+            if times and (time <= times[-1] or atoms != atom_count):
+                raise ValidationError("XTC 的帧时间须严格递增，原子数量须一致。")
+            atom_count = atoms
+            if handle.seek(remaining, os.SEEK_CUR) > size:
+                raise ValidationError("XTC 包含截断的坐标帧。")
+            times.append(time)
+            if check_cancel is not None and len(times) % 128 == 0:
+                check_cancel()
+    if not times:
+        raise ValidationError("XTC 不包含有效帧。")
+    return times, atom_count
 
 
 def run_exchange_demux(_method, inputs, _params, folder, _gmx, command):

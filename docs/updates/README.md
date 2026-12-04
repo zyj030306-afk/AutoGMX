@@ -2,6 +2,10 @@
 
 这里集中保存版本发布说明、逐版本修改清单、测试报告、科学正确性审计、专项修复报告，以及本版设计与实施计划。软件使用方法仍见仓库根目录的 [README](../../README.md)、[用户指南](../../USER_GUIDE.md) 和 [MD 工作流指南](../../MD_WORKFLOW_GUIDE.md)。
 
+## v0.6.55 · MetaD 构象提取与三维选原子
+
+[发布说明](v0.6.55.md) · [操作与验证](ADVANCED_RESEARCH_IMPLEMENTATION.md)
+
 ## v0.6.54 · 自由能景观构象提取
 
 [发布说明](v0.6.54.md) · [操作与验证](ADVANCED_RESEARCH_IMPLEMENTATION.md)

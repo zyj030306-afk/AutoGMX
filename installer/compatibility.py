@@ -33,6 +33,7 @@ GROMACS_COMMANDS = (
     "mdrun", "trjconv", "rms", "rmsf", "gyrate", "hbond", "distance",
     "hbond-legacy", "mindist", "sasa", "energy", "dssp", "do_dssp", "covar",
     "anaeig", "cluster", "mdmat", "sham", "xpm2ps", "convert-tpr",
+    "awh", "check", "dump", "msd", "nmeig", "nmtraj", "rdf", "traj", "wham",
 )
 GROMACS_CORE_COMMANDS = {
     "pdb2gmx", "editconf", "solvate", "grompp", "genion", "mdrun", "trjconv",

@@ -212,6 +212,7 @@ class ResearchPage(QWidget):
         self.spatial_choose_vmd = QPushButton("选择 VMD…")
         self.spatial_choose_vmd.clicked.connect(self._choose_spatial_vmd)
         self.spatial_open = QPushButton("网页预览")
+        self.spatial_open.setToolTip("单帧构象支持点选原子并下载 GROMACS NDX。")
         self.spatial_open.clicked.connect(self._open_spatial_view)
         self.spatial_results.currentIndexChanged.connect(self._update_spatial_view_buttons)
         view_layout.addWidget(self.spatial_results, 1)

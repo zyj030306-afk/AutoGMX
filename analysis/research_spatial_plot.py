@@ -1,6 +1,7 @@
 """Offline 3D view of an existing pocket or tunnel analysis."""
 
 import csv
+from html import escape
 
 import numpy as np
 
@@ -36,13 +37,98 @@ def _plotly():
     return go
 
 
-def _write_view(figure, title, folder, command):
+_ATOM_PICKER = r"""
+const plot = document.getElementById('{plot_id}');
+const picked = new Map();
+const toolbar = document.createElement('section');
+toolbar.setAttribute('aria-label', '原子选择');
+toolbar.style.cssText = 'font: 14px system-ui; padding: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center';
+plot.before(toolbar);
+plot.style.height = 'calc(100vh - 94px)';
+const hint = document.createElement('span');
+hint.textContent = '点击原子添加或移除，编号按全体系从 1 开始。';
+toolbar.append(hint);
+const status = document.createElement('output');
+status.setAttribute('aria-live', 'polite');
+toolbar.append(status);
+
+function button(label, action) {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.textContent = label;
+    control.addEventListener('click', action);
+    toolbar.append(control);
+    return control;
+}
+
+const clear = button('清空', () => { picked.clear(); refresh(); });
+const download = button('下载 NDX', () => {
+    const ids = Array.from(picked.keys());
+    const lines = [];
+    for (let offset = 0; offset < ids.length; offset += 15) {
+        lines.push(ids.slice(offset, offset + 15).join(' '));
+    }
+    const url = URL.createObjectURL(new Blob(['[ SelectedAtoms ]\n' + lines.join('\n') + '\n'],
+        {type: 'text/plain'}));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'selected-atoms.ndx';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+function refresh() {
+    const atoms = Array.from(picked.values());
+    const ids = Array.from(picked.keys());
+    status.textContent = ids.length ? `已选 ${ids.length} 个：${ids.join(', ')}` : '已选 0 个';
+    clear.disabled = download.disabled = !ids.length;
+    Plotly.restyle(plot, {
+        x: [atoms.map(atom => atom.x)], y: [atoms.map(atom => atom.y)], z: [atoms.map(atom => atom.z)],
+        customdata: [ids]
+    }, [1]);
+}
+
+let pointer, press, hovered;
+function rememberAtom(event) {
+    if (pointer) hovered = {atom: event.points[0], x: pointer.clientX, y: pointer.clientY};
+}
+function distance(a, b) {
+    return Math.hypot(a.x - b.clientX, a.y - b.clientY);
+}
+plot.addEventListener('pointermove', event => { pointer = event; }, true);
+plot.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    pointer = event;
+    press = {x: event.clientX, y: event.clientY, id: event.pointerId};
+}, true);
+plot.addEventListener('pointercancel', () => { press = undefined; });
+plot.on('plotly_hover', rememberAtom);
+plot.on('plotly_click', rememberAtom);
+plot.on('plotly_unhover', () => { hovered = undefined; });
+plot.addEventListener('pointerup', event => {
+    const start = press;
+    press = undefined;
+    if (!start || start.id !== event.pointerId || distance(start, event) > 4
+        || !hovered || distance(hovered, event) > 6) return;
+    const atom = hovered.atom;
+    const id = Number(atom.customdata);
+    if (!Number.isInteger(id) || id < 1) return;
+    if (picked.has(id)) picked.delete(id);
+    else picked.set(id, {x: atom.x, y: atom.y, z: atom.z});
+    requestAnimationFrame(refresh);
+}, true);
+refresh();
+Plotly.Plots.resize(plot);
+"""
+
+
+def _write_view(figure, title, folder, command, *, post_script=None):
     figure.update_layout(title=title, template="plotly_white",
                          scene={"xaxis_title": "x (nm)", "yaxis_title": "y (nm)", "zaxis_title": "z (nm)",
                                 "aspectmode": "data"}, margin={"l": 0, "r": 0, "b": 0, "t": 55})
     command.runner.raise_if_cancelled()
     page = folder / "spatial-view.html"
-    figure.write_html(str(page), include_plotlyjs=True, auto_open=False)
+    figure.write_html(str(page), include_plotlyjs=True, auto_open=False, post_script=post_script)
     return {"html": page}
 
 
@@ -58,14 +144,20 @@ def render_structure(_method, inputs, params, folder, _gmx, command):
     palette = {"C": "#536579", "N": "#2669c6", "O": "#c74639", "H": "#b6c1cc",
                "P": "#bc6129", "S": "#be8d18"}
     colors = [palette.get(element, "#916ab2") for element in elements[selected]]
+    visible = atoms[selected]
+    labels = [escape(f"{atom.resname} {atom.resid} · {atom.name}") for atom in visible]
     figure = _plotly().Figure()
     figure.add_scatter3d(x=coordinates[:, 0], y=coordinates[:, 1], z=coordinates[:, 2], mode="markers",
-                         marker={"color": colors, "size": 3}, customdata=atoms.indices[selected]+1,
-                         hovertemplate="原子 %{customdata}<br>x %{x:.3f} nm<br>y %{y:.3f} nm<br>z %{z:.3f} nm<extra></extra>")
-    files = _write_view(figure, "单帧构象", folder, command)
+                         marker={"color": colors, "size": 3}, customdata=(visible.indices + 1).tolist(), text=labels,
+                         hovertemplate="原子 %{customdata} · %{text}<br>x %{x:.3f} nm<br>y %{y:.3f} nm<br>z %{z:.3f} nm<extra></extra>",
+                         showlegend=False)
+    figure.add_scatter3d(x=[], y=[], z=[], mode="markers", customdata=[], showlegend=False,
+                         marker={"color": "#e36a19", "size": 7}, hovertemplate="已选原子 %{customdata}<extra></extra>")
+    files = _write_view(figure, "单帧构象", folder, command, post_script=_ATOM_PICKER)
     files.update(structure_scene(folder, inputs["structure"], params["show_hydrogen"]))
     return files, {
         "quantity": "interactive_structure_coordinates", "atoms": len(atoms), "displayed_atoms": len(coordinates),
+        "atom_picking": "one_based_system_order",
     }
 
 

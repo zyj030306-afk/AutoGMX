@@ -118,6 +118,8 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
             raise ValidationError(f"{task_id} 需要起始坐标和原子组索引。")
         if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
+        if method.id == "fes_conformation" and len({"sampling", "exchange_sampling"} & inputs.keys()) != 1:
+            raise ValidationError(f"{task_id} 需要选择一种 FES 的原始采样结果。")
         if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
                 and len({"path", "references"} & set(inputs)) != 1):
             raise ValidationError(f"{task_id} 需要一个来源：已登记的路径参考清单或多帧 PDB。")
@@ -307,6 +309,7 @@ def run_plan(
     from .research_conformation import (
         run_cluster_conformation, run_fel_conformation, run_trajectory_frame, run_vina_conformation,
     )
+    from .research_fes_conformation import run_fes_conformation
     from .research_fep import run_fep
     from .research_hybrid_topology import run_hybrid_topology
     from .research_terminal_topology import run_terminal_topology
@@ -396,6 +399,7 @@ def run_plan(
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
                   "trajectory_frame": run_trajectory_frame,
                   "cluster_conformation": run_cluster_conformation, "fel_conformation": run_fel_conformation,
+                  "fes_conformation": run_fes_conformation,
                   "vina_conformation": run_vina_conformation,
                   "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   "path_umbrella": run_path_umbrella, "path_umbrella_mbar": run_path_umbrella_mbar,

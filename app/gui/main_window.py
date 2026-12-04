@@ -163,6 +163,7 @@ from workflow.resource_control import (
 from workflow.project_requirements import project_environment_requirements
 from workflow.wsl_backend import ligand_backend_mode, should_use_wsl_for_ligand
 from workflow.task_readiness import TaskReadiness, executable_stamp, file_stamp, usable_output_parent
+from workflow.file_access import open_text_log
 from workflow.project_catalog import scan_projects
 from workflow.solvent_selection import (
     BUFFER_NAMES, SYSTEM_TYPES, WATER_MODEL_INFO, buffer_preset, compatible_water_models,
@@ -8594,6 +8595,9 @@ class AnalysisPage(QWidget):
         self._scheduled_comparison = None
         self._comparison_retry_queued = False
         self._closing = False
+        self._analysis_refresh_timer = QTimer(self)
+        self._analysis_refresh_timer.setSingleShot(True)
+        self._analysis_refresh_timer.timeout.connect(self._apply_queued_analysis_refresh)
         self._comparison_datasets: dict[str, ComparisonDatasetResult] = {}
         self.destroyed.connect(self._on_analysis_page_destroyed)
         self._dataset_input_fingerprints: dict[str, dict[str, tuple[int, int]]] = {}
@@ -10545,13 +10549,12 @@ class AnalysisPage(QWidget):
         return TaskReadiness.evaluate(*checks)
 
     def _queue_analysis_start_refresh(self, *_):
-        if not getattr(self, "_analysis_refresh_queued", False):
-            self._analysis_refresh_queued = True
-            QTimer.singleShot(0, self._apply_queued_analysis_refresh)
+        if not self._closing and not self._analysis_refresh_timer.isActive():
+            self._analysis_refresh_timer.start(0)
 
     def _apply_queued_analysis_refresh(self):
-        self._analysis_refresh_queued = False
-        self._refresh_analysis_start()
+        if not self._closing:
+            self._refresh_analysis_start()
 
     def _refresh_analysis_start(self):
         if not hasattr(self, "analysis_readiness") or not hasattr(self, "_analysis_env_timer"):
@@ -12394,16 +12397,16 @@ class AnalysisPage(QWidget):
         if path is None:
             return
         try:
-            with path.open("a", encoding="utf-8") as handle:
+            with open_text_log(path, retry_delays=(0.015, 0.03, 0.06)) as handle:
                 handle.write(rendered + "\n")
-        except OSError:
+        except OSError as exc:
             # Keep the visible GUI log alive even if the selected output disk
             # becomes read-only or temporarily unavailable.
             self._analysis_session_log = None
             if self._analysis_log_run is not None and self._analysis_log_run.live_path == path:
                 self._analysis_log_run.live_path = None
             self.analysis_log_path_label.setText(
-                f"实时日志写入失败：{path}"
+                f"实时日志写入失败：{path}\n{exc}"
             )
 
     def _arm_analysis_log_timer(self, token: int, delay_ms: int) -> None:
@@ -12488,12 +12491,12 @@ class AnalysisPage(QWidget):
         path = run.live_path
         if path is not None:
             try:
-                with path.open("a", encoding="utf-8") as handle:
+                with open_text_log(path, retry_delays=(0.015, 0.03, 0.06)) as handle:
                     handle.write("".join(file_parts))
-            except (OSError, UnicodeError):
+            except (OSError, UnicodeError) as exc:
                 run.live_path = None
                 self._analysis_session_log = None
-                self.analysis_log_path_label.setText(f"实时日志写入失败：{path}")
+                self.analysis_log_path_label.setText(f"实时日志写入失败：{path}\n{exc}")
         for fragment in fragments:
             if fragment.begins_message or run.message_cursor is None or run.message_id != fragment.message_id:
                 cursor = self.log.textCursor()
