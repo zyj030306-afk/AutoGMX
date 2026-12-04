@@ -51,6 +51,9 @@
 | abfe_decouple | 配体自动去耦合采样 | 分子动力学模拟；自由能 | enhanced_sampling | TOP、GRO/PDB、NDX、MDP | scalar_lambda_sampling | GROMACS couple-moltype | 有无配体对环境相互作用的势能对照 |
 | neb | 弹性带势能路径 · NEB | 构象转变与路径 | trajectory_analysis | TOP、NDX、MDP、端点 GRO、中间 GRO（可选） | minimum_potential_energy_path | GROMACS rerun / NumPy | 真正逐原子力、势能及固定端点检查 |
 | potential_string | 零温弦方法 | 构象转变与路径 | trajectory_analysis | TOP、NDX、MDP、端点 GRO、中间 GRO（可选） | minimum_potential_energy_path | GROMACS rerun / NumPy | 弧长重采样及原生逐原子力 |
+| tps | 过渡路径采样 · TPS 固定长度正向射击 | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、起始 GRO、PLUMED 内核（可选） | fixed_duration_transition_path_chain | GROMACS SD / PLUMED | 原生路径分支、提案接受与拒绝 |
+| weighted_ensemble | 加权系综采样 · Weighted Ensemble | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、起始 GRO、PLUMED 内核（可选） | transient_absorbing_weighted_ensemble | GROMACS SD / PLUMED | 原生分支、重采样与概率权重守恒 |
+| we_first_passage | 加权首次到达 · WE First Passage | 统计与动力学 | kinetic_analysis | sampling=transient_absorbing_weighted_ensemble | weighted_first_passage_distribution | Python | 原生 WE 结果独立计算 |
 | pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 
 ## 参数支持

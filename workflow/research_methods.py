@@ -65,6 +65,9 @@ class DataType(str, Enum):
     ADAPTIVE_PATH_RUN = "adaptive_metadynamics_path_sampling"
     POTENTIAL_PATH = "minimum_potential_energy_path"
     SWARM_STRING = "finite_temperature_cv_string"
+    TPS_RUN = "fixed_duration_transition_path_chain"
+    WE_RUN = "transient_absorbing_weighted_ensemble"
+    WE_ARRIVALS = "weighted_first_passage_distribution"
     FES = "metadynamics_fes"
     FES_FIGURE = "fes_visualization"
     AWH_RUN = "gromacs_awh_sampling"
@@ -234,6 +237,17 @@ _ENDPOINT_PARAMETERS = {
 _PLUMED_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
                   "plumed_kernel": Input("PLUMED 内核动态库（可选）", DataType.EXECUTABLE,
                                          (".so", ".dylib", ".dll"), required=False)}
+_TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
+_STOCHASTIC_PATH_INPUTS = {**_PLUMED_INPUTS, "structure": Input("完整起始 GRO", DataType.STRUCTURE, (".gro",))}
+_STOCHASTIC_PATH_PARAMETERS = {
+    **{key: _DYNAMICS[key] for key in ("threads", "gpu", "checkpoint_minutes")}, "seed": _SEED,
+    "temperature_K": _TEMPERATURE,
+    "ensemble_reviewed": Parameter("已核对起始构象、全体系映射和无额外势的 sd 系综", bool, default=False),
+    "distance_atoms": Parameter("状态距离的两个原子编号", list, hint="例如 [1,4]。"),
+    "target_bounds_nm": Parameter("目标态距离区间", list, "nm", hint="例如 [0.65,1.15]。"),
+    "segment_steps": Parameter("一个动力学分段的步数", int, "step", minimum=2, maximum=2**31-1),
+    "observation_stride": Parameter("距离观测间隔", int, "step", default=1, minimum=1, maximum=2**31-1),
+}
 _PATH_CV_INPUTS = {
     **_PLUMED_INPUTS, "path": Input("已登记的路径参考清单", DataType.PATH_REFERENCE, (".json",), required=False),
     "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False),
@@ -255,7 +269,6 @@ _METAD_PARAMETERS = {
 }
 
 
-_TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
 _BIAS_FACTOR = Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR")
 _REPLICATES = Parameter("独立重复次数", int, default=10, minimum=2, maximum=128)
 _METAD_EXCHANGE_INPUTS = {**_PLUMED_INPUTS, "mpi_launcher": _MPI_INPUTS["mpi_launcher"]}
@@ -601,6 +614,25 @@ METHODS = MappingProxyType({method.id: method for method in (
             "node_tolerance_nm": Parameter("最大节点位移阈值", float, "nm", default=.005, minimum=1e-6),
             "stable_iterations": Parameter("连续达到位移阈值的次数", int, default=3, minimum=1, maximum=200)},
            DataType.SWARM_STRING, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("tps", "过渡路径采样 · TPS 固定长度正向射击", Category.PATH, Execution.SAMPLING,
+           "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS,
+           {**_STOCHASTIC_PATH_PARAMETERS,
+            "source_bounds_nm": Parameter("起始态距离区间", list, "nm"),
+            "path_segments": Parameter("每条路径的固定分段数", int, default=4, minimum=2, maximum=128),
+            "seed_attempts": Parameter("寻找初始反应路径的尝试上限", int, default=16, minimum=1, maximum=512),
+            "shooting_moves": Parameter("正向射击提案次数", int, default=50, minimum=1, maximum=2048)},
+           DataType.TPS_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("weighted_ensemble", "加权系综采样 · Weighted Ensemble", Category.PATH, Execution.SAMPLING,
+           "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS,
+           {**_STOCHASTIC_PATH_PARAMETERS,
+            "bin_edges_nm": Parameter("距离分箱的升序内部边界", list, "nm", hint="例如 [0.35,0.45,0.55]。"),
+            "initial_walkers": Parameter("源构象的初始副本数", int, default=8, minimum=1, maximum=256),
+            "walkers_per_bin": Parameter("每个占用箱的目标副本数", int, default=4, minimum=1, maximum=64),
+            "iterations": Parameter("传播与重采样轮数", int, default=20, minimum=1, maximum=2048)},
+           DataType.WE_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("we_first_passage", "加权首次到达 · WE First Passage", Category.STATISTICS, Execution.KINETICS,
+           "Python", (), {"sampling": Input("已登记的吸收式 WE 采样", DataType.WE_RUN, (".json",))}, {},
+           DataType.WE_ARRIVALS, validation_status="native_smoke"),
     Method("path_metad", "路径良调元动力学 · Path MetaD", Category.PATH, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"), _PATH_CV_INPUTS,
            {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE,
