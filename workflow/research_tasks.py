@@ -287,6 +287,8 @@ def run_plan(
     from analysis.research_infrequent import run_infrequent_statistics
     from analysis.research_kinetics import run_msm, run_tica, run_vamp
     from analysis.research_tpt import run_tpt
+    from analysis.research_transport import fit_diffusion, run_msd, run_rdf
+    from analysis.research_vibrations import run_nma, run_qha
     from analysis.research_reweighting import (
         run_alchemical_bar_mbar, run_path_umbrella_mbar, run_reus_mbar, run_ti, run_umbrella_mbar,
     )
@@ -361,6 +363,7 @@ def run_plan(
         engine.reconcile(scopes)
         router = {"smd": run_pulling, "umbrella": run_pulling, "wham": run_wham, "pmf_plot": run_pmf_plot,
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
+                  "rdf": run_rdf, "msd": run_msd, "diffusion": fit_diffusion, "nma": run_nma, "qha": run_qha,
                   **{key: run_endpoint for key in ("mmgbsa", "mmpbsa")},
                   "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,
                   "rest2": run_rest2,

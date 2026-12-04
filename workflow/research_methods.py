@@ -41,6 +41,11 @@ class DataType(str, Enum):
     RUN_INPUT = "gromacs_run_input"
     TRAJECTORY = "md_trajectory"
     DESCRIPTIVE = "descriptive_trajectory_metric"
+    RDF = "radial_distribution_and_coordination"
+    MSD = "mean_squared_displacement_curve"
+    DIFFUSION = "self_diffusion_estimate"
+    NORMAL_MODES = "isolated_molecule_normal_modes"
+    QHA = "trajectory_quasi_harmonic_modes"
     ENDPOINT = "endpoint_free_energy_estimate"
     BORESCH_TOPOLOGY = "boresch_restraint_topologies"
     EXECUTABLE = "local_executable"
@@ -204,6 +209,8 @@ _ANALYSIS_TIME = {
     "begin_ps": Parameter("分析起点", float, "ps", default=0.0, minimum=0),
     "end_ps": Parameter("分析终点", float, "ps", default=1e20, minimum=0, hint="默认分析到末帧。"),
 }
+_INDEXED_TRAJECTORY = {**{key: _TRAJECTORY[key] for key in ("tpr", "trajectory")},
+                       "index": Input("原子组索引", DataType.INDEX, (".ndx",))}
 _ANALYSIS_PARAMETERS = {
     **_ANALYSIS_TIME,
     "system_type": Parameter("体系类型", str, default="protein-ligand",
@@ -405,6 +412,44 @@ METHODS = MappingProxyType({method.id: method for method in (
             "max_frames": Parameter("协方差分析最多抽取帧数", int, default=5000, minimum=10, maximum=1000000),
             "mass_weighted": Parameter("质量加权协方差", bool, default=False, native="covar -mwa")},
            DataType.DESCRIPTIVE, (Category.STATISTICS,), validation_status="existing_backend"),
+    Method("rdf", "径向分布与配位数 · RDF", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "GROMACS rdf", ("rdf",), _INDEXED_TRAJECTORY,
+           {**_ANALYSIS_TIME, "reference_group": Parameter("参考原子组", str),
+            "target_group": Parameter("目标原子组", str),
+            "bin_width_nm": Parameter("径向分箱宽度", float, "nm", default=.01, minimum=.001, native="rdf -bin"),
+            "max_radius_nm": Parameter("最大距离，0 为按盒子确定", float, "nm", default=0., minimum=0,
+                                       maximum=1000, native="rdf -rmax")}, DataType.RDF, validation_status="native_smoke"),
+    Method("msd", "原子均方位移 · MSD", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "GROMACS msd", ("check", "msd"), _INDEXED_TRAJECTORY,
+           {**_ANALYSIS_TIME, "atom_group": Parameter("跟踪原子的 NDX 组", str),
+            "direction": Parameter("位移方向", str, default="xyz", choices=("xyz", "xy", "xz", "yz", "x", "y", "z")),
+            "origin_interval_ps": Parameter("时间原点间隔", float, "ps", minimum=1e-6, native="msd -trestart"),
+            "max_lag_ps": Parameter("最大滞后时间", float, "ps", minimum=1e-6, native="msd -maxtau"),
+            "continuous_trajectory_reviewed": Parameter("已核对连续无偏轨迹、全原子映射与周期边界", bool, default=False)},
+           DataType.MSD, (Category.STATISTICS,), validation_status="native_smoke"),
+    Method("diffusion", "自扩散系数 · Diffusion", Category.STATISTICS, Execution.KINETICS,
+           "NumPy", (), {"msd": Input("已登记的 MSD 结果", DataType.MSD, (".json",))},
+           {"fit_begin_ps": Parameter("线性拟合滞后起点", float, "ps", minimum=0),
+            "fit_end_ps": Parameter("线性拟合滞后终点", float, "ps", minimum=0),
+            "diffusive_regime_reviewed": Parameter("已核对拟合区间处于线性扩散区", bool, default=False)},
+           DataType.DIFFUSION, validation_status="analytical_reference"),
+    Method("nma", "孤立分子简正振动 · NMA", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "GROMACS double precision", ("editconf", "grompp", "mdrun", "nmeig", "nmtraj"),
+           {"structure": _COORDINATE_STRUCTURE, "topology": _PULL_INPUTS["topology"]},
+           {"structure_reviewed": Parameter("已核对单分子、坐标完整及拓扑映射", bool, default=False),
+            "min_steps": Parameter("共轭梯度最小化步数上限", int, default=10000, minimum=1, maximum=1_000_000),
+            "force_tolerance": Parameter("最小化最大力阈值", float, "kJ mol⁻¹ nm⁻¹", default=.001, minimum=1e-7,
+                                         maximum=.001, native="emtol"),
+            "temperature_K": _TEMPERATURE, "threads": _DYNAMICS["threads"],
+            "mode": Parameter("动画内部模式，1 为最低频", int, default=1, minimum=1, maximum=2994),
+            "animation_frames": Parameter("动画帧数", int, default=30, minimum=4, maximum=240, native="nmtraj -nframes")},
+           DataType.NORMAL_MODES, validation_status="native_smoke"),
+    Method("qha", "质量加权准谐分析 · QHA", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "GROMACS covar / NumPy", ("covar",), _INDEXED_TRAJECTORY,
+           {**_ANALYSIS_TIME, "atom_group": Parameter("拟合与协方差共用 NDX 原子组", str),
+            "temperature_K": _TEMPERATURE,
+            "ensemble_reviewed": Parameter("已核对平衡无偏轨迹、非共线原子及周期拼合", bool, default=False)},
+           DataType.QHA, validation_status="native_smoke"),
     Method("mmpbsa", "MM/PBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
            ("trjconv",), _ENDPOINT_INPUTS, _ENDPOINT_PARAMETERS, DataType.ENDPOINT, endpoint=True, validation_status="mmpbsa_smoke"),
     Method("mmgbsa", "MM/GBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",

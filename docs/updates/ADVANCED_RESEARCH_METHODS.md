@@ -9,6 +9,11 @@
 | rmsd | 均方根偏差 · RMSD | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | rmsf | 均方根波动 · RMSF | 轨迹与结构 · Trajectory Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
 | pca | 主成分分析 · PCA | 轨迹与结构 · Trajectory Analysis；统计与动力学 · Statistical and Kinetic Analysis | trajectory_analysis | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups（可选）；coordinates=molecular_structure（可选） | descriptive_trajectory_metric | AutoGMX / GROMACS | 复用轨迹后端，已有轨迹实跑 |
+| rdf | 径向分布与配位数 · RDF | 轨迹与结构 | trajectory_analysis | TPR、轨迹、NDX | radial_distribution_and_coordination | GROMACS rdf | 已知原子间距及配位数对照 |
+| msd | 原子均方位移 · MSD | 轨迹与结构；统计与动力学 | trajectory_analysis | TPR、轨迹、NDX | mean_squared_displacement_curve | GROMACS msd | 跨周期边界轨迹与解析位移对照 |
+| diffusion | 自扩散系数 · Diffusion | 统计与动力学 | kinetic_analysis | msd=mean_squared_displacement_curve | self_diffusion_estimate | NumPy | 线性拟合、方向维数与单位换算 |
+| nma | 孤立分子简正振动 · NMA | 轨迹与结构 | trajectory_analysis | 单帧结构、单分子 TOP | isolated_molecule_normal_modes | 双精度 GROMACS | 质量加权谱、严格最小化及 PDB 动画帧 |
+| qha | 质量加权准谐分析 · QHA | 轨迹与结构 | trajectory_analysis | TPR、轨迹、NDX | trajectory_quasi_harmonic_modes | GROMACS covar / NumPy | 原生加权谱与独立协方差对照 |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | mmgbsa | MM/GBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |
