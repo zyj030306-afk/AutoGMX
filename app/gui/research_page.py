@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
@@ -27,6 +28,7 @@ from .workspace import PageHeader, WorkspaceTabs
 class ResearchWorker(QThread):
     log = Signal(str)
     outcome = Signal(str)
+    spatial_views = Signal(object)
 
     def __init__(self, definition, selected, root, gmx, *, wsl=None):
         super().__init__()
@@ -39,6 +41,9 @@ class ResearchWorker(QThread):
             executor = run_in_wsl if self.wsl else run_plan
             results = executor(self.definition, self.selected, self.root, gmx=self.gmx,
                                emit=self.log.emit, stop_scope=self.scope, **(self.wsl or {}))
+            views = {key: path for key, path in results.items()
+                     if METHODS[self.definition.node(key).kind].output is DataType.SPATIAL_VIEW}
+            self.spatial_views.emit(views)
             self.outcome.emit("已完成所选任务。\n" + "\n".join(str(path) for path in results.values()))
         except WorkflowCancelled:
             self.outcome.emit("任务已安全停止。已完成的任务仍可复用。")
@@ -161,6 +166,17 @@ class ResearchPage(QWidget):
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2500)
         results.addWidget(self.log, 1)
+        self.spatial_result_bar = QWidget()
+        view_layout = QHBoxLayout(self.spatial_result_bar)
+        view_layout.setContentsMargins(0, 0, 0, 0)
+        self.spatial_results = QComboBox()
+        self.spatial_results.setAccessibleName("三维图任务")
+        self.spatial_open = QPushButton("打开三维图")
+        self.spatial_open.clicked.connect(self._open_spatial_view)
+        view_layout.addWidget(self.spatial_results, 1)
+        view_layout.addWidget(self.spatial_open)
+        results.addWidget(self.spatial_result_bar)
+        self.spatial_result_bar.hide()
         self.category.currentIndexChanged.connect(self._filter_methods)
         self.search.textChanged.connect(self._filter_methods)
         self.method.currentIndexChanged.connect(self._build_form)
@@ -521,15 +537,28 @@ class ResearchPage(QWidget):
             self.settings.setValue("research_wsl_python", wsl["python"])
             self.settings.setValue("research_wsl_gromacs", gmx)
         self.log.clear()
+        self._set_spatial_views({})
         self.status.setText("正在验证并执行所选任务。")
         self.workspaces.open_workspace("log")
         self.worker = ResearchWorker(definition, selected, root, gmx, wsl=wsl)
         self.worker.log.connect(self.log.appendPlainText)
         self.worker.outcome.connect(self.status.setText)
+        self.worker.spatial_views.connect(self._set_spatial_views)
         self.worker.finished.connect(self._finished)
         self.run_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.worker.start()
+
+    def _set_spatial_views(self, views):
+        self.spatial_results.clear()
+        for task, manifest in views.items():
+            self.spatial_results.addItem(task, str(manifest.with_name("spatial-view.html")))
+        self.spatial_result_bar.setVisible(bool(views))
+
+    def _open_spatial_view(self):
+        target = self.spatial_results.currentData()
+        if not target or not Path(target).is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(target)):
+            self.status.setText("三维图无法打开，请在结果目录查看 spatial-view.html。")
 
     def request_stop(self):
         if self.worker is not None:

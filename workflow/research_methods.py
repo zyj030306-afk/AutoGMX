@@ -46,6 +46,10 @@ class DataType(str, Enum):
     DIFFUSION = "self_diffusion_estimate"
     NORMAL_MODES = "isolated_molecule_normal_modes"
     QHA = "trajectory_quasi_harmonic_modes"
+    POCKET_VOLUME = "seed_connected_pocket_volume"
+    TUNNEL = "grid_tunnel_centerline"
+    WATER_RESIDENCE = "water_shell_residence_distribution"
+    SPATIAL_VIEW = "interactive_spatial_view"
     ENDPOINT = "endpoint_free_energy_estimate"
     BORESCH_TOPOLOGY = "boresch_restraint_topologies"
     EXECUTABLE = "local_executable"
@@ -211,6 +215,18 @@ _ANALYSIS_TIME = {
 }
 _INDEXED_TRAJECTORY = {**{key: _TRAJECTORY[key] for key in ("tpr", "trajectory")},
                        "index": Input("原子组索引", DataType.INDEX, (".ndx",))}
+_SPATIAL_INPUTS = {"structure": Input("全原子单帧结构", DataType.STRUCTURE, (".pdb", ".gro")),
+                   "index": _INDEXED_TRAJECTORY["index"]}
+_SPATIAL_TRAJECTORY = Input("与结构同顺序的轨迹", DataType.TRAJECTORY, (".xtc", ".trr"))
+_GRID_GEOMETRY = {
+    "geometry_reviewed": Parameter("已核对原子映射、结构拼合及网格坐标系", bool, default=False),
+    "obstacle_group": Parameter("作为障碍的 NDX 原子组", str),
+    "seed_nm": Parameter("种子的 x、y、z 坐标", list, "nm", hint="例如 [2.1, 3.0, 1.8]。"),
+    "grid_spacing_nm": Parameter("网格间距", float, "nm", default=.1, minimum=.02, maximum=1),
+    "half_grid_steps": Parameter("沿三个轴的单侧网格步数", list, default=[10, 10, 10], hint="例如 [10, 10, 20]。"),
+    "probe_radius_nm": Parameter("球形探针半径", float, "nm", default=.14, minimum=0, maximum=2),
+    "element_radii_nm": Parameter("自定义元素半径", list, default=[], hint='例如 [{"element":"ZN","radius_nm":0.15}]。'),
+}
 _ANALYSIS_PARAMETERS = {
     **_ANALYSIS_TIME,
     "system_type": Parameter("体系类型", str, default="protein-ligand",
@@ -450,6 +466,33 @@ METHODS = MappingProxyType({method.id: method for method in (
             "temperature_K": _TEMPERATURE,
             "ensemble_reviewed": Parameter("已核对平衡无偏轨迹、非共线原子及周期拼合", bool, default=False)},
            DataType.QHA, validation_status="native_smoke"),
+    Method("pocket_volume", "指定区域的口袋体积 · Pocket Volume", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / SciPy", (), {**_SPATIAL_INPUTS,
+                                       "trajectory": Input(_SPATIAL_TRAJECTORY.label, DataType.TRAJECTORY,
+                                                           _SPATIAL_TRAJECTORY.suffixes, required=False)},
+           {**_GRID_GEOMETRY, **_ANALYSIS_TIME,
+            "frame_stride": Parameter("轨迹每隔多少帧计算一次", int, "frame", default=1, minimum=1, maximum=100000)},
+           DataType.POCKET_VOLUME, validation_status="native_smoke"),
+    Method("tunnel", "格点通道与瓶颈 · Tunnel", Category.TRAJECTORY, Execution.TRAJECTORY,
+           "MDAnalysis / SciPy", (), _SPATIAL_INPUTS,
+           {**_GRID_GEOMETRY, "exit_face": Parameter("通道出口所在的网格面", str,
+                                                     choices=("x-", "x+", "y-", "y+", "z-", "z+"))},
+           DataType.TUNNEL, validation_status="native_smoke"),
+    Method("water_residence", "水分子连续驻留 · Water Residence", Category.STATISTICS, Execution.KINETICS,
+           "MDAnalysis / NumPy", (), {**_SPATIAL_INPUTS, "trajectory": _SPATIAL_TRAJECTORY},
+           {**_ANALYSIS_TIME, "site_group": Parameter("位点的 NDX 原子组", str),
+            "water_oxygen_group": Parameter("水氧 NDX 组，每个水只选一个氧", str),
+            "shell_radius_nm": Parameter("到任一位点原子的壳层半径", float, "nm", default=.35, minimum=.01, maximum=2),
+            "kinetics_reviewed": Parameter("已核对连续无偏轨迹及水分子身份", bool, default=False)},
+           DataType.WATER_RESIDENCE, (Category.TRAJECTORY,), validation_status="native_smoke"),
+    Method("spatial_view", "口袋或通道三维图", Category.REPORT, Execution.VISUALIZATION,
+           "Plotly", (), {"pocket": Input("口袋体积结果", DataType.POCKET_VOLUME, (".json",), required=False),
+                          "tunnel": Input("通道结果", DataType.TUNNEL, (".json",), required=False)}, {},
+           DataType.SPATIAL_VIEW, validation_status="native_smoke"),
+    Method("structure_view", "单帧构象三维预览", Category.REPORT, Execution.VISUALIZATION,
+           "MDAnalysis / Plotly", (), {"structure": _SPATIAL_INPUTS["structure"]},
+           {"show_hydrogen": Parameter("显示氢原子", bool, default=False)},
+           DataType.SPATIAL_VIEW, validation_status="native_smoke"),
     Method("mmpbsa", "MM/PBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
            ("trjconv",), _ENDPOINT_INPUTS, _ENDPOINT_PARAMETERS, DataType.ENDPOINT, endpoint=True, validation_status="mmpbsa_smoke"),
     Method("mmgbsa", "MM/GBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
