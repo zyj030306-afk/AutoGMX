@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from analysis.research_vmd import checked_scene_script
+from analysis.vmd_integration import discover_vmd, launch_vmd_script, load_vmd_record, save_vmd_record, validate_vmd_executable
 from workflow.control import request_stop
 from workflow.errors import WorkflowCancelled, WorkflowError
 from workflow.research_methods import Category, DataType, METHODS
@@ -54,12 +56,46 @@ class ResearchWorker(QThread):
         request_stop(self.root, scope=self.scope)
 
 
+class SpatialVmdWorker(QThread):
+    outcome = Signal(str)
+
+    def __init__(self, manifest, record, executable=None):
+        super().__init__()
+        self.manifest, self.record, self.executable = manifest, record, executable
+
+    def run(self):
+        try:
+            script = checked_scene_script(self.manifest)
+            if self.executable:
+                installation = validate_vmd_executable(self.executable, source="用户手动选择")
+                if not installation.validated:
+                    self.outcome.emit(f"所选 VMD 无法通过验证 · {installation.detail}")
+                    return
+            else:
+                installation = discover_vmd(load_vmd_record(self.record))
+                if installation is None:
+                    self.outcome.emit("未检测到可用的 VMD。可点「选择 VMD」定位已安装的程序，或打开网页预览。")
+                    return
+            result = launch_vmd_script(installation, script)
+            try:
+                save_vmd_record(self.record, installation)
+            except OSError as exc:
+                self.outcome.emit(f"已启动 VMD · 日志 {result['log']}\nVMD 路径未能保存 · {exc}")
+                return
+            self.outcome.emit(f"已启动 VMD · 日志 {result['log']}")
+        except Exception as exc:
+            self.outcome.emit(f"VMD 预览失败 · {exc}")
+
+
 class ResearchPage(QWidget):
     """A common parameter editor and task queue shared by all registered methods."""
 
-    def __init__(self):
+    def __init__(self, *, vmd_record=None):
         super().__init__()
         self.worker = None
+        self.vmd_worker = None
+        self.vmd_record = vmd_record or (Path(os.environ.get("AUTOGMX_RUNTIME_PREFIX", Path(__file__).resolve().parents[2] / "runtime"))
+                                         .expanduser().resolve() / "install" / "vmd.json")
         self.drafts = {}
         self.base = Path.home()
         self.parameter_fields = {}
@@ -171,9 +207,15 @@ class ResearchPage(QWidget):
         view_layout.setContentsMargins(0, 0, 0, 0)
         self.spatial_results = QComboBox()
         self.spatial_results.setAccessibleName("三维图任务")
-        self.spatial_open = QPushButton("打开三维图")
+        self.spatial_vmd = QPushButton("用 VMD 打开")
+        self.spatial_vmd.clicked.connect(lambda: self._start_spatial_vmd())
+        self.spatial_choose_vmd = QPushButton("选择 VMD…")
+        self.spatial_choose_vmd.clicked.connect(self._choose_spatial_vmd)
+        self.spatial_open = QPushButton("网页预览")
         self.spatial_open.clicked.connect(self._open_spatial_view)
         view_layout.addWidget(self.spatial_results, 1)
+        view_layout.addWidget(self.spatial_vmd)
+        view_layout.addWidget(self.spatial_choose_vmd)
         view_layout.addWidget(self.spatial_open)
         results.addWidget(self.spatial_result_bar)
         self.spatial_result_bar.hide()
@@ -183,7 +225,7 @@ class ResearchPage(QWidget):
         self._filter_methods()
 
     def busy(self):
-        return self.worker is not None
+        return self.worker is not None or self.vmd_worker is not None
 
     def _picker(self, field, *, directory=False):
         row = QWidget()
@@ -552,13 +594,44 @@ class ResearchPage(QWidget):
     def _set_spatial_views(self, views):
         self.spatial_results.clear()
         for task, manifest in views.items():
-            self.spatial_results.addItem(task, str(manifest.with_name("spatial-view.html")))
+            self.spatial_results.addItem(task, str(manifest))
         self.spatial_result_bar.setVisible(bool(views))
 
     def _open_spatial_view(self):
-        target = self.spatial_results.currentData()
-        if not target or not Path(target).is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(target)):
+        manifest = self.spatial_results.currentData()
+        target = Path(manifest).with_name("spatial-view.html") if manifest else None
+        if target is None or not target.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
             self.status.setText("三维图无法打开，请在结果目录查看 spatial-view.html。")
+
+    def _choose_spatial_vmd(self):
+        if self.busy():
+            return
+        filters = "VMD 可执行文件 (*.exe);;所有文件 (*)" if os.name == "nt" else "所有文件 (*)"
+        executable, _ = QFileDialog.getOpenFileName(self, "选择 VMD 可执行文件", "", filters)
+        if executable:
+            self._start_spatial_vmd(executable)
+
+    def _start_spatial_vmd(self, executable=None):
+        if self.busy():
+            return
+        manifest = self.spatial_results.currentData()
+        if not manifest:
+            return
+        self.status.setText("正在验证并打开 VMD 预览。")
+        self.vmd_worker = SpatialVmdWorker(Path(manifest), self.vmd_record, executable)
+        self.vmd_worker.outcome.connect(self.status.setText)
+        self.vmd_worker.finished.connect(self._spatial_vmd_finished)
+        self.spatial_vmd.setEnabled(False)
+        self.spatial_choose_vmd.setEnabled(False)
+        self.run_button.setEnabled(False)
+        self.vmd_worker.start()
+
+    def _spatial_vmd_finished(self):
+        self.vmd_worker.deleteLater()
+        self.vmd_worker = None
+        self.spatial_vmd.setEnabled(True)
+        self.spatial_choose_vmd.setEnabled(True)
+        self.run_button.setEnabled(True)
 
     def request_stop(self):
         if self.worker is not None:

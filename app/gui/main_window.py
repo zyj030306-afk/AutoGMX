@@ -16686,7 +16686,7 @@ class MainWindow(QMainWindow):
             tabs.addTab(self.prepared_md_page, "继续已准备的 MD")
         self.docking_page = DockingPage()
         self._docking_tab_index = tabs.addTab(self.docking_page, "分子对接")
-        self.research_page = ResearchPage()
+        self.research_page = ResearchPage(vmd_record=RUNTIME_PREFIX / "install" / "vmd.json")
         self._research_tab_index = tabs.addTab(self.research_page, "高级科研工作流")
         self._configure_workspace_shell(home, open_project=open_project)
         self.statusBar().setSizeGripEnabled(True)

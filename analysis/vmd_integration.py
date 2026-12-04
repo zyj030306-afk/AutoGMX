@@ -1715,21 +1715,31 @@ def launch_vmd_session(
     popen: Callable[..., Any] = subprocess.Popen,
 ) -> dict[str, object]:
     """Launch VMD visibly without a shell while logging its console output."""
-    if not installation.validated:
-        raise VmdIntegrationError("VMD 尚未通过验证，不能启动。")
     structure = Path(str(session.get("structure") or "")).expanduser().resolve()
     trajectory = Path(str(session.get("trajectory") or "")).expanduser().resolve()
     script = Path(str(session.get("script") or "")).expanduser().resolve()
-    missing = [str(path) for path in (structure, trajectory, script) if not path.is_file()]
+    return launch_vmd_script(installation, script, (structure, trajectory), popen=popen)
+
+
+def launch_vmd_script(
+    installation: VmdInstallation,
+    script: Path,
+    arguments: Sequence[Path] = (),
+    *,
+    popen: Callable[..., Any] = subprocess.Popen,
+) -> dict[str, object]:
+    """Start a local VMD session with an explicit script and optional file arguments."""
+    if not installation.validated:
+        raise VmdIntegrationError("VMD 尚未通过验证，不能启动。")
+    script = script.resolve()
+    missing = [str(path) for path in (*arguments, script) if not path.is_file()]
     if missing:
         raise VmdIntegrationError("VMD 会话文件缺失：" + "，".join(missing))
     session_dir = script.parent
     log_path = session_dir / "vmd_launch.log"
-    command = [
-        str(installation.executable),
-        "-e", str(script),
-        "-args", str(structure), str(trajectory),
-    ]
+    command = [str(installation.executable), "-e", str(script)]
+    if arguments:
+        command.extend(("-args", *(str(path) for path in arguments)))
     process_options: dict[str, object] = {
         "cwd": str(session_dir),
         "stdin": subprocess.DEVNULL,

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from analysis.research_spatial import geometric_clearance, widest_grid_path
+from analysis.research_vmd import checked_scene_script
 from test_research_transport_vibrations import _write_xtc
 from workflow.research_methods import DataType
 from workflow.research_tasks import compile_plan, read_bundle, run_plan
@@ -87,6 +88,10 @@ def test_native_trajectory_pocket_tunnel_and_offline_preview(tmp_path):
         page = report["html"].read_text(encoding="utf-8")
         assert "Plotly.newPlot" in page and '"type":"scatter3d"' in page
         assert '<script src="https://' not in page
+        assert checked_scene_script(renders[task]) == report["vmd_script"]
+        if task == "view_tube":
+            xyz = report["vmd_coordinates"].read_text().splitlines()
+            assert float(xyz[-2].split()[1]) == pytest.approx(13.)
     assert not list(tmp_path.glob(".*_offsets.*"))
 
 

@@ -17,8 +17,8 @@
 | pocket_volume | 指定区域的口袋体积 · Pocket Volume | 轨迹与结构 | trajectory_analysis | 单帧结构、NDX、轨迹（可选） | seed_connected_pocket_volume | MDAnalysis / SciPy | 已知网格的体积和占据比例 |
 | tunnel | 格点通道与瓶颈 · Tunnel | 轨迹与结构 | trajectory_analysis | 单帧结构、NDX | grid_tunnel_centerline | MDAnalysis / SciPy | 绕行、阻断、出口和保守瓶颈 |
 | water_residence | 水分子连续驻留 · Water Residence | 统计与动力学；轨迹与结构 | kinetic_analysis | 全原子结构、轨迹、NDX | water_shell_residence_distribution | MDAnalysis / NumPy | XTC/TRR 周期映射、驻留及删失 |
-| spatial_view | 口袋或通道三维图 | 结果可视化 | visualization | 口袋或通道分析结果清单 | interactive_spatial_view | Plotly | 从已登记结果生成可离线打开的三维 HTML |
-| structure_view | 单帧构象三维预览 | 结果可视化 | visualization | 单帧 GRO/PDB | interactive_spatial_view | MDAnalysis / Plotly | 从单帧结构生成三维 HTML |
+| spatial_view | 口袋或通道三维图 | 结果可视化 | visualization | 口袋或通道分析结果清单 | interactive_spatial_view | VMD / Plotly | 已登记结果生成 VMD 会话及离线 HTML |
+| structure_view | 单帧构象三维预览 | 结果可视化 | visualization | 单帧 GRO/PDB | interactive_spatial_view | MDAnalysis / VMD / Plotly | 单帧结构生成 VMD 会话及离线 HTML |
 | mmpbsa | MM/PBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | mmgbsa | MM/GBSA | 自由能 · Free Energy | free_energy_estimation | tpr=gromacs_run_input；trajectory=md_trajectory；index=index_groups；topology=molecular_topology；executable=local_executable（可选） | endpoint_free_energy_estimate | gmx_MMPBSA | 参数映射与工具检查，真实端点计算待验 |
 | metad | 标准元动力学 · MetaD | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure；plumed_kernel=local_executable（可选） | plumed_biased_sampling | GROMACS / PLUMED | 真实 GROMACS / PLUMED 小体系或独立绘图验证 |

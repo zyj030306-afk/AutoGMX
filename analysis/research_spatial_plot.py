@@ -9,6 +9,7 @@ from workflow.research_methods import DataType
 from workflow.research_tasks import read_bundle
 
 from .research_spatial import structure_universe
+from .research_vmd import geometry_scene, structure_scene
 from .residue_interactions import _normalized_element
 
 
@@ -61,7 +62,9 @@ def render_structure(_method, inputs, params, folder, _gmx, command):
     figure.add_scatter3d(x=coordinates[:, 0], y=coordinates[:, 1], z=coordinates[:, 2], mode="markers",
                          marker={"color": colors, "size": 3}, customdata=atoms.indices[selected]+1,
                          hovertemplate="原子 %{customdata}<br>x %{x:.3f} nm<br>y %{y:.3f} nm<br>z %{z:.3f} nm<extra></extra>")
-    return _write_view(figure, "单帧构象", folder, command), {
+    files = _write_view(figure, "单帧构象", folder, command)
+    files.update(structure_scene(folder, inputs["structure"], params["show_hydrogen"]))
+    return files, {
         "quantity": "interactive_structure_coordinates", "atoms": len(atoms), "displayed_atoms": len(coordinates),
     }
 
@@ -73,20 +76,23 @@ def render_spatial_result(_method, inputs, _params, folder, _gmx, command):
     kind = DataType.POCKET_VOLUME if is_pocket else DataType.TUNNEL
     bundle, files = read_bundle(next(iter(inputs.values())), kind)
     meta = bundle["metadata"]
-    x, y, z, radii = _coordinates(files["obstacles"], "radius_nm")
+    obstacles = _coordinates(files["obstacles"], "radius_nm")
+    x, y, z, radii = obstacles
     figure = _plotly().Figure()
     figure.add_scatter3d(x=x, y=y, z=z, name="参考帧障碍原子", mode="markers",
                          marker={"color": "#50657a", "size": 2, "opacity": .3},
                          customdata=radii, hovertemplate="原子半径 %{customdata:.3f} nm<extra></extra>")
+    overlay = (_coordinates(files["occupancy"], "frame_fraction") if is_pocket else
+               _coordinates(files["centerline"], "center_clearance_nm"))
     if is_pocket:
-        x, y, z, fraction = _coordinates(files["occupancy"], "frame_fraction")
+        x, y, z, fraction = overlay
         if len(x):
             figure.add_scatter3d(x=x, y=y, z=z, name="口袋体素", mode="markers",
                                  marker={"size": 3, "color": fraction, "colorscale": "Viridis", "cmin": 0,
                                          "cmax": 1, "colorbar": {"title": "占据比例"}},
                                  hovertemplate="体素占据 %{marker.color:.1%}<extra></extra>")
     else:
-        x, y, z, clearance = _coordinates(files["centerline"], "center_clearance_nm")
+        x, y, z, clearance = overlay
         if len(x):
             figure.add_scatter3d(x=x, y=y, z=z, name="通道中心线", mode="lines+markers",
                                  line={"color": "#027e86", "width": 5},
@@ -101,6 +107,8 @@ def render_spatial_result(_method, inputs, _params, folder, _gmx, command):
     figure.add_scatter3d(x=[seed[0]], y=[seed[1]], z=[seed[2]], name="种子", mode="markers",
                          marker={"color": "#d05228", "symbol": "diamond", "size": 6})
     title = "口袋体素占据" if is_pocket else "通道中心线"
-    return _write_view(figure, title, folder, command), {
+    rendered = _write_view(figure, title, folder, command)
+    rendered.update(geometry_scene(folder, obstacles[:3].T, overlay, seed, is_pocket))
+    return rendered, {
         "quantity": "interactive_spatial_geometry", "source": kind.value, "reference": "first_analyzed_frame",
     }
