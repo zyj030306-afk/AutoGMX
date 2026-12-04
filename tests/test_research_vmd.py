@@ -51,6 +51,7 @@ def test_generated_scene_runs_in_tcl_with_vmd_command_contract(tmp_path, kind, t
     messages = []
     engine.createcommand("puts", lambda *args: messages.append(args[-1]) or "")
     engine.createcommand("exit", lambda *_: "")
+    engine.createcommand("flush", lambda *_: "")
     engine.createcommand("mol", lambda *args: calls.append(("mol", *args)) or (0 if args[0] == "new" else ""))
     engine.createcommand("molinfo", lambda *_: 4 if kind != "blocked" else 2)
     engine.createcommand("graphics", lambda *args: calls.append(("graphics", *args)) or "")
@@ -64,6 +65,8 @@ def test_generated_scene_runs_in_tcl_with_vmd_command_contract(tmp_path, kind, t
     assert calls[-1] == ("display", "resetview")
     cylinders = [command for command in calls if command[:3] == ("graphics", "0", "cylinder")]
     assert len(cylinders) == (1 if kind == "route" else 0)
+    if kind in {"pocket", "route", "blocked"}:
+        assert calls[0][5:7] == ("autobonds", "off")
     if kind in {"pdb", "gro"}:
         assert ("mol", "modselect", "0", "0", "all" if kind == "gro" else "not hydrogen") in calls
     if kind == "density":
@@ -102,7 +105,7 @@ def test_research_vmd_button_reuses_saved_configuration(keep_qapplication_alive,
     monkeypatch.setattr(research_page, "discover_vmd", lambda preferred: called.append(preferred) or (
         installation if available else None
     ))
-    monkeypatch.setattr(research_page, "launch_vmd_script", lambda vmd, script:
+    monkeypatch.setattr(research_page, "launch_vmd_script", lambda vmd, script, **kwargs:
                         called.append((vmd, script)) or {"log": str(tmp_path / "vmd_launch.log")})
     page = research_page.ResearchPage(vmd_record=record)
     page._set_spatial_views({"preview": manifest})

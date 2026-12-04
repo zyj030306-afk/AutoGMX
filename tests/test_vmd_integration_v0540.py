@@ -16,6 +16,7 @@ from analysis.vmd_integration import (
     candidate_vmd_executables,
     discover_vmd,
     estimate_vmd_session_resources,
+    launch_vmd_script,
     launch_vmd_session,
     load_vmd_record,
     prepare_vmd_session,
@@ -72,7 +73,8 @@ def test_vmd_probe_parses_version_and_requires_tcl_marker(tmp_path: Path) -> Non
         nonlocal probe_path
         assert command[0] == str(executable.resolve())
         assert command[1:4] == ["-dispdev", "text", "-e"]
-        probe_path = Path(command[4])
+        probe_path = Path(kwargs["cwd"]) / command[4]
+        assert command[4] == "probe.tcl"
         assert command[5:] == ["-eofexit"]
         script = probe_path.read_text(encoding="utf-8")
         assert "AUTOGMX_VMD_PROBE_OK" in script
@@ -101,7 +103,7 @@ def test_vmd_probe_timeout_is_bounded_and_cleans_script(tmp_path: Path) -> None:
     probe_paths: list[Path] = []
 
     def fake_timeout(command, **kwargs):
-        probe_paths.append(Path(command[4]))
+        probe_paths.append(Path(kwargs["cwd"]) / command[4])
         assert probe_paths[-1].is_file()
         assert kwargs["timeout"] == 60.0
         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
@@ -124,7 +126,7 @@ def test_vmd_20_probe_accepts_missing_legacy_vmdinfo_and_eofexit(
 
     def fake_run(command, **kwargs):
         calls.append([str(item) for item in command])
-        script = Path(command[command.index("-e") + 1]).read_text(encoding="utf-8")
+        script = (Path(kwargs["cwd"]) / command[command.index("-e") + 1]).read_text(encoding="utf-8")
         assert "catch {vmdinfo version}" in script
         if "-eofexit" in command:
             return SimpleNamespace(
@@ -154,6 +156,53 @@ def test_vmd_20_version_formats_are_parsed() -> None:
     assert vmd_integration_module._parse_vmd_version(
         "VMD version: 2.0.1a1\n"
     ) == "2.0.1a1"
+
+
+def test_vmd_version_banner_without_tcl_marker_is_not_validated(tmp_path):
+    executable = tmp_path / "vmd.exe"
+    executable.touch()
+    result = validate_vmd_executable(executable, run=lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout="Info) VMD for WIN64, version 2.0.0a7\n", stderr="couldn't read file probe.tcl",
+    ))
+    assert result.version == "2.0.0a7" and not result.validated
+
+
+def test_vmd_discovery_resolves_custom_msi_installation_from_shortcut(tmp_path, monkeypatch):
+    if vmd_integration_module.os.name != "nt":
+        pytest.skip("Windows API candidate")
+    shortcut = tmp_path / "Desktop" / "VMD 2.0.lnk"
+    shortcut.parent.mkdir()
+    shortcut.touch()
+    executable = tmp_path / "other drive" / "vmd.exe"
+    monkeypatch.setattr(vmd_integration_module, "_advertised_vmd_target", lambda link: executable if link == shortcut else None)
+    candidates = candidate_vmd_executables(system="Windows", environ={}, home=tmp_path, which=lambda _: None)
+    assert (executable.resolve(), "Windows Installer 快捷方式") in candidates
+
+
+def test_script_uses_local_filename_and_checks_new_ready_marker(tmp_path):
+    folder = tmp_path / "中文 results"
+    folder.mkdir()
+    script = folder / "open-vmd.tcl"
+    script.write_text("puts ok\n", encoding="ascii")
+    marker = "AUTOGMX_VMD_PREVIEW_READY"
+    (folder / "vmd_launch.log").write_text(marker + " 99\n", encoding="ascii")
+    installation = VmdInstallation(tmp_path / "vmd.exe", "2.0.0a7", "test", True)
+
+    def run(command, **kwargs):
+        assert command[-2:] == ["-e", "open-vmd.tcl"] and Path(kwargs["cwd"]) == folder
+        kwargs["stdout"].write("AUTOGMX_VMD_PREVIEW_ERROR synthetic\n")
+        kwargs["stdout"].flush()
+        return SimpleNamespace(pid=42, poll=lambda: 0)
+
+    with pytest.raises(VmdIntegrationError, match="未完成载入"):
+        launch_vmd_script(installation, script, ready_marker=marker, popen=run)
+
+    def loaded(_command, **kwargs):
+        kwargs["stdout"].write(marker + " 3\n")
+        kwargs["stdout"].flush()
+        return SimpleNamespace(pid=42, poll=lambda: None)
+
+    assert launch_vmd_script(installation, script, ready_marker=marker, popen=loaded)["pid"] == 42
 
 
 def test_bounded_discovery_prefers_recorded_vmd_and_deduplicates(tmp_path: Path) -> None:

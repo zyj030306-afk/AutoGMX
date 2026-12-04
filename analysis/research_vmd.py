@@ -50,7 +50,7 @@ proc autogmx_preview {} {
             mol addrep $molecule
         }
     } elseif {$mode eq "geometry"} {
-        set molecule [mol new [file join $root preview.xyz] type xyz waitfor all]
+        set molecule [mol new [file join $root preview.xyz] type xyz autobonds off waitfor all]
         if {$molecule < 0 || [molinfo $molecule get numatoms] < 1} {error "Empty geometry"}
         mol delrep 0 $molecule
         foreach line $ranges {
@@ -87,9 +87,11 @@ proc autogmx_preview {} {
     }
     display resetview
     puts "AUTOGMX_VMD_PREVIEW_READY [molinfo $molecule get numatoms]"
+    flush stdout
 }
 if {[catch {autogmx_preview} detail]} {
     puts stderr "AUTOGMX_VMD_PREVIEW_ERROR $detail"
+    flush stderr
     exit 1
 }
 '''
@@ -156,8 +158,10 @@ def checked_scene_script(manifest):
     expected = {"pdb": "preview.pdb", "gro": "preview.gro", "geometry": "preview.xyz",
                 "density-pdb": "preview.pdb", "density-gro": "preview.gro"}
     program = script.read_text(encoding="ascii")
-    legacy = (mode in {"pdb", "gro", "geometry"} and hashlib.sha256(program.encode("ascii")).hexdigest() ==
-              "0a8bb88c88e8215a7a1617508f76f03b445a140cdb58e33130dd47c8f1d498a0")
+    digest = hashlib.sha256(program.encode("ascii")).hexdigest()
+    legacy = (digest == "28798cb7abd1e7916fb874407909656285c6c52aeb45d7b38cfe46ab2af6e20b" or
+              (mode in {"pdb", "gro", "geometry"} and digest ==
+               "0a8bb88c88e8215a7a1617508f76f03b445a140cdb58e33130dd47c8f1d498a0"))
     if coordinates.name != expected.get(mode) or (program != SCENE_TCL and not legacy):
         raise ValidationError("VMD 会话格式或脚本内容与当前 AutoGMX 不一致。请重新生成预览。")
     if mode.startswith("density-"):

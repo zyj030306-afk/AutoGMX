@@ -195,6 +195,44 @@ def _unique_candidates(
     return result
 
 
+def _advertised_vmd_target(shortcut: Path) -> Path | None:
+    """Read the installed executable behind a Windows Installer shortcut."""
+    import ctypes
+
+    msi = ctypes.WinDLL("msi.dll")
+    product = ctypes.create_unicode_buffer(39)
+    component = ctypes.create_unicode_buffer(39)
+    link = msi.MsiGetShortcutTargetW
+    link.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p)
+    link.restype = ctypes.c_uint
+    if link(str(shortcut), product, None, component) != 0:
+        return None
+    target = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_uint(len(target))
+    component_path = msi.MsiGetComponentPathW
+    component_path.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint))
+    component_path.restype = ctypes.c_int
+    if component_path(product.value, component.value, target, ctypes.byref(size)) != 3:  # INSTALLSTATE_LOCAL
+        return None
+    path = Path(target.value)
+    return path if path.is_absolute() and path.name.casefold() in {"vmd.exe", "vmd2.exe"} else None
+
+
+def _windows_vmd_shortcuts(user_home: Path, env: Mapping[str, str]) -> Iterable[Path]:
+    roots = [user_home / "Desktop"]
+    if env.get("PUBLIC"):
+        roots.append(Path(env["PUBLIC"]) / "Desktop")
+    for key in ("APPDATA", "PROGRAMDATA"):
+        if env.get(key):
+            roots.append(Path(env[key]) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    for root in roots:
+        for pattern in ("VMD*.lnk", "VMD*/VMD*.lnk", "University of Illinois*/VMD*.lnk", "University of Illinois*/VMD*/VMD*.lnk"):
+            try:
+                yield from root.glob(pattern)
+            except OSError:
+                continue
+
+
 def candidate_vmd_executables(
     preferred: str | Path | None = None,
     *,
@@ -220,6 +258,14 @@ def candidate_vmd_executables(
             candidates.append((Path(located), "PATH"))
 
     if platform_name == "windows":
+        if os.name == "nt":
+            for shortcut in _windows_vmd_shortcuts(user_home, env):
+                try:
+                    target = _advertised_vmd_target(shortcut)
+                except OSError:
+                    continue
+                if target is not None:
+                    candidates.append((target, "Windows Installer 快捷方式"))
         roots = [
             Path(value) for value in (
                 env.get("ProgramFiles"),
@@ -326,11 +372,10 @@ def validate_vmd_executable(
                 "quit\n",
                 encoding="utf-8",
             )
-            command = [
-                str(path), "-dispdev", "text", "-e", str(probe_path), "-eofexit",
-            ]
+            command = [str(path), "-dispdev", "text", "-e", probe_path.name, "-eofexit"]
             completed = run(
                 command,
+                cwd=probe_path.parent,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -343,11 +388,9 @@ def validate_vmd_executable(
             # so retry once without that optional switch after a non-zero
             # result.  Do not retry on a successful process or on exceptions.
             if int(getattr(completed, "returncode", 1) or 0) != 0:
-                fallback_command = [
-                    str(path), "-dispdev", "text", "-e", str(probe_path),
-                ]
                 completed = run(
-                    fallback_command,
+                    command[:-1],
+                    cwd=probe_path.parent,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -364,9 +407,7 @@ def validate_vmd_executable(
         return VmdInstallation(path, None, source, False, str(exc))
     output = f"{getattr(completed, 'stdout', '')}\n{getattr(completed, 'stderr', '')}"
     version = _parse_vmd_version(output)
-    ok = int(getattr(completed, "returncode", 1) or 0) == 0 and (
-        marker in output or version is not None
-    )
+    ok = int(getattr(completed, "returncode", 1) or 0) == 0 and marker in output
     detail = "VMD 文本模式验证通过" if ok else output.strip()[-1200:]
     return VmdInstallation(path, version, source, ok, detail)
 
@@ -1726,6 +1767,7 @@ def launch_vmd_script(
     script: Path,
     arguments: Sequence[Path] = (),
     *,
+    ready_marker: str | None = None,
     popen: Callable[..., Any] = subprocess.Popen,
 ) -> dict[str, object]:
     """Start a local VMD session with an explicit script and optional file arguments."""
@@ -1737,7 +1779,9 @@ def launch_vmd_script(
         raise VmdIntegrationError("VMD 会话文件缺失：" + "，".join(missing))
     session_dir = script.parent
     log_path = session_dir / "vmd_launch.log"
-    command = [str(installation.executable), "-e", str(script)]
+    # Preview payloads use fixed ASCII names in the working directory. Some
+    # Windows builds corrupt Unicode characters in the -e command-line path.
+    command = [str(installation.executable), "-e", str(script) if arguments else script.name]
     if arguments:
         command.extend(("-args", *(str(path) for path in arguments)))
     process_options: dict[str, object] = {
@@ -1753,6 +1797,7 @@ def launch_vmd_script(
                 f"Launching: {json.dumps(command, ensure_ascii=False)}\n"
             )
             handle.flush()
+            offset = os.fstat(handle.fileno()).st_size
             process = popen(
                 command,
                 stdout=handle,
@@ -1762,7 +1807,24 @@ def launch_vmd_script(
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise VmdIntegrationError(f"VMD 启动失败：{exc}。日志：{log_path}") from exc
     poll = getattr(process, "poll", None)
-    if callable(poll):
+    if ready_marker:
+        deadline = time.monotonic() + 15
+        tail = ""
+        while time.monotonic() < deadline:
+            try:
+                with log_path.open("rb") as native_log:
+                    native_log.seek(offset)
+                    tail = native_log.read().decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            if ready_marker in tail:
+                break
+            if "AUTOGMX_VMD_PREVIEW_ERROR" in tail or (callable(poll) and poll() is not None):
+                raise VmdIntegrationError(f"VMD 未完成载入。日志：{log_path}\n{tail[-1500:]}")
+            time.sleep(.1)
+        else:
+            raise VmdIntegrationError(f"VMD 启动后 15 秒内未确认载入。日志：{log_path}\n{tail[-1500:]}")
+    elif callable(poll):
         time.sleep(0.35)
         returncode = poll()
         if returncode not in (None, 0):

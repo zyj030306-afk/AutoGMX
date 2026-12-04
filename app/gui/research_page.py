@@ -76,7 +76,7 @@ class SpatialVmdWorker(QThread):
                 if installation is None:
                     self.outcome.emit("未检测到可用的 VMD。可点「选择 VMD」定位已安装的程序，或打开网页预览。")
                     return
-            result = launch_vmd_script(installation, script)
+            result = launch_vmd_script(installation, script, ready_marker="AUTOGMX_VMD_PREVIEW_READY")
             try:
                 save_vmd_record(self.record, installation)
             except OSError as exc:
