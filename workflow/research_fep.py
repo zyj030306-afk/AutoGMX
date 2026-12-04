@@ -130,9 +130,46 @@ def _check_perturbed_atoms(topology, protocol):
                 if float(columns[3]) != float(columns[4]):
                     raise ValidationError("原生炼金工作流不接受改变约束距离的路径。")
 
-def prepare_fep(inputs, params, *, exchange=False):
+
+def resolve_fep_topology(inputs):
+    if "hybrid" not in inputs:
+        return inputs
+    from .research_methods import DataType
+    from .research_tasks import read_bundle
+
+    bundle, files = read_bundle(inputs["hybrid"], DataType.ALCHEMICAL_TOPOLOGY)
+    if bundle["metadata"].get("method") != "hybrid_topology" or "topology" not in files:
+        raise ValidationError("请选择已登记且通过校验的 A/B 拓扑。")
+    return {**inputs, "topology": files["topology"]}
+
+
+def _decoupling_settings(topology, params):
+    from .research_hybrid_topology import _ligand_block, _one_block, _read_blocks
+
+    blocks = _read_blocks(topology)
+    molecule = params["decouple_molecule"]
+    region = _ligand_block(blocks, molecule)
+    if any(len(row) > 8 for section, rows in blocks if section == "atoms" for row in rows):
+        raise ValidationError("自动去耦合需要常规单端态 TOP，不可与已存在的 A/B 原子变换混用。")
+    atoms = _one_block(blocks[region], "atoms")
+    try:
+        charges = [float(row[6]) for row in atoms]
+        if not all(map(math.isfinite, charges)):
+            raise ValueError("non-finite charge")
+    except (IndexError, ValueError) as exc:
+        raise ValidationError("配体每个原子须具有显式有限电荷。") from exc
+    total = math.fsum(charges)
+    if abs(total) > 1e-6 and not params["allow_charge_change"]:
+        raise ValidationError("去耦合会改变模拟盒净电荷。请核对并记录适用的电荷修正后再运行。")
+    return {"couple-moltype": molecule, "couple-lambda0": "vdw-q", "couple-lambda1": "none", "couple-intramol": "no"}, total
+
+
+def prepare_fep(inputs, params, *, exchange=False, coupling=None):
     base, dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"], alchemical=True)
-    protocol = lambda_path(base, params["lambda_schedule"])
+    schedule = params["lambda_schedule"]
+    if coupling and not schedule:
+        schedule = [{"coul": c, "vdw": v} for c, v in ((0, 0), (.5, 0), (1, 0), (1, .2), (1, .4), (1, .6), (1, .8), (1, 1))]
+    protocol = lambda_path(base, schedule)
     _check_perturbed_atoms(inputs["topology"], protocol)
     if params["stride"] > params["steps"]:
         raise ValidationError("FEP 输出间隔不能超过采样步数。")
@@ -151,6 +188,16 @@ def prepare_fep(inputs, params, *, exchange=False):
         base["sc-sigma"] = params["sc_sigma_nm"]
     if params["sc_power"] != "mdp":
         base["sc-power"] = params["sc_power"]
+    if coupling:
+        if protocol.axes != ("coul", "vdw") or any(c != 1 and v > 0 for c, v in protocol.states):
+            raise ValidationError("自动去耦合需要先完成 coul 再启动 vdw 的分阶段 λ 表。")
+        try:
+            alpha = float(base.get("sc-alpha", "0"))
+        except ValueError as exc:
+            raise ValidationError("软核 α 须为有限正数。") from exc
+        if not math.isfinite(alpha) or alpha <= 0:
+            raise ValidationError("自动去耦合需要正的 VdW 软核 α。")
+        base.update(coupling)
     temperature = params["temperature_K"]
     stride = params["stride"]
     groups = base.get("tc-grps", "System").split()
@@ -198,8 +245,16 @@ def export_observations(paths, protocol, params, folder):
     return {"energy_matrix": matrix, "lambda_derivatives": derivatives}
 
 
-def run_fep(_method, inputs, params, folder: Path, gmx, command):
-    base, dt, protocol = prepare_fep(inputs, params)
+def run_fep(method, inputs, params, folder: Path, gmx, command):
+    inputs = resolve_fep_topology(inputs)
+    coupling, details = None, {}
+    if method == "abfe_decouple":
+        coupling, net_removed = _decoupling_settings(inputs["topology"], params)
+        details = {"decoupled_molecule": params["decouple_molecule"], "intramolecular_interactions_retained": True,
+                   "net_charge_change_e": -net_removed, "decoupling_backend": "gromacs_couple_moltype"}
+    base, dt, protocol = prepare_fep(inputs, params, coupling=coupling)
+    probe = command([gmx, "--version"], timeout=30, echo_output=False)
+    thread_mpi = re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", probe.stdout + "\n" + probe.stderr) is not None
     files, paths = {}, []
     for i, settings in enumerate(lambda_decks(base, protocol, params["seed"])):
         prefix = f"lambda-{i:03d}"
@@ -207,10 +262,11 @@ def run_fep(_method, inputs, params, folder: Path, gmx, command):
         path = directory / "dhdl.xvg"
         outputs = run_native_stage(directory, "fep", gmx, command, params,
                                    settings=settings, gro=inputs["structure"], top=inputs["topology"],
-                                   ndx=inputs["index"], native_pull=False, extra_files={"dhdl": path},
+                                   ndx=inputs["index"], native_pull=False, tmpi=thread_mpi, extra_files={"dhdl": path},
                                    mdrun_args=("-dhdl", path.name))
         paths.append(path)
         files.update({f"{prefix}/{role}": output for role, output in outputs.items()})
     files.update(export_observations(paths, protocol, params, folder))
     return files, {**protocol.metadata(), "temperature_K": params["temperature_K"],
-                   "time_step_ps": dt, "time_semantics": "independent_lambda_samplings", "energy_difference_unit": "kT"}
+                   "time_step_ps": dt, "time_semantics": "independent_lambda_samplings", "energy_difference_unit": "kT",
+                   **details}

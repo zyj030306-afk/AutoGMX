@@ -111,6 +111,8 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
         effective = method.normalize(parameters)
         if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
+        if method.id in {"fep_sampling", "h_remd"} and len({"topology", "hybrid"} & inputs.keys()) != 1:
+            raise ValidationError(f"{task_id} 需要一份 TOP 文件或已登记的自动 A/B 拓扑结果。")
         if method.id in {"exchange_report", "exchange_demux"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
         if method.id == "path_metad" and len({"path", "references"} & set(inputs)) != 1:
@@ -285,10 +287,13 @@ def run_plan(
     from .research_awh import extract_awh, run_awh
     from .research_bpmd import run_bpmd
     from .research_fep import run_fep
+    from .research_hybrid_topology import run_hybrid_topology
     from .research_infrequent import run_infrequent_metad
+    from .research_neb import run_potential_path
     from .research_path_metad import extract_tmd_path
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
+    from .research_rest2 import run_rest2
     from .research_walkers import run_walkers
     from .research_remd import run_h_remd, run_reus, run_temperature_remd
 
@@ -344,14 +349,18 @@ def run_plan(
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
                   **{key: run_endpoint for key in ("mmgbsa", "mmpbsa")},
                   "t_remd": run_temperature_remd, "h_remd": run_h_remd, "reus": run_reus,
+                  "rest2": run_rest2,
                   "umbrella_mbar": run_umbrella_mbar, "reus_mbar": run_reus_mbar,
+                  "hybrid_topology": run_hybrid_topology,
                   "bar": run_alchemical_bar_mbar, "mbar": run_alchemical_bar_mbar, "ti": run_ti,
                   "metad_fes": reconstruct_fes, "awh": run_awh, "awh_pmf": extract_awh,
                   "fep_sampling": run_fep, "tica": run_tica, "vamp": run_vamp, "msm": run_msm, "tpt": run_tpt,
+                  "abfe_decouple": run_fep,
                   "abfe_cycle": run_binding_cycle, "rbfe_cycle": run_binding_cycle, "rbfe_closure": run_rbfe_closure,
                   "exchange_report": run_exchange_report, "exchange_demux": run_exchange_demux,
                   "exchange_energy": run_exchange_energy,
                   "tmd_path": extract_tmd_path, "mw_metad": run_walkers, "fes_plot": run_fes_plot,
+                  "neb": run_potential_path, "potential_string": run_potential_path,
                   "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,
                   "bpmd": run_bpmd, "bpmd_score": run_bpmd_score,
                   "funnel_pmf": run_funnel_pmf, "funnel_binding": run_funnel_binding,

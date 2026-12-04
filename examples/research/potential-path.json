@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "neb",
+      "method": "neb",
+      "inputs": {"structure": "pose-funnel.gro", "target": "potential-path-target.gro", "topology": "pose-funnel.top", "index": "pose-funnel.ndx", "mdp": "base.mdp"},
+      "parameters": {"moving_group": "Ligand", "images": 5, "iterations": 4, "force_tolerance": 0.1, "geometry_reviewed": true}
+    },
+    {
+      "id": "string",
+      "method": "potential_string",
+      "inputs": {"structure": "pose-funnel.gro", "target": "potential-path-target.gro", "topology": "pose-funnel.top", "index": "pose-funnel.ndx", "mdp": "base.mdp"},
+      "parameters": {"moving_group": "Ligand", "images": 5, "iterations": 4, "force_tolerance": 0.1, "geometry_reviewed": true}
+    }
+  ]
+}

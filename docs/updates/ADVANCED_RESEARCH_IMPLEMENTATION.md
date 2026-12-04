@@ -12,10 +12,14 @@
     SMD → Umbrella Sampling → WHAM 或 Umbrella MBAR → PMF 图表
     AWH 距离采样 → AWH PMF → PMF 图表
     FEP λ 采样或 H-REMD → BAR / MBAR / TI → ABFE/RBFE 循环
+    已参数化的端态 A/B → 固定骨架 A/B 拓扑 → FEP 或 H-REMD
+    配体自动去耦合 → BAR / MBAR / TI → ABFE 分支
     3 条 RBFE 边 → 三角闭合误差
     REUS → 窗口 MBAR → PMF 图表
     T-REMD / H-REMD / REUS → 副本轨迹解复用
     T-REMD → 温度副本势能重叠
+    两副本 REST2 → 交换诊断或副本轨迹解复用
+    已映射的固定端点 → NEB 或零温弦方法 → 势能剖面
     TMD → 已映射路径里程碑 → Path MetaD → HILLS → FES → FES 图表
     MetaD / WT-MetaD / Multiple Walkers → HILLS → FES → FES 图表
     Infrequent MetaD → 首次到达时间统计
@@ -65,6 +69,22 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 - ABFE 需要三条独立分支，分别为溶液去耦合、受约束复合物去耦合和耦合复合物附加约束。在估计器参数中填写分支类型、配体、受体和约束定义 ID。输入 Boresch 距离、两个夹角及六个力常数。使用带径向与角度 Jacobian 的积分计算标准态约束项，再合成双去耦合循环。力常数单位为 kJ mol⁻¹ nm⁻² 或 kJ mol⁻¹ rad⁻²。扭角项采用最近周期像的谐和势。
 - 净电荷变化需要给出修正来源。软件只使用用户登记的有符号修正。合成标准误须事先核对分支独立性，且所有分支均有可用标准误。交换槽 TI 当前不生成忽略跨槽相关性的合成标准误。
 
+## 两副本 REST2
+
+在「分子动力学模拟」选择「两副本溶质回火」，填写显式 NVT MDP、完整并净中性的分子 NDX 组、外部 MPI 启动器与缩放因子。每个副本的物理恒温温度相同。程序构造 λ=1 和用户指定缩放因子的两个端态。在回火端态，热区内部能量乘 λ，热区–环境相互作用乘 √λ，环境内部项保持原值。GROMACS 用两端态外来能量执行真实交换。交换报告和轨迹解复用均可读取结果。单一目标系综分析应使用未缩放的槽 0。
+
+当前热区须覆盖所选 moleculetype 的所有实例与原子，使用 Lorentz–Berthelot 混合规则和直接截断的库仑/LJ，不含自定义非键覆盖、热区 1–4 pairs、约束或虚拟点。热区支持若干显式键、角、扭角函数。这一范围适用于验证小体系。常见生产力场及 PME、指定残基局部回火和任意多副本阶梯仍待接入与实跑。
+
+## 自动炼金拓扑和去耦合
+
+在「体系准备」选「固定骨架 A/B 拓扑」，提供同一环境的两份展开 TOP，并填写各自的配体 moleculetype。按配体内残基序号及唯一原子名映射，可纠正 B 的原子排列。程序检查质量、非配体拓扑、键合参数、分子构成与原子类型，并输出映射 CSV 和可独立使用的混合 TOP。默认拒绝净电荷变化。支持相同原子集合、相同键合势下的原子类型及电荷变换。使用 A 顺序的结构和索引。FEP 与 H-REMD 可拖入 TOP，或绑定自动拓扑任务。
+
+「配体自动去耦合」用 GROMACS `couple-moltype` 依次关闭库仑和 VdW，保留分子内作用。选择只有一份副本的配体分子类型、已有 TOP、起始构象及索引。可填写分阶段 λ 表，留空采用预设的两阶段路径。生成的 DHDL 可交给 BAR、MBAR 或 TI 处理。此任务生成单条去耦合分支。受限复合物所需的约束施加分支和自动电荷修正仍待实现。
+
+## 固定端点势能路径
+
+「弹性带势能路径」和「零温弦方法」分别使用 GROMACS rerun 力做优化。NEB 支持可选攀爬图像；弦方法对全力松弛后按弧长重新分配图像。导入相同原子顺序和正交盒的起点、终点及一个可选中间构象，可选 NDX 移动组、图像数、步长和最大迭代数。其余原子在所有图像上固定。结果保留 G96 图像、原生能量与力、势能剖面和每轮残力。报告区分达到阈值和达到迭代上限。该结果的横轴是路径长度，G96 时间列是图像编号。零温弦和 NEB 计算势能路径，有限温度自由能路径和动力学需要各自的计算方法。
+
 ## 路径元动力学
 
 可独立从 TMD 结果提取指定时间范围的里程碑。原子 ID、拟合和测量权重来自已登记的 TMD 目标参考。Path MetaD 可绑定该结果，或导入用 END/ENDMDL 分隔的多帧参考 PDB。在确认原子映射和周期镜像后，可偏置路径进度 s，也可同时偏置偏离量 z。路径偏离量的 Gaussian σ 用 nm²。保存原生路径 PDB、COLVAR 与 HILLS。兼容的 PLUMED 内核是动态库，旧版 GROMACS 可在方法输入中显式选择。
@@ -99,10 +119,10 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 
 ## 尚未完成
 
-- REST/REST2 及 H-REMD、REUS 的跨哈密顿量能量分布诊断。
+- 通用多副本 REST2、常见生产力场与 PME 的能量验证、H-REMD 和 REUS 的跨哈密顿量能量分布诊断。
 - Bias Exchange、Parallel Tempering MetaD，以及更广的高维重加权、续算与真实体系科学基准。
-- String Method、NEB、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
-- ABFE/RBFE 的自动原子映射、自动变换拓扑、净电荷修正计算及完整配体基准。
+- 有限温度 String、Path Umbrella、Adaptive Path MetaD、TPS、WE、自动路径构建和对接或聚类结果的专用构象目录。当前可直接选择已导出的结构文件。
+- ABFE/RBFE 的增减原子及键合变化、自动约束分支、净电荷修正计算和完整配体基准。
 - 全套高级分析，包括 NMA/QHA、溶剂动力学、口袋与通道。原项目已有的分析入口继续独立使用。
 - 跨节点队列、并行窗口、逐窗口 GUI 调度与终止事件、集群提交、拖拽式 DAG、完整 CV 编辑器及科学基准验收。
 
@@ -110,6 +130,8 @@ VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训
 
 - [GROMACS 拉伸与非平衡做功](https://manual.gromacs.org/current/reference-manual/special/pulling.html)
 - [GROMACS 多模拟和副本交换](https://manual.gromacs.org/current/user-guide/mdrun-features.html)
+- [REST2 原论文](https://doi.org/10.1021/jp204407d) · [GROMACS 炼金参数](https://manual.gromacs.org/2025.4/user-guide/mdp-options.html#free-energy-calculations)
+- [NEB 切线原论文](https://doi.org/10.1063/1.1323224) · [零温弦方法](https://pubmed.ncbi.nlm.nih.gov/17477585/)
 - [GROMACS XTC 与 EDR 文件格式](https://manual.gromacs.org/2025.4/reference-manual/file-formats.html) · [GROMACS 能量提取](https://manual.gromacs.org/2025.4/onlinehelp/gmx-energy.html)
 - [GROMACS WHAM](https://manual.gromacs.org/current/onlinehelp/gmx-wham.html)
 - [GROMACS AWH 输出](https://manual.gromacs.org/current/onlinehelp/gmx-awh.html)

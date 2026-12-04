@@ -44,6 +44,7 @@ class DataType(str, Enum):
     ENDPOINT = "endpoint_free_energy_estimate"
     EXECUTABLE = "local_executable"
     REPLICA_EXCHANGE = "temperature_replica_exchange"
+    REST2_RUN = "rest2_two_state_exchange"
     REUS_RUN = "gromacs_reus_sampling"
     EXCHANGE_REPORT = "replica_exchange_report"
     WALKER_TRAJECTORIES = "replica_exchange_walker_trajectories"
@@ -57,6 +58,7 @@ class DataType(str, Enum):
     FUNNEL_BINDING = "funnel_standard_binding_estimate"
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
+    POTENTIAL_PATH = "minimum_potential_energy_path"
     FES = "metadynamics_fes"
     FES_FIGURE = "fes_visualization"
     AWH_RUN = "gromacs_awh_sampling"
@@ -66,6 +68,7 @@ class DataType(str, Enum):
     BINDING_ESTIMATE = "binding_free_energy_cycle"
     CYCLE_CLOSURE = "binding_free_energy_closure"
     LAMBDA_SAMPLING = "scalar_lambda_sampling"
+    ALCHEMICAL_TOPOLOGY = "alchemical_hybrid_topology"
     KINETIC_FEATURES = "time_ordered_features"
     STATE_ASSIGNMENTS = "time_ordered_state_assignments"
     KINETIC_MODEL = "kinetic_model"
@@ -255,6 +258,9 @@ _FEP_PARAMETERS = {
                              native="sc-sigma"),
     "sc_power": Parameter("软核 λ 幂指数", str, default="mdp", choices=("mdp", "1", "2"), native="sc-power"),
 }
+_ALCHEMICAL_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
+                      "topology": Input("预处理 TOP 文件", DataType.TOPOLOGY, (".top",), required=False),
+                      "hybrid": Input("已登记的自动 A/B 拓扑", DataType.ALCHEMICAL_TOPOLOGY, (".json",), required=False)}
 _LEG_IDENTITY = {
     "leg_role": Parameter("结合循环分支方向", str, default="unassigned",
                           choices=("unassigned", "rbfe_complex_a_to_b", "rbfe_solution_a_to_b",
@@ -303,9 +309,23 @@ EXCHANGE_SOURCES = {
     "temperature": (DataType.REPLICA_EXCHANGE, "t_remd", "T-REMD"),
     "hamiltonian": (DataType.LAMBDA_SAMPLING, "h_remd", "H-REMD"),
     "umbrella": (DataType.REUS_RUN, "reus", "REUS"),
+    "rest2": (DataType.REST2_RUN, "rest2", "REST2"),
 }
 _EXCHANGE_INPUTS = {key: Input(f"已有 {label} 结果", kind, (".json",), required=False)
                     for key, (kind, _, label) in EXCHANGE_SOURCES.items()}
+_POTENTIAL_PATH_INPUTS = {**_PULL_INPUTS, "structure": Input("固定起点 GRO", DataType.STRUCTURE, (".gro",)),
+                          "target": Input("固定终点 GRO", DataType.TARGET, (".gro",)),
+                          "waypoint": Input("初始路径中间构象 GRO（可选）", DataType.TARGET, (".gro",), required=False)}
+_POTENTIAL_PATH_PARAMETERS = {
+    "images": Parameter("路径图像数（含端点）", int, default=7, minimum=3, maximum=64),
+    "iterations": Parameter("最大优化迭代", int, default=50, minimum=1, maximum=2000),
+    "step_scale": Parameter("力到松弛位移的比例", float, "nm² mol/kJ", default=.001, minimum=1e-10),
+    "max_displacement_nm": Parameter("每次每原子的最大松弛位移", float, "nm", default=.02, minimum=1e-9),
+    "force_tolerance": Parameter("最大原子残力收敛阈值", float, "kJ mol⁻¹ nm⁻¹", default=5, minimum=1e-9),
+    "moving_group": Parameter("可移动的 NDX 原子组", str, default="System"),
+    "threads": _DYNAMICS["threads"],
+    "geometry_reviewed": Parameter("已核对原子映射、固定正交盒和连续周期像", bool, default=False),
+}
 
 
 METHODS = MappingProxyType({method.id: method for method in (
@@ -478,6 +498,16 @@ METHODS = MappingProxyType({method.id: method for method in (
            {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
             "frames_reviewed": Parameter("已核对轨迹时间范围和原子映射", bool, default=False)},
            DataType.PATH_REFERENCE, validation_status="plumed_smoke"),
+    Method("neb", "弹性带势能路径 · Nudged Elastic Band", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS rerun / NumPy", ("grompp", "mdrun", "energy", "traj"), _POTENTIAL_PATH_INPUTS,
+           {**_POTENTIAL_PATH_PARAMETERS,
+            "spring_kj_mol_nm2": Parameter("图像之间的弹簧系数", float, "kJ mol⁻¹ nm⁻²", default=100, minimum=1e-9),
+            "climb_after": Parameter("启用攀爬图像的迭代号（0 关闭）", int, default=0, minimum=0, maximum=2000)},
+           DataType.POTENTIAL_PATH, validation_status="native_smoke"),
+    Method("potential_string", "零温弦方法 · Potential-Energy String", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS rerun / NumPy", ("grompp", "mdrun", "energy", "traj"), _POTENTIAL_PATH_INPUTS,
+           _POTENTIAL_PATH_PARAMETERS,
+           DataType.POTENTIAL_PATH, validation_status="native_smoke"),
     Method("path_metad", "路径良调元动力学 · Path MetaD", Category.PATH, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"),
            {**_PLUMED_INPUTS, "path": Input("已登记的 TMD 路径清单", DataType.PATH_REFERENCE, (".json",), required=False),
@@ -506,10 +536,16 @@ METHODS = MappingProxyType({method.id: method for method in (
             "temperatures_K": Parameter("手动温度序列", list, "K", default=[])},
            DataType.REPLICA_EXCHANGE, checkpoint_resume=True, validation_status="mpi_smoke"),
     Method("h_remd", "哈密顿量副本交换 · H-REMD", Category.SIMULATION, Execution.SAMPLING,
-           "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
+           "GROMACS / external MPI", ("grompp", "mdrun"), {**_MPI_INPUTS, **_ALCHEMICAL_INPUTS},
            {**_FEP_PARAMETERS, **_MPI_PARAMETERS,
             "target_state": Parameter("目标分析 λ 槽（起始编号 0）", int, default=0, minimum=0, maximum=63)},
            DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="mpi_smoke"),
+    Method("rest2", "两副本溶质回火 · REST2", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
+           {**_DYNAMICS, **_MPI_PARAMETERS, "seed": _SEED, "temperature_K": _TEMPERATURE,
+            "hot_group": Parameter("回火的完整分子 NDX 组", str),
+            "scale": Parameter("回火副本的哈密顿量缩放因子", float, default=.8, minimum=.01, maximum=.9999)},
+           DataType.REST2_RUN, checkpoint_resume=True, validation_status="mpi_smoke"),
     Method("reus", "距离窗口副本交换 · REUS", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
            {**_PULL_PARAMETERS, **_MPI_PARAMETERS, "temperature_K": _TEMPERATURE, "seed": _SEED,
@@ -570,11 +606,24 @@ METHODS = MappingProxyType({method.id: method for method in (
             "stride_frames": _STRIDE,
             "bins": Parameter("直方图分箱", int, default=30, minimum=2, maximum=10000)},
            DataType.PMF, validation_status="analytical_reference"),
+    Method("hybrid_topology", "固定骨架 A/B 拓扑 · Alchemical Hybrid Topology", Category.PREPARATION,
+           Execution.TRAJECTORY, "Python / GROMACS TOP", (),
+           {"state_a": Input("端态 A 展开 TOP", DataType.TOPOLOGY, (".top",)),
+            "state_b": Input("端态 B 展开 TOP", DataType.TOPOLOGY, (".top",))},
+           {"molecule_a": Parameter("A 的配体 moleculetype", str), "molecule_b": Parameter("B 的配体 moleculetype", str),
+            "allow_charge_change": Parameter("净电荷变化已核对修正方案", bool, default=False)},
+           DataType.ALCHEMICAL_TOPOLOGY, validation_status="native_smoke"),
     Method("fep_sampling", "炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
-           "GROMACS", ("grompp", "mdrun"), {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
+           "GROMACS", ("grompp", "mdrun"), _ALCHEMICAL_INPUTS,
            _FEP_PARAMETERS,
            DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True,
            validation_status="native_smoke"),
+    Method("abfe_decouple", "配体自动去耦合采样 · ABFE Decoupling", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS couple-moltype", ("grompp", "mdrun"), {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
+           {**_FEP_PARAMETERS, "decouple_molecule": Parameter("唯一待去耦合的配体 moleculetype", str, native="couple-moltype"),
+            "sc_alpha": Parameter("VdW 软核 α", float, default=.5, minimum=1e-9, maximum=100, native="sc-alpha"),
+            "allow_charge_change": Parameter("有净电荷变化时已核对修正方案", bool, default=False)},
+           DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="native_smoke"),
     Method("bar", "双态 Bennett 接受率 · BAR", Category.FREE_ENERGY, Execution.ESTIMATION,
            "SciPy", (), _MATRIX, _REWEIGHT, DataType.ALCHEMICAL_ESTIMATE,
            validation_status="analytical_reference"),

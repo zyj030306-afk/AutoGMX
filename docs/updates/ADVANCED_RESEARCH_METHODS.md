@@ -46,6 +46,11 @@
 | funnel_metad | 漏斗良调元动力学 · Funnel MetaD | 分子动力学模拟 | enhanced_sampling | 拓扑、索引、MDP、起始结构、PLUMED 内核（可选） | funnel_metadynamics_sampling | GROMACS / PLUMED | WSL 原生轴向、径向、墙势解析参考 |
 | funnel_pmf | 漏斗轴向自由能 | 自由能 | free_energy_estimation | sampling=funnel_metadynamics_sampling；plumed=local_executable | metadynamics_fes | PLUMED sum_hills | WSL 真实 HILLS 生成轴向 PMF |
 | funnel_binding | 漏斗标准态结合自由能 | 自由能 | free_energy_estimation | pmf=metadynamics_fes（漏斗约束系综） | funnel_standard_binding_estimate | SciPy | 横截面积积分和恒定 PMF 解析检查 |
+| rest2 | 两副本溶质回火 · REST2 | 分子动力学模拟 | enhanced_sampling | TOP、GRO/PDB、NDX、MDP、mpirun | rest2_two_state_exchange | GROMACS / external MPI | WSL 原生交换、热区/交叉/环境势能及解复用 |
+| hybrid_topology | 固定骨架 A/B 拓扑 | 体系准备 | trajectory_analysis | 两份已参数化的展开 TOP | alchemical_hybrid_topology | Python | GROMACS 两端态的势能对照 |
+| abfe_decouple | 配体自动去耦合采样 | 分子动力学模拟；自由能 | enhanced_sampling | TOP、GRO/PDB、NDX、MDP | scalar_lambda_sampling | GROMACS couple-moltype | 有无配体对环境相互作用的势能对照 |
+| neb | 弹性带势能路径 · NEB | 构象转变与路径 | trajectory_analysis | TOP、NDX、MDP、端点 GRO、中间 GRO（可选） | minimum_potential_energy_path | GROMACS rerun / NumPy | 真正逐原子力、势能及固定端点检查 |
+| potential_string | 零温弦方法 | 构象转变与路径 | trajectory_analysis | TOP、NDX、MDP、端点 GRO、中间 GRO（可选） | minimum_potential_energy_path | GROMACS rerun / NumPy | 弧长重采样及原生逐原子力 |
 | pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 
 ## 参数支持

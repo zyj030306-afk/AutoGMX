@@ -18,3 +18,7 @@
 - [infrequent-events.json](infrequent-events.json) 使用两粒子体系，演示逐步加速因子、首次到达和右删失统计。示例重复数只用于运行验证。
 - [pose-funnel.json](pose-funnel.json) 使用四原子体系，演示独立的姿势采样、接触保持率和漏斗采样。可继续添加「漏斗轴向自由能」任务，选择两个互不重叠的轴向区间，如 `[0.10,0.28]` 和 `[0.35,0.60]`，并指定已有 PLUMED 命令行程序。样例不适用于定量结合自由能。
 - 在 Windows 使用 WSL 时，选用现有 PLUMED GROMACS 构建。需要显式内核的环境，在采样任务的 PLUMED 内核栏填写 `wsl:/.../libplumedKernel.so`。分析任务可以按需独立运行。
+
+## 固定端点势能路径
+
+导入 [potential-path.json](potential-path.json)，选择本机 GROMACS，勾选 NEB 或零温弦方法。示例固定前三个原子，只优化第 4 个原子经过的图像。两项可独立运行。路径文件是按图像编号排列的 G96，势能表和残力表可用来比较优化过程。末端是人为指定的构象，用于测试流程。

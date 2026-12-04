@@ -10,7 +10,7 @@ from pathlib import Path
 from random import Random
 
 from .errors import DependencyError, ValidationError
-from .research_fep import export_observations, lambda_decks, parse_dhdl, prepare_fep
+from .research_fep import export_observations, lambda_decks, parse_dhdl, prepare_fep, resolve_fep_topology
 from .research_pulling import _pull_base, numeric_xvg, pull_settings
 from .research_pulling import validate_dynamics_mdp, write_mdp
 
@@ -103,7 +103,7 @@ def summarize_exchange(log: Path, output: Path, labels, stride, *, label_name="t
     if not any(attempts):
         raise ValidationError("观察到交换调用，但没有相邻副本交换尝试。")
     pair_label = {"temperature_K": "temperatures_K", "lambda_state": "lambda_states",
-                  "center_nm": "centers_nm"}[label_name]
+                  "center_nm": "centers_nm", "rest2_scale": "rest2_scales"}[label_name]
     return {"adjacent_exchange": [
         {pair_label: labels[i:i + 2], "attempts": n, "accepted": accepts[i],
          "acceptance_fraction": accepts[i] / n if n else None}
@@ -200,6 +200,7 @@ def run_mpi_exchange(gmx, command, folder, inputs, params, decks, labels, *, lab
 
 
 def run_h_remd(_method, inputs, params, folder, gmx, command):
+    inputs = resolve_fep_topology(inputs)
     probe_mpi(gmx, inputs["mpi_launcher"], command)
     base, dt, protocol = prepare_fep(inputs, params, exchange=True)
     slot = params["target_state"]
