@@ -1,7 +1,7 @@
-"""Single-water bridges from explicit donor bonds and periodic H-bond geometry."""
+"""Water bridges from explicit donor bonds and a periodic hydrogen-bond graph."""
 
 import csv
-from collections import Counter
+from collections import Counter, defaultdict, deque
 
 import numpy as np
 
@@ -64,6 +64,65 @@ def _by_water(xyz, o, water_donors, site, box, cutoff, angle):
     return contacts
 
 
+def _water_network(xyz, oxygens, donors, left, right, box, cutoff, angle, order):
+    from MDAnalysis.lib.distances import capped_distance
+
+    if order == 1 or not left or not right:
+        return {}
+    reach = (order-1)*cutoff+1e-6
+    if reach < .45*min(box[:3]):
+        possible = []
+        positions = xyz[oxygens]
+        for end in (left, right):
+            pairs = capped_distance(positions, xyz[list(end)], max_cutoff=reach, box=box, return_distances=False)
+            possible.append(np.unique(pairs[:, 0]))
+        oxygens = oxygens[np.intersect1d(*possible, assume_unique=True)]
+        donors = donors[np.isin(donors[:, 0], oxygens)]
+    network = defaultdict(dict)
+    for bond in _contacts(xyz, donors, oxygens, box, cutoff, angle):
+        d, _, a, distance, dha = bond
+        prior = network[d].get(a)
+        if prior is None or (dha, -distance) > (prior[4], -prior[3]):
+            network[d][a] = network[a][d] = bond
+    return network
+
+
+def _water_paths(left, right, network, order):
+    """Yield simple A-to-B oxygen paths, pruning branches too far from B."""
+    distance = dict.fromkeys(right, 0)
+    queue = deque(right)
+    while queue:
+        oxygen = queue.popleft()
+        if distance[oxygen] == order-1:
+            continue
+        for neighbor in network.get(oxygen, ()):
+            if neighbor not in distance:
+                distance[neighbor] = distance[oxygen]+1
+                queue.append(neighbor)
+
+    def visit(chain, internal):
+        oxygen = chain[-1]
+        if oxygen in right:
+            yield chain, internal
+        remaining = order-len(chain)
+        if not remaining:
+            return
+        for neighbor, bond in sorted(network.get(oxygen, {}).items()):
+            if neighbor not in chain and distance.get(neighbor, order) < remaining:
+                yield from visit((*chain, neighbor), (*internal, bond))
+
+    for oxygen in sorted(left.keys() & distance.keys()):
+        for chain, internal in visit((oxygen,), ()):
+            for first, bond_a in sorted(left[oxygen].items()):
+                for last, bond_b in sorted(right[chain[-1]].items()):
+                    yield first, chain, last, (bond_a, *internal, bond_b)
+
+
+def _bond_row(bond):
+    d, h, a, distance, angle = bond
+    return d+1, h+1, a+1, distance, angle
+
+
 def run_water_bridge(_method, inputs, params, folder, _gmx, command):
     from MDAnalysis.lib.distances import calc_bonds
 
@@ -92,15 +151,24 @@ def run_water_bridge(_method, inputs, params, folder, _gmx, command):
     all_d, all_h = np.concatenate((water_donors, a[1], b[1])).T
     required = np.asarray(sorted(a[0] | b[0] | water_atoms))
     records, per_frame, pairs = (folder / name for name in ("water-bridges.csv", "bridge-frames.csv", "bridge-occupancy.csv"))
+    chains, bonds, orders = (folder / name for name in ("bridge-chains.csv", "bridge-chain-bonds.csv", "bridge-order-occupancy.csv"))
     count = bridge_frames = bridge_events = 0
-    pair_counts = Counter()
+    pair_counts, order_counts, event_counts = Counter(), Counter(), Counter()
     cutoff, angle = params["distance_cutoff_nm"], params["angle_cutoff_deg"]
-    with records.open("w", newline="", encoding="ascii") as events, per_frame.open("w", newline="", encoding="ascii") as frames:
+    order = params["max_water_order"]
+    with (records.open("w", newline="", encoding="ascii") as events,
+          per_frame.open("w", newline="", encoding="ascii") as frames,
+          chains.open("w", newline="", encoding="ascii") as chain_file,
+          bonds.open("w", newline="", encoding="ascii") as bond_file):
         event, frame = csv.writer(events), csv.writer(frames)
+        chain_writer, bond_writer = csv.writer(chain_file), csv.writer(bond_file)
         header = ("donor", "hydrogen", "acceptor", "distance_nm", "dha_deg")
         event.writerow(("frame", "time_ps", "site_a_atom", "water_oxygen_atom", "site_b_atom",
                         *(f"{side}_{field}" for side in ("a", "b") for field in header)))
         frame.writerow(("frame", "time_ps", "bridging_waters", "site_atom_pairs", "bridge_events"))
+        chain_writer.writerow(("frame", "time_ps", "bridge_in_frame", "water_order", "site_a_atom",
+                               "water_oxygen_atoms_a_to_b", "site_b_atom"))
+        bond_writer.writerow(("frame", "bridge_in_frame", "edge_a_to_b", *header))
         for selected, (number, time, xyz, matrix) in enumerate(selected_frames(inputs["trajectory"], len(atoms), params)):
             command.runner.raise_if_cancelled()
             if selected % params["frame_stride"]:
@@ -112,28 +180,43 @@ def run_water_bridge(_method, inputs, params, folder, _gmx, command):
             if np.any((bond_lengths < .06) | (bond_lengths > .16)):
                 raise ValidationError("指定供体-氢键长度超出 0.06–0.16 nm，请核对原子映射和键表。")
             left, right = (_by_water(xyz, water.indices, water_donors, site, box, cutoff, angle) for site in (a, b))
-            waters = left.keys() & right.keys()
-            seen = set()
+            network = _water_network(xyz, water.indices, water_donors, left, right, box, cutoff, angle, order)
+            waters, seen, seen_orders = set(), set(), set()
             current = 0
-            for o in sorted(waters):
-                for i, first in sorted(left[o].items()):
-                    for j, second in sorted(right[o].items()):
-                        seen.add((i+1, j+1))
-                        current += 1
-                        values = tuple(value+1 if k < 3 else value for bond in (first, second) for k, value in enumerate(bond))
-                        event.writerow((number, time, i+1, o+1, j+1, *values))
+            for current, (i, chain, j, edge_bonds) in enumerate(_water_paths(left, right, network, order), 1):
+                if current > 100000:
+                    raise ValidationError(f"第 {number} 帧的水桥链超过 100000 条。请缩小位点或水组，或调低水桥阶数。")
+                if current % 256 == 0:
+                    command.runner.raise_if_cancelled()
+                size = len(chain)
+                seen.add((i+1, j+1))
+                seen_orders.add((i+1, j+1, size))
+                waters.update(chain)
+                event_counts[size] += 1
+                chain_writer.writerow((number, time, current, size, i+1, " ".join(str(o+1) for o in chain), j+1))
+                bond_writer.writerows((number, current, k, *_bond_row(bond)) for k, bond in enumerate(edge_bonds, 1))
+                if size == 1:
+                    event.writerow((number, time, i+1, chain[0]+1, j+1, *_bond_row(edge_bonds[0]), *_bond_row(edge_bonds[1])))
             frame.writerow((number, time, len(waters), len(seen), current))
             count += 1
             bridge_frames += bool(waters)
             bridge_events += current
             pair_counts.update(seen)
+            order_counts.update(seen_orders)
     if not count:
         raise ValidationError("给定时间范围没有可分析的帧。")
     with pairs.open("w", newline="", encoding="ascii") as handle:
         writer = csv.writer(handle)
         writer.writerow(("site_a_atom", "site_b_atom", "frames_with_bridge", "fraction_of_analyzed_frames"))
         writer.writerows((i, j, n, n/count) for (i, j), n in sorted(pair_counts.items()))
-    return {"events": records, "frames": per_frame, "occupancy": pairs}, {
-        "quantity": "single_water_hydrogen_bond_bridge", "frames": count, "frames_with_bridge": bridge_frames,
-        "bridge_events": bridge_events, "bridged_atom_pairs": len(pair_counts), "water_markers": len(water),
+    with orders.open("w", newline="", encoding="ascii") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(("site_a_atom", "site_b_atom", "water_order", "frames_with_bridge", "fraction_of_analyzed_frames"))
+        writer.writerows((i, j, n_waters, n, n/count) for (i, j, n_waters), n in sorted(order_counts.items()))
+    return {"events": records, "frames": per_frame, "occupancy": pairs, "chains": chains,
+            "chain_bonds": bonds, "order_occupancy": orders}, {
+        "quantity": "single_water_hydrogen_bond_bridge" if order == 1 else "multi_order_water_hydrogen_bond_bridge",
+        "frames": count, "frames_with_bridge": bridge_frames, "bridge_events": bridge_events,
+        "max_water_order": order, "events_by_order": dict(sorted(event_counts.items())),
+        "bridged_atom_pairs": len(pair_counts), "water_markers": len(water),
     }

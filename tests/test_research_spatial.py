@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from analysis.research_pocket_discovery import cavity_components
-from analysis.research_spatial import geometric_clearance, grid_geometry, widest_grid_path
+from analysis.research_spatial import geometric_clearance, grid_geometry, widest_grid_path, widest_grid_paths
 from analysis.research_tunnel_series import assign_track, route_profile
 from analysis.research_vmd import checked_scene_script
 from test_research_transport_vibrations import _write_xtc
@@ -37,6 +37,20 @@ def test_widest_route_detours_to_opening_and_checks_edges():
     # Adjacent open centers alone do not certify enough space along their edge.
     clearance = np.full((3, 1, 1), .14)
     assert widest_grid_path(clearance, (1, 0, 0), 0, True, .1, .12, lambda: None) == ([], None)
+
+
+def test_multi_exit_search_matches_independent_widest_paths():
+    distances = np.full((5, 5, 5), .5)
+    distances[-1, :, :] = 0
+    distances[:, 0, :] = np.minimum(distances[:, 0, :], .3)
+    seed, faces = (2, 2, 2), ("x+", "x-", "y-", "z+")
+    found = widest_grid_paths(distances, seed, faces, .1, .15, lambda: None)
+    assert set(found) == {"x-", "y-", "z+"}
+    assert {face: bound for face, (_, bound) in found.items()} == pytest.approx({"x-": .45, "y-": .3, "z+": .45})
+    for face, (path, bound) in found.items():
+        axis, positive = "xyz".index(face[0]), face[1] == "+"
+        expected = widest_grid_path(distances, seed, axis, positive, .1, .15, lambda: None)
+        assert (path, bound) == expected
 
 
 def test_open_geometric_pocket_is_marked_exterior_connected():
@@ -198,4 +212,28 @@ def test_tunnel_tracks_reopening_and_exports_first_open_preview(tmp_path):
     assert [row["track"] for row in _rows(files["frames"])] == ["1", "", "1"]
     assert _rows(files["tracks"])[0]["observed_frames"] == "2"
     assert float(_rows(files["tracks"])[0]["min_bottleneck_nm"]) == pytest.approx(.83)
+    assert checked_scene_script(result["view"]).is_file()
+
+
+def test_per_exit_open_counts_and_selected_opengl_preview(tmp_path):
+    pytest.importorskip("MDAnalysis")
+    inputs, reference = _inputs(tmp_path)
+    trajectory = tmp_path / "gate.xtc"
+    shut = reference.copy()
+    shut[0, 0] = 1.5
+    _write_xtc(trajectory, [reference, shut, reference])
+    tasks = [{"id": "track", "method": "tunnel_tracking", "inputs": {**inputs, "trajectory": str(trajectory)},
+              "parameters": {"geometry_reviewed": True, "obstacle_group": "Site", "seed_nm": [1.1, 1, 1],
+                             "half_grid_steps": [4, 1, 1], "probe_radius_nm": .14, "exit_face": "x+", "extra_exit_faces": ["x-"]}},
+             {"id": "view", "method": "spatial_view", "inputs": {"tunnel_series": {"task": "track"}},
+              "parameters": {"tunnel_exit": "x-"}}]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    result = run_plan(plan, ["track", "view"], tmp_path / "results", gmx="", emit=lambda _: None)
+    info, files = read_bundle(result["track"], DataType.TUNNEL_SERIES)
+    assert info["metadata"]["open_fraction"] == 1.0
+    assert {row["exit_face"]: int(row["open_frames"]) for row in _rows(files["exits"])} == {"x+": 2, "x-": 3}
+    assert {row["exit_face"]: int(row["track"]) for row in _rows(files["tracks"])} == {"x+": 1, "x-": 1}
+    assert float(_rows(files["centerline/x-"])[-1]["x_nm"]) == pytest.approx(.7)
+    preview, _ = read_bundle(result["view"], DataType.SPATIAL_VIEW)
+    assert preview["metadata"]["exit_face"] == "x-"
     assert checked_scene_script(result["view"]).is_file()

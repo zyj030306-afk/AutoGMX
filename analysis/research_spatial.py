@@ -184,10 +184,18 @@ def run_pocket_volume(_method, inputs, params, folder, _gmx, command):
 
 def widest_grid_path(clearance, seed, axis, positive, spacing, probe, check_cancelled):
     """Widest six-neighbor route to one grid face, using lower-bounded edge clearance."""
+    face = "xyz"[axis] + ("+" if positive else "-")
+    return widest_grid_paths(clearance, seed, (face,), spacing, probe, check_cancelled).get(face, ([], None))
+
+
+def widest_grid_paths(clearance, seed, faces, spacing, probe, check_cancelled):
+    """Settle all requested faces with one maximum-bottleneck traversal."""
     shape = clearance.shape
-    outside = shape[axis]-1 if positive else 0
+    targets = {face: (axis, shape[axis]-1 if face[1] == "+" else 0)
+               for face in faces for axis in ("xyz".index(face[0]),)}
     if clearance[seed] <= 0 or clearance[seed] < probe:
-        return [], None
+        return {}
+    paths = {}
     best = np.full(shape, -np.inf)
     best[seed] = clearance[seed]
     predecessors = {}
@@ -198,12 +206,18 @@ def widest_grid_path(clearance, seed, axis, positive, spacing, probe, check_canc
         width = -negative
         if width < best[point]:
             continue
-        if point[axis] == outside:
-            bottleneck, route = float(width), [point]
-            while point != seed:
-                point = predecessors[point]
-                route.append(point)
-            return route[::-1], bottleneck
+        reached = [face for face, (axis, limit) in targets.items() if point[axis] == limit]
+        if reached:
+            route, previous = [point], point
+            while previous != seed:
+                previous = predecessors[previous]
+                route.append(previous)
+            result = route[::-1], float(width)
+            for face in reached:
+                paths[face] = result
+                del targets[face]
+            if not targets:
+                break
         visits += 1
         if visits % 2048 == 0:
             check_cancelled()
@@ -222,7 +236,7 @@ def widest_grid_path(clearance, seed, axis, positive, spacing, probe, check_canc
                     best[next_point] = candidate
                     predecessors[next_point] = point
                     heappush(queue, (-candidate, next_point))
-    return [], None
+    return paths
 
 
 def run_tunnel(_method, inputs, params, folder, _gmx, command):

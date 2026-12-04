@@ -81,6 +81,7 @@ def render_spatial_result(_method, inputs, params, folder, _gmx, command):
     meta = bundle["metadata"]
     seed = meta.get("seed_nm")
     overlay_key = "occupancy" if is_pocket else "centerline"
+    obstacle_key, outlet = "obstacles", None
     if role == "pocket_catalog":
         rank = params["candidate_rank"]
         seeds = meta.get("candidate_seeds_nm", [])
@@ -88,9 +89,19 @@ def render_spatial_result(_method, inputs, params, folder, _gmx, command):
         if not isinstance(seeds, list) or rank > len(seeds) or overlay_key not in files:
             raise ValidationError("口袋结果中没有指定排名的候选。")
         seed = seeds[rank-1]
-    if "obstacles" not in files or overlay_key not in files:
+    if role == "tunnel_series":
+        selected_exit = params["tunnel_exit"]
+        if selected_exit == "first_open":
+            outlet = meta.get("representative_exit_face", meta.get("exit_face"))
+        else:
+            outlet = selected_exit
+            if "representative_by_exit" in meta or outlet != meta.get("exit_face"):
+                obstacle_key, overlay_key = f"obstacles/{outlet}", f"centerline/{outlet}"
+    if obstacle_key not in files or overlay_key not in files:
+        if outlet is not None:
+            raise ValidationError(f"结果中没有出口 {outlet} 的开放构象。")
         raise ValidationError("该结果没有可预览的空间通道或口袋。")
-    obstacles = _coordinates(files["obstacles"], "radius_nm")
+    obstacles = _coordinates(files[obstacle_key], "radius_nm")
     x, y, z, radii = obstacles
     figure = _plotly().Figure()
     figure.add_scatter3d(x=x, y=y, z=z, name="参考帧障碍原子", mode="markers",
@@ -119,10 +130,13 @@ def render_spatial_result(_method, inputs, params, folder, _gmx, command):
     figure.add_scatter3d(x=[seed[0]], y=[seed[1]], z=[seed[2]], name="种子", mode="markers",
                          marker={"color": "#d05228", "symbol": "diamond", "size": 6})
     title = ("候选口袋体素" if role == "pocket_catalog" else "口袋体素占据") if is_pocket else "通道中心线"
+    if outlet is not None:
+        title = f"{title} · {outlet}"
     rendered = _write_view(figure, title, folder, command)
     rendered.update(geometry_scene(folder, obstacles[:3].T, overlay, seed, is_pocket))
     return rendered, {
         "quantity": "interactive_spatial_geometry", "source": kind.value,
         "reference": "first_open_frame" if role == "tunnel_series" else "reference_or_first_analyzed_frame",
         **({"candidate_rank": rank} if role == "pocket_catalog" else {}),
+        **({"exit_face": outlet} if outlet is not None else {}),
     }
