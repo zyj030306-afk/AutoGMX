@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from workflow.errors import DependencyError, ValidationError
+from workflow.errors import ValidationError
 
 
 def run_trajectory(method, inputs, params, folder, gmx, _command):
@@ -46,7 +46,7 @@ def run_trajectory(method, inputs, params, folder, gmx, _command):
 
 
 def run_endpoint(method, inputs, params, folder, gmx, command):
-    from .free_energy import run_mmpbsa
+    from .free_energy import read_endpoint_summary, run_mmpbsa
     from workflow.system_builder import read_index_atom_groups, read_index_groups
 
     if not params["equilibrium_ensemble_reviewed"]:
@@ -72,7 +72,7 @@ def run_endpoint(method, inputs, params, folder, gmx, command):
         "salt_molar": params["salt_molar"],
         "internal_dielectric": params["internal_dielectric"],
         "external_dielectric": params["external_dielectric"],
-        **({ "gb_model": int(params["gb_model"]) } if method == "mmgbsa" else {}),
+        **({"gb_model": int(params["gb_model"])} if method == "mmgbsa" else {}),
     }}
     if "executable" in inputs:
         config["free_energy"]["executable"] = str(inputs["executable"])
@@ -80,9 +80,13 @@ def run_endpoint(method, inputs, params, folder, gmx, command):
                         {"System": ordered[system], "Receptor": ordered[receptor], "Ligand": ordered[ligand]},
                         config, folder, SimpleNamespace(run=command))
     report = Path(result["outputs"][0])
-    if "DELTA TOTAL" not in report.read_text(encoding="utf-8", errors="replace").upper():
-        raise ValidationError("gmx_MMPBSA 报告未包含总端点能量。")
+    estimate = read_endpoint_summary(report, method)
+    if not estimate:
+        raise ValidationError(f"gmx_MMPBSA 报告未包含 {method.upper()} 的有限总端点能量。")
     files = {Path(path).name: Path(path) for path in (*result["outputs"], result["limitations"])}
     for name in ("mmpbsa.in", "mmpbsa_frames.xtc"):
         files[name] = folder / name
-    return files, {"estimator": method, "quantity": "endpoint_estimate", "units": "kcal/mol"}
+    native_log = folder / "gmx_MMPBSA.log"
+    if native_log.is_file():
+        files[native_log.name] = native_log
+    return files, {"estimator": method, "quantity": "endpoint_estimate", "units": "kcal/mol", **estimate}

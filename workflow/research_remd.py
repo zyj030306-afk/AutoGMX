@@ -103,7 +103,7 @@ def summarize_exchange(log: Path, output: Path, labels, stride, *, label_name="t
     if not any(attempts):
         raise ValidationError("观察到交换调用，但没有相邻副本交换尝试。")
     pair_label = {"temperature_K": "temperatures_K", "lambda_state": "lambda_states",
-                  "center_nm": "centers_nm", "rest2_scale": "rest2_scales"}[label_name]
+                  "center_nm": "centers_nm", "rest2_scale": "rest2_scales", "bias_cv": "bias_cvs"}[label_name]
     return {"adjacent_exchange": [
         {pair_label: labels[i:i + 2], "attempts": n, "accepted": accepts[i],
          "acceptance_fraction": accepts[i] / n if n else None}
@@ -153,15 +153,18 @@ def run_temperature_remd(_method, inputs, params, folder, gmx, command):
 
 
 def run_mpi_exchange(gmx, command, folder, inputs, params, decks, labels, *, label_name="temperature_K",
-                     extra_outputs=(), extra_args=()):
+                     extra_outputs=(), extra_args=(), runtime_inputs=(), engine_env=None, resume=True,
+                     topologies=None):
     if params["mpi_ranks"] % len(decks):
         raise ValidationError("MPI rank 总数必须是副本数的整数倍。")
     every, steps, stride = (params[key] for key in ("exchange_steps", "steps", "stride"))
     if every >= steps or stride > steps:
         raise ValidationError("交换间隔须小于运行步数，输出间隔不得超过运行步数。")
-    mpi_launcher, topology, ndx, structure = (inputs[key] for key in ("mpi_launcher", "topology", "index", "structure"))
+    mpi_launcher, ndx, structure = (inputs[key] for key in ("mpi_launcher", "index", "structure"))
+    if topologies is None:
+        topologies = [inputs["topology"]] * len(decks)
     tprs, checkpoints, outputs, directories, native_outputs = [], [], {}, [], []
-    for slot, settings in enumerate(decks):
+    for slot, (settings, topology) in enumerate(zip(decks, topologies, strict=True)):
         directory = folder / f"replica-{slot:03d}"
         directory.mkdir(exist_ok=True)
         directories.append(directory.name)
@@ -183,15 +186,16 @@ def run_mpi_exchange(gmx, command, folder, inputs, params, decks, labels, *, lab
             native_outputs.append(file)
             if role == "checkpoint":
                 checkpoints.append(file)
-    if any(path.is_file() for path in checkpoints) and not all(path.is_file() for path in checkpoints):
+    if resume and any(path.is_file() for path in checkpoints) and not all(path.is_file() for path in checkpoints):
         raise ValidationError("仅部分副本存在检查点，无法安全续算。请使用新的输出目录启动此任务。")
     command([str(mpi_launcher), "-np", str(params["mpi_ranks"]), gmx, "mdrun",
              "-multidir", *directories, "-s", "rex.tpr", "-deffnm", "rex",
              "-replex", str(every), "-nex", "0", "-reseed", str(params["seed"]),
              "-ntomp", str(params["threads"]), "-nb", "gpu" if params["gpu"] else "cpu",
-             "-pme", "cpu", "-bonded", "cpu", "-update", "cpu", "-cpi", "rex.cpt",
+             "-pme", "cpu", "-bonded", "cpu", "-update", "cpu", *(["-cpi", "rex.cpt"] if resume else []),
              "-cpt", str(params["checkpoint_minutes"]), *extra_args],
-            cwd=folder, required_inputs=[mpi_launcher, *tprs], expected_outputs=native_outputs,
+            cwd=folder, required_inputs=[mpi_launcher, *tprs, *runtime_inputs], expected_outputs=native_outputs,
+            **({"env": engine_env} if engine_env else {}),
             checkpoint_paths=checkpoints)
     history = folder / "exchange-history.csv"
     outputs["exchange_history"] = history

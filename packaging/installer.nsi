@@ -10,7 +10,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-!define APP_VERSION "0.6.43"
+!define APP_VERSION "0.6.44"
 !endif
 !define APP_NAME "AutoGMX"
 !define APP_PUBLISHER "AutoGMX Project"

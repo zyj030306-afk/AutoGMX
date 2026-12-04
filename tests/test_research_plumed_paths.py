@@ -51,6 +51,93 @@ def _write_reference(path):
             handle.write("END\n")
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("method", ["bias_exchange_metad", "parallel_tempering_metad"])
+def test_native_bias_aware_metad_replica_exchange(tmp_path, method):
+    gmx = os.environ.get("AUTOGMX_TEST_GREX_GMX")
+    launcher = os.environ.get("AUTOGMX_TEST_GREX_MPI")
+    kernel = os.environ.get("AUTOGMX_TEST_GREX_KERNEL")
+    plumed = os.environ.get("AUTOGMX_TEST_GREX_PLUMED")
+    if not all((gmx, launcher, kernel, plumed)):
+        pytest.skip("Requires PLUMED-patched external-MPI GROMACS and PLUMED CLI")
+    inputs = {**_make_structure(tmp_path), "mpi_launcher": launcher, "plumed_kernel": kernel}
+    mdp = Path(inputs["mdp"])
+    mdp.write_text(mdp.read_text().replace("integrator = sd", "integrator = md\ntcoupl = v-rescale"), encoding="ascii")
+    bias_exchange = method == "bias_exchange_metad"
+    cvs = [{"kind": "distance", "atoms": [1, 4], "sigma": 0.05}]
+    if bias_exchange:
+        cvs.append({"kind": "distance", "atoms": [1, 2], "sigma": 0.06})
+    task = {"id": "run", "method": method, "inputs": inputs, "parameters": {
+        "steps": 400, "stride": 10, "colvar_stride": 10, "exchange_steps": 20,
+        "mpi_ranks": 2 if bias_exchange else 3, "pace": 10, "height_kj_mol": 0.05, "bias_factor": 8, "cvs": cvs,
+        **({"temperature_K": 300} if bias_exchange else {"temperatures_K": [300, 305, 310]}),
+    }}
+    fes = {"id": "fes", "method": "exchange_metad_fes", "inputs": {"sampling": {"task": "run"}, "plumed": plumed},
+           "parameters": {"slot": 1, "bins": 20}}
+    demux = {"id": "demux", "method": "exchange_demux", "inputs": {
+        "bias_metad" if bias_exchange else "pt_metad": {"task": "run"},
+    }}
+    plan = compile_plan({"schema_version": 1, "tasks": [task, fes, demux]}, tmp_path)
+    root = tmp_path / "run-exchange"
+    result = run_plan(plan, ["run"], root, gmx=gmx, emit=lambda _: None)
+    bundle, files = read_bundle(result["run"], DataType.METAD_EXCHANGE_RUN)
+    info = bundle["metadata"]
+    assert all(pair["accepted"] > 0 for pair in info["adjacent_exchange"])
+    assert all(row["nonzero_bias_terms"] > 0 for row in info["grex_bias_evidence"])
+    assert all(files[f"replica-{i:03d}/hills"].stat().st_size > 0 for i in range(task["parameters"]["mpi_ranks"]))
+    result = run_plan(plan, ["fes", "demux"], root, gmx="", emit=lambda _: None)
+    out, artifacts = read_bundle(result["fes"], DataType.FES)
+    assert out["metadata"]["grid_rows"] >= 20
+    assert artifacts["fes"].stat().st_size > 0
+    read_bundle(result["demux"], DataType.WALKER_TRAJECTORIES)
+
+
+@pytest.mark.integration
+def test_native_path_umbrella_and_independent_mbar(tmp_path):
+    gmx = os.environ.get("AUTOGMX_TEST_PLUMED_GMX")
+    kernel = os.environ.get("AUTOGMX_TEST_PLUMED_KERNEL")
+    if not all((gmx, kernel)):
+        pytest.skip("Requires GROMACS with a loadable PLUMED kernel")
+    reference = tmp_path / "path.pdb"
+    _write_reference(reference)
+    inputs = {**_make_structure(tmp_path), "plumed_kernel": kernel, "references": str(reference)}
+    plan = compile_plan({"schema_version": 1, "tasks": [
+        {"id": "windows", "method": "path_umbrella", "inputs": inputs, "parameters": {
+            "steps": 400, "stride": 20, "colvar_stride": 10, "temperature_K": 300,
+            "frames_reviewed": True, "smoothing_nm_minus2": 100, "centers_s": [1.4, 1.7, 2.0],
+            "force_constant": 5.0,
+        }},
+        {"id": "mbar", "method": "path_umbrella_mbar", "inputs": {"sampling": {"task": "windows"}},
+         "parameters": {"begin_ps": .1, "bins": 4, "equilibrium_ensemble_reviewed": True}},
+        {"id": "plot", "method": "pmf_plot", "inputs": {"pmf": {"task": "mbar"}}},
+    ]}, tmp_path)
+    root = tmp_path / "path-umbrella"
+    result = run_plan(plan, ["windows"], root, gmx=gmx, emit=lambda _: None)
+    bundle, _ = read_bundle(result["windows"], DataType.PATH_WINDOWS)
+    assert [row["frames"] for row in bundle["metadata"]["windows"]] == [41] * 3
+    result = run_plan(plan, ["mbar", "plot"], root, gmx="", emit=lambda _: None)
+    info, files = read_bundle(result["mbar"], DataType.PMF)
+    assert info["metadata"]["units"]["coordinate"] == "dimensionless"
+    assert files["csv"].read_text().startswith("path_progress_s,pmf_kj_mol\n")
+    _, plots = read_bundle(result["plot"], DataType.REPORT)
+    assert "Path progress s" in plots["svg"].read_text(encoding="utf-8")
+
+
+def test_interpolate_path_produces_mapped_equally_spaced_milestones(tmp_path):
+    structure = _make_structure(tmp_path)
+    inputs = {key: value for key, value in structure.items() if key != "mdp"}
+    plan = compile_plan({"schema_version": 1, "tasks": [{"id": "nodes", "method": "interpolate_path",
+        "inputs": {**inputs, "target": str(tmp_path / "target.gro")}, "parameters": {
+            "align_group": "Fit", "measure_group": "Measure", "milestones": 4, "frames_reviewed": True,
+        }}]}, tmp_path)
+    result = run_plan(plan, ["nodes"], tmp_path / "interpolated", gmx="", emit=lambda _: None)
+    info, files = read_bundle(result["nodes"], DataType.PATH_REFERENCE)
+    frames, weights = read_path_frames(files["path_reference"], 4)
+    assert info["metadata"]["milestones"] == 4
+    assert weights[-1] == (4, 0, 1)
+    assert [rows[3][3][0] for rows in frames] == pytest.approx([10, 10.2, 10.4, 10.6])
+
+
 def test_path_metad_builder_binds_mapping_and_plumed_physical_units(tmp_path):
     inputs = {key:Path(val) for key,val in _make_structure(tmp_path).items()}
     references = tmp_path/"three.pdb"

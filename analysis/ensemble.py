@@ -1451,6 +1451,8 @@ def aggregate_endpoint_free_energy(
     summaries: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Keep endpoint calculations replica-level and expose their exact files."""
+    from .free_energy import read_endpoint_summary
+
     records: list[dict[str, Any]] = []
     for replica, summary in enumerate(summaries, 1):
         endpoint = summary.get("endpoint_free_energy")
@@ -1462,18 +1464,7 @@ def aggregate_endpoint_free_energy(
             path = Path(raw)
             if not path.is_file() or path.suffix.lower() not in {".dat", ".csv"}:
                 continue
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not re.search(r"\bDELTA\s+TOTAL\b", line, re.IGNORECASE):
-                    continue
-                tail = re.split(
-                    r"\bDELTA\s+TOTAL\b", line, maxsplit=1, flags=re.IGNORECASE,
-                )[-1]
-                numbers = re.findall(
-                    r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?", tail,
-                )
-                if numbers:
-                    delta_total = float(numbers[0])
-                    break
+            delta_total = read_endpoint_summary(path, str(endpoint.get("method") or "")).get("delta_total_kcal_mol")
             if delta_total is not None:
                 break
         records.append({

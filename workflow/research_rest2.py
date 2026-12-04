@@ -1,11 +1,14 @@
-"""Two exact REST2 Hamiltonians using GROMACS A/B endpoint exchange."""
+"""REST2 Hamiltonian scaling for A/B or native per-topology replica exchange."""
 
 import math
+from pathlib import Path
+from random import Random
 
 from .errors import ValidationError
 from .research_fep import export_observations, lambda_decks, prepare_fep
 from .research_hybrid_topology import _atom_types, _one_block, _read_blocks
-from .research_pulling import read_mdp
+from .research_metad_exchange import check_bias_terms, check_grex_backend
+from .research_pulling import read_mdp, validate_dynamics_mdp
 from .research_remd import probe_mpi, run_mpi_exchange
 from .system_builder import read_index_atom_groups
 
@@ -34,13 +37,13 @@ def _scaled_bonded(rows, section, scale):
         yield (*row, *(f"{values[i] * scale:.16g}" if i in factors else token for i, token in enumerate(original)))
 
 
-def build_rest2(top, index, group, scale, output):
+def build_rest2(top, index, group, scale, output, *, single_state=False):
     blocks = _read_blocks(top)
     defaults = _one_block(blocks, "defaults")
     if (len(defaults) != 1 or defaults[0][:2] != ("1", "2")
             or any(section in {"nonbond_params", "intermolecular_interactions", "implicit_genborn_params"}
                    for section, _ in blocks)):
-        raise ValidationError("两副本 REST2 当前要求 LJ 12–6 Lorentz–Berthelot 混合规则，无自定义跨类型或跨分子拓扑项。")
+        raise ValidationError("REST2 当前要求 LJ 12–6 Lorentz–Berthelot 混合规则，无自定义跨类型或跨分子拓扑项。")
     composition = _one_block(blocks, "molecules")
     sections = {}
     active = None
@@ -106,13 +109,19 @@ def build_rest2(top, index, group, scale, output):
                 raise ValidationError("REST2 缩放类型名与输入 TOP 冲突。")
             scaled_types[hot_name] = (hot_name, *atype[1:-1], f"{epsilon * scale:.16g}")
             charges.append(charge * numerator)
-            new.append((*atom, hot_name, f"{charge * math.sqrt(scale):.16g}", atom[7]))
+            scaled = (hot_name, f"{charge * math.sqrt(scale):.16g}", atom[7])
+            new.append((atom[0], hot_name, *atom[2:6], *scaled[1:]) if single_state else (*atom, *scaled))
         rows[:] = new
         for section, rows in sections[name]:
             if section in _BONDED_FORMS:
-                rows[:] = list(_scaled_bonded(rows, section, scale))
+                combined = _scaled_bonded(rows, section, scale)
+                arity, forms = _BONDED_FORMS[section]
+                if single_state:
+                    rows[:] = [row[:arity+1] + row[-forms[int(row[arity])][0]:] for row in combined]
+                else:
+                    rows[:] = list(combined)
     if abs(math.fsum(charges)) > 1e-6:
-        raise ValidationError("当前两副本 REST2 需要净中性的热区。")
+        raise ValidationError("当前 REST2 需要净中性的热区。")
     _one_block(blocks, "atomtypes").extend(scaled_types.values())
     with output.open("w", encoding="utf-8") as handle:
         for section, rows in blocks:
@@ -123,7 +132,6 @@ def build_rest2(top, index, group, scale, output):
 
 
 def run_rest2(_method, inputs, params, folder, gmx, command):
-    probe_mpi(gmx, inputs["mpi_launcher"], command)
     mdp = read_mdp(inputs["mdp"])
     if (any(mdp.get(key, "cut-off").casefold() != "cut-off" for key in ("coulombtype", "vdwtype"))
             or mdp.get("dispcorr", "no").casefold() != "no"
@@ -132,7 +140,10 @@ def run_rest2(_method, inputs, params, folder, gmx, command):
             or mdp.get("vdw-modifier", "potential-shift-verlet").casefold() not in {"none", "potential-shift-verlet", "potential-shift"}
             or any(mdp.get(key, "").strip() for key in ("define", "energygrp-excl", "energygrp-table", "couple-moltype"))
             or any(value.strip() and key.startswith("electric-field-") for key, value in mdp.items())):
-        raise ValidationError("两副本 REST2 当前使用直接截断的库仑/LJ，关闭色散修正和自动键约束，且使用无宏的展开拓扑。")
+        raise ValidationError("REST2 当前使用直接截断的库仑/LJ，关闭色散修正和自动键约束，且使用无宏的展开拓扑。")
+    if params.get("scales"):
+        return _run_rest2_ladder(inputs, params, folder, gmx, command)
+    probe_mpi(gmx, inputs["mpi_launcher"], command)
     top = folder / "rest2.top"
     scale = params["scale"]
     warm, total = build_rest2(inputs["topology"], inputs["index"], params["hot_group"], scale, top)
@@ -151,3 +162,48 @@ def run_rest2(_method, inputs, params, folder, gmx, command):
                    "hot_effective_temperature_K": params["temperature_K"] / scale, "time_step_ps": dt,
                    "hot_atoms": warm, "environment_atoms": total - warm, "target_trajectory": "replica-000/trajectory",
                    "time_semantics": "exchange_discontinuous_rest2_slot"}
+
+
+def _run_rest2_ladder(inputs, params, folder, gmx, command):
+    scales = params["scales"]
+    if (not 2 <= len(scales) <= 8 or scales[0] != 1.0
+            or any(type(scale) not in (int, float) or not 0.01 <= scale <= 1 for scale in scales)
+            or any(left - right < 1e-4 for left, right in zip(scales, scales[1:]))):
+        raise ValidationError("REST2 需要 2–8 个从 1.0 严格递减的缩放值，最小 0.01，相邻值至少相差 0.0001。")
+    base, dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"])
+    temp = params["temperature_K"]
+    groups = base.get("tc-grps", "System").split()
+    if (base["integrator"].casefold() != "md" or base.get("pcoupl", "no").casefold() != "no"
+            or base.get("tcoupl", "").casefold() not in {"v-rescale", "nose-hoover"} or not groups
+            or set(base.get("annealing", "no").casefold().split()) != {"no"}):
+        raise ValidationError("多哈密顿量 REST2 需要 md 积分器与恒温定容的基础 MDP。")
+    env = check_grex_backend(gmx, inputs, command, hamiltonian=True)
+    native_inputs = [Path(env["PLUMED_KERNEL"])] if env.get("PLUMED_KERNEL") else []
+    seeds = Random(params["seed"]).sample(range(1, 2**31), len(scales))
+    stride = params["stride"]
+    decks, topologies, artifacts = [], [], {}
+    for slot, (scale, seed) in enumerate(zip(scales, seeds)):
+        directory = folder / f"replica-{slot:03d}"
+        directory.mkdir()
+        top = directory / "rest2.top"
+        warm, total = build_rest2(inputs["topology"], inputs["index"], params["hot_group"], scale, top, single_state=True)
+        plumed = directory / "plumed.dat"
+        plumed.write_text("# No external bias. GREX exchanges the scaled physical Hamiltonians.\n", encoding="ascii")
+        topologies.append(top)
+        native_inputs.append(plumed)
+        artifacts.update({f"{directory.name}/topology": top, f"{directory.name}/plumed_input": plumed})
+        decks.append({**base, "nsteps": params["steps"], "init-step": 0, "tinit": 0,
+                      "continuation": "no", "gen-vel": "yes", "gen-temp": temp, "gen-seed": seed,
+                      "ref-t": " ".join([str(temp)] * len(groups)), "nstenergy": stride,
+                      "nstcalcenergy": math.gcd(stride, params["exchange_steps"]),
+                      "nstxout-compressed": stride, "compressed-x-grps": ""})
+    outputs, diagnostics = run_mpi_exchange(
+        gmx, command, folder, inputs, params, decks, scales, topologies=topologies, label_name="rest2_scale",
+        extra_args=("-plumed", "plumed.dat", "-hrex"), runtime_inputs=native_inputs, engine_env=env, resume=False,
+    )
+    terms = [check_bias_terms(outputs[f"replica-{slot:03d}/log"], slot, len(scales), params["exchange_steps"])
+             for slot in range(len(scales))]
+    return {**outputs, **artifacts}, {**diagnostics, "scales": scales, "temperature_K": temp,
+        "hot_effective_temperatures_K": [temp / scale for scale in scales], "time_step_ps": dt,
+        "hot_atoms": warm, "environment_atoms": total - warm, "target_trajectory": "replica-000/trajectory",
+        "grex_cross_hamiltonian_counts": [count for _, count in terms], "time_semantics": "exchange_discontinuous_rest2_slot"}

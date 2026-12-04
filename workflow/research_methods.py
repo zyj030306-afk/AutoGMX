@@ -42,6 +42,7 @@ class DataType(str, Enum):
     TRAJECTORY = "md_trajectory"
     DESCRIPTIVE = "descriptive_trajectory_metric"
     ENDPOINT = "endpoint_free_energy_estimate"
+    BORESCH_TOPOLOGY = "boresch_restraint_topologies"
     EXECUTABLE = "local_executable"
     REPLICA_EXCHANGE = "temperature_replica_exchange"
     REST2_RUN = "rest2_two_state_exchange"
@@ -50,6 +51,7 @@ class DataType(str, Enum):
     WALKER_TRAJECTORIES = "replica_exchange_walker_trajectories"
     EXCHANGE_ENERGY = "replica_exchange_energy_overlap"
     BIASED = "plumed_biased_sampling"
+    METAD_EXCHANGE_RUN = "plumed_metadynamics_replica_exchange"
     INFREQUENT_RUN = "infrequent_metadynamics_first_passages"
     INFREQUENT_STATS = "infrequent_metadynamics_statistics"
     BPMD_RUN = "binding_pose_metadynamics_replicates"
@@ -58,6 +60,7 @@ class DataType(str, Enum):
     FUNNEL_BINDING = "funnel_standard_binding_estimate"
     TARGET = "target_conformation"
     PATH_REFERENCE = "mapped_path_reference"
+    PATH_WINDOWS = "equilibrium_path_umbrella_windows"
     POTENTIAL_PATH = "minimum_potential_energy_path"
     FES = "metadynamics_fes"
     FES_FIGURE = "fes_visualization"
@@ -228,6 +231,14 @@ _ENDPOINT_PARAMETERS = {
 _PLUMED_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
                   "plumed_kernel": Input("PLUMED 内核动态库（可选）", DataType.EXECUTABLE,
                                          (".so", ".dylib", ".dll"), required=False)}
+_PATH_CV_INPUTS = {
+    **_PLUMED_INPUTS, "path": Input("已登记的路径参考清单", DataType.PATH_REFERENCE, (".json",), required=False),
+    "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False),
+}
+_PATH_CV_PARAMETERS = {
+    "frames_reviewed": Parameter("参考帧的原子映射和周期镜像已核对", bool, default=False),
+    "smoothing_nm_minus2": Parameter("平方 RMSD 路径平滑参数", float, "nm⁻²", minimum=1e-9, native="PATHMSD LAMBDA"),
+}
 _COLVAR_STRIDE = Parameter("COLVAR 输出间隔", int, "step", default=10, minimum=1, maximum=2**31-1,
                            native="PRINT STRIDE")
 _METAD_PARAMETERS = {
@@ -244,6 +255,8 @@ _METAD_PARAMETERS = {
 _TEMPERATURE = Parameter("采样温度", float, "K", minimum=1, maximum=5000)
 _BIAS_FACTOR = Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR")
 _REPLICATES = Parameter("独立重复次数", int, default=10, minimum=2, maximum=128)
+_METAD_EXCHANGE_INPUTS = {**_PLUMED_INPUTS, "mpi_launcher": _MPI_INPUTS["mpi_launcher"]}
+_METAD_EXCHANGE_PARAMETERS = {**_METAD_PARAMETERS, **_MPI_PARAMETERS, "bias_factor": _BIAS_FACTOR, "seed": _SEED}
 _STRIDE = Parameter("抽帧间隔", int, "frame", default=1, minimum=1, maximum=10**8,
                     hint="可依据自相关时间增大抽帧间隔。")
 _OVERLAP = Parameter("最小双向状态重叠", float, default=0.01, minimum=1e-9, maximum=0.5)
@@ -261,6 +274,13 @@ _FEP_PARAMETERS = {
 _ALCHEMICAL_INPUTS = {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE,
                       "topology": Input("预处理 TOP 文件", DataType.TOPOLOGY, (".top",), required=False),
                       "hybrid": Input("已登记的自动 A/B 拓扑", DataType.ALCHEMICAL_TOPOLOGY, (".json",), required=False)}
+_BORESCH_INPUT = Input("已登记的 Boresch 约束拓扑", DataType.BORESCH_TOPOLOGY, (".json",), required=False)
+_BORESCH_CONSTANTS = {
+    "k_distance": Parameter("距离力常数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-8, maximum=1e9),
+    **{f"k_{kind}_{i}": Parameter(f"{'夹角' if kind == 'angle' else '扭角'} {i} 力常数",
+                                  float, "kJ mol⁻¹ rad⁻²", minimum=1e-8, maximum=1e9)
+       for kind, count in (("angle", 2), ("torsion", 3)) for i in range(1, count + 1)},
+}
 _LEG_IDENTITY = {
     "leg_role": Parameter("结合循环分支方向", str, default="unassigned",
                           choices=("unassigned", "rbfe_complex_a_to_b", "rbfe_solution_a_to_b",
@@ -310,6 +330,8 @@ EXCHANGE_SOURCES = {
     "hamiltonian": (DataType.LAMBDA_SAMPLING, "h_remd", "H-REMD"),
     "umbrella": (DataType.REUS_RUN, "reus", "REUS"),
     "rest2": (DataType.REST2_RUN, "rest2", "REST2"),
+    "bias_metad": (DataType.METAD_EXCHANGE_RUN, "bias_exchange_metad", "Bias Exchange MetaD"),
+    "pt_metad": (DataType.METAD_EXCHANGE_RUN, "parallel_tempering_metad", "Parallel Tempering MetaD"),
 }
 _EXCHANGE_INPUTS = {key: Input(f"已有 {label} 结果", kind, (".json",), required=False)
                     for key, (kind, _, label) in EXCHANGE_SOURCES.items()}
@@ -366,12 +388,12 @@ METHODS = MappingProxyType({method.id: method for method in (
             "mass_weighted": Parameter("质量加权协方差", bool, default=False, native="covar -mwa")},
            DataType.DESCRIPTIVE, (Category.STATISTICS,), validation_status="existing_backend"),
     Method("mmpbsa", "MM/PBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
-           ("trjconv",), _ENDPOINT_INPUTS, _ENDPOINT_PARAMETERS, DataType.ENDPOINT, endpoint=True, validation_status="requires_mmpbsa"),
+           ("trjconv",), _ENDPOINT_INPUTS, _ENDPOINT_PARAMETERS, DataType.ENDPOINT, endpoint=True, validation_status="mmpbsa_smoke"),
     Method("mmgbsa", "MM/GBSA", Category.FREE_ENERGY, Execution.ESTIMATION, "gmx_MMPBSA",
            ("trjconv",), _ENDPOINT_INPUTS,
            {**_ENDPOINT_PARAMETERS,
             "gb_model": Parameter("GB 模型编号", str, default="5", choices=("1", "2", "5", "7", "8"),
-                                  native="igb")}, DataType.ENDPOINT, endpoint=True, validation_status="requires_mmpbsa"),
+                                  native="igb")}, DataType.ENDPOINT, endpoint=True, validation_status="mmpbsa_smoke"),
     Method("metad", "标准元动力学 · MetaD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / PLUMED", ("grompp", "mdrun"), _PLUMED_INPUTS, _METAD_PARAMETERS,
            DataType.BIASED, validation_status="plumed_smoke"),
@@ -398,6 +420,16 @@ METHODS = MappingProxyType({method.id: method for method in (
             "source_bounds": Parameter("起始盆地 CV 区间", list, hint='按 CV 顺序，例如 [[0.35,0.45]]。'),
             "target_bounds": Parameter("目标盆地 CV 区间", list, hint='按 CV 顺序，例如 [[0.6,1.5]]。')},
            DataType.INFREQUENT_RUN, validation_status="plumed_smoke"),
+    Method("bias_exchange_metad", "偏置交换元动力学 · Bias Exchange MetaD", Category.SIMULATION, Execution.SAMPLING,
+           "PLUMED GREX / GROMACS MPI", ("grompp", "mdrun"), _METAD_EXCHANGE_INPUTS,
+           {**_METAD_EXCHANGE_PARAMETERS, "temperature_K": _TEMPERATURE,
+            "cvs": Parameter("每个副本各偏置一个 CV", list, hint="支持 2–8 个不同的 CV，每行含类型、选区和 σ。")},
+           DataType.METAD_EXCHANGE_RUN, validation_status="plumed_smoke"),
+    Method("parallel_tempering_metad", "平行回火元动力学 · Parallel Tempering MetaD", Category.SIMULATION,
+           Execution.SAMPLING, "PLUMED GREX / GROMACS MPI", ("grompp", "mdrun"), _METAD_EXCHANGE_INPUTS,
+           {**_METAD_EXCHANGE_PARAMETERS, "temperatures_K": Parameter("各副本的升序温度", list, "K",
+                                                                    hint="支持 2–8 个温度。")},
+           DataType.METAD_EXCHANGE_RUN, validation_status="plumed_smoke"),
     Method("infrequent_statistics", "首次到达时间统计 · Infrequent MetaD Statistics", Category.STATISTICS,
            Execution.KINETICS, "SciPy", (),
            {"sampling": Input("低频元动力学结果清单", DataType.INFREQUENT_RUN, (".json",))},
@@ -474,6 +506,13 @@ METHODS = MappingProxyType({method.id: method for method in (
             "plumed": Input("本机 PLUMED 命令行程序", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
            {"bins": Parameter("每个方向的网格分箱数", int, default=100, minimum=2, maximum=500)},
            DataType.FES, validation_status="plumed_smoke"),
+    Method("exchange_metad_fes", "交换 MetaD 单槽自由能 · Slot FES", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "PLUMED sum_hills", (),
+           {"sampling": Input("已完成的 MetaD 交换结果", DataType.METAD_EXCHANGE_RUN, (".json",)),
+            "plumed": Input("本机 PLUMED 命令行程序", DataType.EXECUTABLE, _LOCAL_EXECUTABLES)},
+           {"slot": Parameter("待分析的副本槽（从 0 开始）", int, default=0, minimum=0, maximum=7),
+            "bins": Parameter("每个方向的网格分箱数", int, default=100, minimum=2, maximum=500)},
+           DataType.FES, validation_status="plumed_smoke"),
     Method("fes_plot", "自由能景观图表 · FES Plot", Category.REPORT, Execution.VISUALIZATION,
            "Matplotlib", (), {"fes": Input("已登记的 FES 网格", DataType.FES, (".json",))},
            {"title": Parameter("图题", str, default="Relative free-energy landscape"),
@@ -498,6 +537,12 @@ METHODS = MappingProxyType({method.id: method for method in (
            {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
             "frames_reviewed": Parameter("已核对轨迹时间范围和原子映射", bool, default=False)},
            DataType.PATH_REFERENCE, validation_status="plumed_smoke"),
+    Method("interpolate_path", "构象路径插值 · Path Reference", Category.PATH, Execution.TRAJECTORY,
+           "NumPy / PLUMED PATHMSD PDB", (), {key: value for key, value in _POTENTIAL_PATH_INPUTS.items() if key != "mdp"},
+           {"align_group": Parameter("构象对齐 NDX 组", str), "measure_group": Parameter("进度测量 NDX 组", str),
+            "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
+            "frames_reviewed": Parameter("已核对各构象的原子映射及周期镜像", bool, default=False)},
+           DataType.PATH_REFERENCE),
     Method("neb", "弹性带势能路径 · Nudged Elastic Band", Category.PATH, Execution.TRAJECTORY,
            "GROMACS rerun / NumPy", ("grompp", "mdrun", "energy", "traj"), _POTENTIAL_PATH_INPUTS,
            {**_POTENTIAL_PATH_PARAMETERS,
@@ -509,21 +554,29 @@ METHODS = MappingProxyType({method.id: method for method in (
            _POTENTIAL_PATH_PARAMETERS,
            DataType.POTENTIAL_PATH, validation_status="native_smoke"),
     Method("path_metad", "路径良调元动力学 · Path MetaD", Category.PATH, Execution.SAMPLING,
-           "GROMACS / PLUMED", ("grompp", "mdrun"),
-           {**_PLUMED_INPUTS, "path": Input("已登记的 TMD 路径清单", DataType.PATH_REFERENCE, (".json",), required=False),
-            "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False)},
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PATH_CV_INPUTS,
            {**_DYNAMICS, "colvar_stride": _COLVAR_STRIDE,
             "temperature_K": _TEMPERATURE,
             "height_kj_mol": _METAD_PARAMETERS["height_kj_mol"], "pace": _METAD_PARAMETERS["pace"],
             "bias_factor": Parameter("偏置因子", float, minimum=1.00001, native="METAD BIASFACTOR"),
-            "frames_reviewed": Parameter("参考帧的原子映射和周期镜像已核对", bool, default=False),
-            "smoothing_nm_minus2": Parameter("平方 RMSD 路径平滑参数", float, "nm⁻²", minimum=1e-9,
-                                             native="PATHMSD LAMBDA"),
+            **_PATH_CV_PARAMETERS,
             "sigma_s": Parameter("路径进度 Gaussian 宽度", float, minimum=1e-9, native="METAD SIGMA"),
             "bias_path_deviation": Parameter("同时偏置路径偏离量", bool, default=False),
             "sigma_z_nm2": Parameter("路径偏离 Gaussian 宽度", float, "nm²", default=0.02, minimum=1e-9,
                                     native="METAD SIGMA")},
            DataType.BIASED, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("path_umbrella", "路径伞形采样 · Path Umbrella", Category.PATH, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun"), _PATH_CV_INPUTS,
+           {**_DYNAMICS, **_PATH_CV_PARAMETERS, "colvar_stride": _COLVAR_STRIDE, "temperature_K": _TEMPERATURE,
+            "seed": _SEED, "centers_s": Parameter("升序路径窗口中心 s", list, native="RESTRAINT AT"),
+            "force_constant": Parameter("路径进度力常数", float, "kJ/mol", minimum=1e-9, native="RESTRAINT KAPPA")},
+           DataType.PATH_WINDOWS, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("path_umbrella_mbar", "路径进度自由能 · Path Umbrella MBAR", Category.FREE_ENERGY, Execution.ESTIMATION,
+           "SciPy", (), {"sampling": Input("路径伞形窗口结果", DataType.PATH_WINDOWS, (".json",))},
+           {**_ANALYSIS_TIME, "min_overlap": _OVERLAP, "stride_frames": _STRIDE,
+            "equilibrium_ensemble_reviewed": Parameter("窗口已平衡且已核对采样覆盖", bool, default=False),
+            "bins": Parameter("直方图分箱", int, default=30, minimum=2, maximum=10000)},
+           DataType.PMF, validation_status="plumed_smoke"),
     Method("t_remd", "温度副本交换 · T-REMD", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / external MPI", ("grompp", "mdrun"),
            _MPI_INPUTS,
@@ -540,11 +593,14 @@ METHODS = MappingProxyType({method.id: method for method in (
            {**_FEP_PARAMETERS, **_MPI_PARAMETERS,
             "target_state": Parameter("目标分析 λ 槽（起始编号 0）", int, default=0, minimum=0, maximum=63)},
            DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True, validation_status="mpi_smoke"),
-    Method("rest2", "两副本溶质回火 · REST2", Category.SIMULATION, Execution.SAMPLING,
-           "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
+    Method("rest2", "溶质回火副本交换 · REST2", Category.SIMULATION, Execution.SAMPLING,
+           "GROMACS MPI / PLUMED HREX", ("grompp", "mdrun"),
+           {**_MPI_INPUTS, "plumed_kernel": _PLUMED_INPUTS["plumed_kernel"]},
            {**_DYNAMICS, **_MPI_PARAMETERS, "seed": _SEED, "temperature_K": _TEMPERATURE,
             "hot_group": Parameter("回火的完整分子 NDX 组", str),
-            "scale": Parameter("回火副本的哈密顿量缩放因子", float, default=.8, minimum=.01, maximum=.9999)},
+            "scale": Parameter("双副本模式的回火缩放因子", float, default=.8, minimum=.01, maximum=.9999),
+            "scales": Parameter("HREX 多副本缩放梯度", list, default=[],
+                                hint="留空使用 GROMACS 双副本模式。多副本需 PLUMED 补丁，例如 [1, 0.85, 0.7]。")},
            DataType.REST2_RUN, checkpoint_resume=True, validation_status="mpi_smoke"),
     Method("reus", "距离窗口副本交换 · REUS", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS / external MPI", ("grompp", "mdrun"), _MPI_INPUTS,
@@ -613,13 +669,21 @@ METHODS = MappingProxyType({method.id: method for method in (
            {"molecule_a": Parameter("A 的配体 moleculetype", str), "molecule_b": Parameter("B 的配体 moleculetype", str),
             "allow_charge_change": Parameter("净电荷变化已核对修正方案", bool, default=False)},
            DataType.ALCHEMICAL_TOPOLOGY, validation_status="native_smoke"),
+    Method("boresch_topology", "Boresch 约束拓扑 · ABFE Restraints", Category.PREPARATION, Execution.TRAJECTORY,
+           "GROMACS TOP / NumPy", (), {"topology": _PULL_INPUTS["topology"], "structure": _POTENTIAL_PATH_INPUTS["structure"]},
+           {"ligand_molecule": Parameter("配体 moleculetype", str),
+            "receptor_atoms": Parameter("三个有序受体锚点 [p1, p2, p3]", list),
+            "ligand_atoms": Parameter("三个有序配体锚点 [l1, l2, l3]", list),
+            "anchors_reviewed": Parameter("已核对锚点映射、周期像和稳定性", bool, default=False), **_BORESCH_CONSTANTS},
+           DataType.BORESCH_TOPOLOGY, validation_status="native_smoke"),
     Method("fep_sampling", "炼金 λ 采样 · FEP", Category.SIMULATION, Execution.SAMPLING,
-           "GROMACS", ("grompp", "mdrun"), _ALCHEMICAL_INPUTS,
+           "GROMACS", ("grompp", "mdrun"), {**_ALCHEMICAL_INPUTS, "boresch": _BORESCH_INPUT},
            _FEP_PARAMETERS,
            DataType.LAMBDA_SAMPLING, (Category.FREE_ENERGY,), checkpoint_resume=True,
            validation_status="native_smoke"),
     Method("abfe_decouple", "配体自动去耦合采样 · ABFE Decoupling", Category.SIMULATION, Execution.SAMPLING,
-           "GROMACS couple-moltype", ("grompp", "mdrun"), {**_PULL_INPUTS, "structure": _COORDINATE_STRUCTURE},
+           "GROMACS couple-moltype", ("grompp", "mdrun"),
+           {key: value for key, value in {**_ALCHEMICAL_INPUTS, "boresch": _BORESCH_INPUT}.items() if key != "hybrid"},
            {**_FEP_PARAMETERS, "decouple_molecule": Parameter("唯一待去耦合的配体 moleculetype", str, native="couple-moltype"),
             "sc_alpha": Parameter("VdW 软核 α", float, default=.5, minimum=1e-9, maximum=100, native="sc-alpha"),
             "allow_charge_change": Parameter("有净电荷变化时已核对修正方案", bool, default=False)},
@@ -649,10 +713,7 @@ METHODS = MappingProxyType({method.id: method for method in (
             "distance_nm": Parameter("Boresch 距离中心", float, "nm", minimum=1e-6, maximum=100),
             "angle_1_deg": Parameter("Boresch 夹角 1 中心", float, "deg", minimum=0.001, maximum=179.999),
             "angle_2_deg": Parameter("Boresch 夹角 2 中心", float, "deg", minimum=0.001, maximum=179.999),
-            "k_distance": Parameter("距离力常数", float, "kJ mol⁻¹ nm⁻²", minimum=1e-8, maximum=1e9),
-            **{f"k_{kind}_{i}": Parameter(f"{'夹角' if kind == 'angle' else '扭角'} {i} 力常数",
-                                         float, "kJ mol⁻¹ rad⁻²", minimum=1e-8, maximum=1e9)
-               for kind, count in (("angle", 2), ("torsion", 3)) for i in range(1, count + 1)}},
+            **_BORESCH_CONSTANTS},
            DataType.BINDING_ESTIMATE, validation_status="analytical_reference"),
     Method("rbfe_closure", "相对结合自由能闭合检验 · Cycle Closure", Category.FREE_ENERGY,
            Execution.ESTIMATION, "Python", (),

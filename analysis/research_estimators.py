@@ -175,7 +175,7 @@ def run_pmf_plot(_method, inputs, params, folder: Path, _gmx, _command):
     bundle, files = read_bundle(inputs["pmf"], DataType.PMF)
     metadata = bundle.get("metadata", {})
     estimator = metadata.get("estimator")
-    if estimator not in {"gmx_wham", "umbrella_mbar", "gmx_awh", "reus_mbar"} or metadata.get("quantity") != "relative_pmf":
+    if estimator not in {"gmx_wham", "umbrella_mbar", "gmx_awh", "reus_mbar", "path_umbrella_mbar"} or metadata.get("quantity") != "relative_pmf":
         raise ValidationError("PMF 绘图需要明确的 WHAM、MBAR 或 AWH 重构来源。")
     if not is_color_like(params["color"]):
         raise ValidationError("曲线颜色需要有效的 Matplotlib 颜色值。")
@@ -184,7 +184,8 @@ def run_pmf_plot(_method, inputs, params, folder: Path, _gmx, _command):
     FigureCanvasAgg(figure)
     axis = figure.subplots()
     axis.plot(*zip(*points), color=params["color"])
-    axis.set(xlabel="Distance (nm)", ylabel="Relative PMF (kJ/mol)", title=params["title"])
+    coordinate = "Path progress s (dimensionless)" if estimator == "path_umbrella_mbar" else "Distance (nm)"
+    axis.set(xlabel=coordinate, ylabel="Relative PMF (kJ/mol)", title=params["title"])
     outputs = {ext: folder / f"pmf.{ext}" for ext in ("png", "svg", "pdf")}
     for path in outputs.values():
         figure.savefig(path, dpi=params["dpi"])

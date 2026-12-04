@@ -2,17 +2,17 @@
 
 > 新增完整安装层：系统/硬件/网络检测、私有 Micromamba 环境、自动 GROMACS、WSL2/Docker/源码模式、SHA256 校验、断点续传、离线包、PySide6 安装向导和安装自检；安装后自动创建桌面/开始菜单可点击快捷方式、Windows「添加或删除程序」卸载入口，以及统一错误日志 `<运行环境>/logs/autogmx.log`。第一次使用请看 [全程可视化操作手册](USER_GUIDE.md)；命令行全流程与照抄可跑的实例见 [MD 全流程详细操作手册](MD_WORKFLOW_GUIDE.md)；安装原理和命令行细节见 [INSTALLATION.md](INSTALLATION.md)。
 
-> 当前预览为 **v0.6.43 REST2、炼金拓扑与势能路径**。[下载预览](https://github.com/zyj030306-afk/AutoGMX/releases/tag/v0.6.43) · [发布说明](docs/updates/v0.6.43.md) · [方法与操作](docs/updates/ADVANCED_RESEARCH_IMPLEMENTATION.md)。
+> 当前预览为 **v0.6.44 增强采样与端点自由能**。[下载预览](https://github.com/zyj030306-afk/AutoGMX/releases/tag/v0.6.44) · [发布说明](docs/updates/v0.6.44.md) · [方法与操作](docs/updates/ADVANCED_RESEARCH_IMPLEMENTATION.md)。
 
 ## Release version synchronization
 
 正式发行前先准备匹配的发布记录，再按以下顺序执行：
 
 ```text
-python packaging/versioning.py set 0.6.43
+python packaging/versioning.py set 0.6.44
 python packaging/versioning.py check
-python packaging/build_release_archives.py --source-only --output-dir dist/v0.6.43
-python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.43 --release-version 0.6.43
+python packaging/build_release_archives.py --source-only --output-dir dist/v0.6.44
+python packaging/build_server_release.py --linux-only --output-dir dist/v0.6.44 --release-version 0.6.44
 ```
 
 无参数/普通构建只读并执行一致性检查，不会修改元数据。`versioning.py set X.Y.Z` 与正式构建入口的显式发行标志（例如 `--release-version X.Y.Z`）都是操作员授权的同步路径，并使用同一事务；显式发行标志会在下游构建和工具链检查之前同步元数据。若之后的构建或工具链步骤失败，不会回滚已经成功的元数据同步。正式打包前必须存在匹配版本的发布记录；没有命令会推断或自动递增版本。发行构建发现版本漂移时会 fail closed（停止且不发布不一致产物），历史发布记录保持不可变。

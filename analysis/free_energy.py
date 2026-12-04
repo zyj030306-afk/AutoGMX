@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Mapping
@@ -12,6 +13,35 @@ from config.version_policy import extract_gromacs_version, gromacs_release_year
 from workflow.errors import DependencyError, ValidationError
 from workflow.config import target_ionic_strength_molar
 from workflow.runner import CommandRunner
+
+
+_ENDPOINT_SECTIONS = {"GENERALIZED BORN:": "MMGBSA", "POISSON BOLTZMANN:": "MMPBSA"}
+_DELTA_TOTAL = re.compile(
+    r'^\s*"?(?:DELTA\s+TOTAL|Δ\s*TOTAL)"?(?:\s+|\s*,\s*)'
+    r'([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)(?=\s|,|$)', re.IGNORECASE,
+)
+
+
+def read_endpoint_summary(path: Path, method: str = "") -> dict[str, float | int]:
+    """Read the mean binding estimate, including legacy reports without a method header."""
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    model = ""
+    totals = {}
+    frames = None
+    for line in lines:
+        heading = _ENDPOINT_SECTIONS.get(line.strip().upper())
+        if heading:
+            model = heading
+        if match := re.match(r"\|\s*Calculations performed using (\d+) complex frames?\b", line):
+            frames = int(match[1])
+        if match := _DELTA_TOTAL.match(line):
+            value = float(match[1])
+            if math.isfinite(value):
+                totals.setdefault(model, value)
+    mean = totals.get(method.upper(), totals.get("")) if method else next(iter(totals.values()), None)
+    if mean is None:
+        return {}
+    return {"delta_total_kcal_mol": mean, **({"frames": frames} if frames is not None else {})}
 
 
 def resolve_mmpbsa_binary(config: Mapping[str, Any]) -> str:
@@ -83,11 +113,16 @@ def _reject_unsupported_mmpbsa_gromacs(
         )
 
 
-def write_mmpbsa_input(config: Mapping[str, Any], path: Path) -> None:
+def write_mmpbsa_input(config: Mapping[str, Any], path: Path, *, gmx_dir: Path | None = None) -> None:
     """Write a conservative gmx_MMPBSA input file."""
     fe = config.get("free_energy", {})
     method = str(fe.get("method", "MMGBSA")).upper()
     lines = ["&general", "  sys_name=\"AutoGMX complex\",", "  verbose=1,", "/"]
+    if gmx_dir is not None:
+        directory = gmx_dir.as_posix()
+        if any(char in directory for char in ("'", '"', "\r", "\n", ",")):
+            raise ValidationError("gmx_MMPBSA 的 GROMACS 路径不能包含引号、逗号或换行。")
+        lines.insert(-1, f'  gmx_path="{directory}",')
     salt = float(fe["salt_molar"]) if "salt_molar" in fe else target_ionic_strength_molar(config)
     dielectric = {key: float(fe[key]) for key in ("internal_dielectric", "external_dielectric") if key in fe}
     if not math.isfinite(salt) or salt < 0 or any(not math.isfinite(val) or val < 1 for val in dielectric.values()):
@@ -132,6 +167,13 @@ def run_mmpbsa(
     """Run gmx_MMPBSA on a time-filtered trajectory."""
     binary = resolve_mmpbsa_binary(config)
     _reject_unsupported_mmpbsa_gromacs(gmx, output_dir, runner)
+    selected_gmx = shutil.which(gmx)
+    gmx_dir = Path(selected_gmx).absolute().parent if selected_gmx else None
+    if gmx_dir is not None:
+        candidates = (shutil.which(name, path=str(gmx_dir)) for name in ("gmx", "gmx_mpi", "gmx_d", "gmx_mpi_d"))
+        native_gmx = next((path for path in candidates if path), None)
+        if native_gmx is None or not Path(native_gmx).samefile(selected_gmx):
+            raise DependencyError("gmx_MMPBSA 无法在所选目录优先找到同一个 GROMACS。请为端点计算选择该目录中的首选 GROMACS。")
     if groups.get("Ligand") is None:
         raise ValidationError("MM/PBSA or MM/GBSA requires distinct receptor and ligand index groups")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -148,7 +190,7 @@ def run_mmpbsa(
         required_inputs=[tpr, trajectory, index], expected_outputs=[filtered],
     )
     input_file = output_dir / "mmpbsa.in"
-    write_mmpbsa_input(config, input_file)
+    write_mmpbsa_input(config, input_file, gmx_dir=gmx_dir)
     result_dat = output_dir / "FINAL_RESULTS_MMPBSA.dat"
     result_csv = output_dir / "FINAL_RESULTS_MMPBSA.csv"
     decomp_dat = output_dir / "FINAL_DECOMP_MMPBSA.dat"

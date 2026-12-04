@@ -248,11 +248,27 @@ def export_observations(paths, protocol, params, folder):
 def run_fep(method, inputs, params, folder: Path, gmx, command):
     inputs = resolve_fep_topology(inputs)
     coupling, details = None, {}
+    if "boresch" in inputs:
+        from .research_methods import DataType
+        from .research_tasks import read_bundle
+
+        restraint, files = read_bundle(inputs["boresch"], DataType.BORESCH_TOPOLOGY)
+        geometry = restraint["metadata"]
+        if method == "abfe_decouple" and params["decouple_molecule"] != geometry["ligand_molecule"]:
+            raise ValidationError("Boresch 约束所绑定的配体与去耦合配体不同。")
+        attach = method == "fep_sampling"
+        inputs = {**inputs, "topology": files["attach_topology" if attach else "restrained_topology"]}
+        if attach and not params["lambda_schedule"]:
+            params = {**params, "lambda_schedule": [{"fep": value} for value in (0, .25, .5, .75, 1)]}
+        details["boresch_restraints"] = {key: geometry[key] for key in
+                                        ("distance_nm", "angle_1_deg", "angle_2_deg", "torsions_deg", "force_constants")}
     if method == "abfe_decouple":
         coupling, net_removed = _decoupling_settings(inputs["topology"], params)
-        details = {"decoupled_molecule": params["decouple_molecule"], "intramolecular_interactions_retained": True,
-                   "net_charge_change_e": -net_removed, "decoupling_backend": "gromacs_couple_moltype"}
+        details.update({"decoupled_molecule": params["decouple_molecule"], "intramolecular_interactions_retained": True,
+                        "net_charge_change_e": -net_removed, "decoupling_backend": "gromacs_couple_moltype"})
     base, dt, protocol = prepare_fep(inputs, params, coupling=coupling)
+    if "boresch" in inputs and method == "fep_sampling" and not protocol.scalar:
+        raise ValidationError("附加 Boresch 约束分支需要标量 fep λ 序列。")
     probe = command([gmx, "--version"], timeout=30, echo_output=False)
     thread_mpi = re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", probe.stdout + "\n" + probe.stderr) is not None
     files, paths = {}, []

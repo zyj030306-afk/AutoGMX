@@ -220,7 +220,7 @@ class ResearchPage(QWidget):
             "mpi_smoke": "已用外部 MPI 完成小体系实跑",
             "plumed_smoke": "已在 WSL 使用真实 GROMACS / PLUMED 验证",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
-            "requires_mmpbsa": "预览 · 需要兼容 GROMACS 和 gmx_MMPBSA",
+            "mmpbsa_smoke": "已在 WSL 实跑验证 gmx_MMPBSA 1.7.1 与 GROMACS 2025.4",
             "existing_backend": "复用独立轨迹分析后端",
         }.get(method.validation_status, "")
         kind = "运行新采样" if method.samples else "处理已有数据"

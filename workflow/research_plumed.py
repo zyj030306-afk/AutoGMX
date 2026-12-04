@@ -298,24 +298,36 @@ def run_plumed(method, inputs, params, folder, gmx, command):
 
 
 
-def reconstruct_fes(_method, inputs, params, folder, _gmx, command):
+def reconstruct_fes(method, inputs, params, folder, _gmx, command):
     from shutil import copyfile
 
     from .research_methods import DataType
     from .research_tasks import read_bundle
 
-    payload, files = read_bundle(inputs["sampling"], DataType.BIASED)
+    exchanging = method == "exchange_metad_fes"
+    payload, files = read_bundle(inputs["sampling"], DataType.METAD_EXCHANGE_RUN if exchanging else DataType.BIASED)
     source = payload["metadata"]
     family = source.get("method")
-    if family not in {"metad", "wt_metad", "path_metad", "mw_metad"}:
+    supported = {"bias_exchange_metad", "parallel_tempering_metad"} if exchanging else {"metad", "wt_metad", "path_metad", "mw_metad"}
+    if family not in supported:
         raise ValidationError("FES 需要来自标准或良调 MetaD 的 HILLS。")
     if source.get("walls_applied") is not False:
         raise ValidationError("该重构不处理额外墙势。")
-    units = source.get("cv_units")
+    details = {}
+    if exchanging:
+        slot = params["slot"]
+        units_by_slot, temps = source.get("cv_units_by_slot"), source.get("temperatures_K")
+        if not isinstance(units_by_slot, list) or not isinstance(temps, list) or len(units_by_slot) != len(temps) or slot >= len(temps):
+            raise ValidationError("交换结果缺少选定槽位的 CV 与温度。")
+        units = units_by_slot[slot]
+        details = {"source_slot": slot, "source_temperature_K": finite_number(temps[slot], "槽温度", positive=True)}
+        roles = [f"replica-{slot:03d}/hills"]
+    else:
+        units = source.get("cv_units")
+        roles = source.get("hills_roles") if family == "mw_metad" else ["hills"]
     if not isinstance(units, list) or len(units) not in (1, 2) or not all(unit in ("nm", "rad", "dimensionless", "nm²") for unit in units):
         raise ValidationError("当前 HILLS 重构需要带单位的 1–2 个 CV。")
     plumed = inputs["plumed"]
-    roles = source.get("hills_roles") if family == "mw_metad" else ["hills"]
     if (not isinstance(roles, list) or not 1 <= len(roles) <= 8
             or not all(isinstance(role, str) and role in files for role in roles)
             or len(roles) != len(set(roles)) or len(roles) != len({files[role] for role in roles})
@@ -339,5 +351,6 @@ def reconstruct_fes(_method, inputs, params, folder, _gmx, command):
     return {"fes": output, **{file.name: file for file in hills}}, {
         "estimator": "plumed_sum_hills", "quantity": "relative_fes",
         "source_method": family, "hills_files": len(hills), "cv_units": units, "energy_unit": "kJ/mol", "grid_rows": rows,
+        **details,
         "interpretation": "The reconstructed surface requires an independent convergence assessment.",
     }

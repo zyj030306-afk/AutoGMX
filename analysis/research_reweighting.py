@@ -95,13 +95,13 @@ def run_umbrella_mbar(_method, inputs, params, folder, gmx, command):
     return files, info
 
 
-def distance_mbar(blocks, centers, kappa, temperature, params, folder, estimator):
+def distance_mbar(blocks, centers, kappa, temperature, params, folder, estimator, *, path_progress=False):
     counts = [len(block) for block in blocks]
     if len(blocks) < 2 or any(n < 2 for n in counts) or sum(counts) * len(blocks) > _MAX_MATRIX_ENTRIES:
         raise ValidationError("下采样后每窗口至少需要两个样本，且矩阵不得超过 800 万个元素。")
     x = np.concatenate(blocks)
     if np.ptp(x) <= 0 or np.any(x < 0):
-        raise ValidationError("伞形窗口距离需要非负且样本须跨越非零范围。")
+        raise ValidationError("伞形窗口反应坐标需要非负且样本须跨越非零范围。")
     centers, kappa = np.asarray(centers), np.asarray(kappa)
     rt = R * temperature
     bias = kappa[:, None] * np.square(x - centers[:, None]) / (2.0 * rt)
@@ -113,14 +113,15 @@ def distance_mbar(blocks, centers, kappa, temperature, params, folder, estimator
     energy = -rt * np.log(hist / np.diff(edges))
     energy -= energy.min()
     rows = np.column_stack(((edges[:-1] + edges[1:]) / 2, energy))
+    unit, column = ("dimensionless", "path_progress_s") if path_progress else ("nm", "distance_nm")
     profile = folder / "pmf.xvg"
     with profile.open("w", encoding="ascii") as handle:
-        handle.write('# MBAR relative PMF (nm, kJ/mol)\n')
+        handle.write(f"# MBAR relative PMF ({unit}, kJ/mol)\n")
         np.savetxt(handle, rows)
     table = folder / "pmf.csv"
-    np.savetxt(table, rows, delimiter=",", header="distance_nm,pmf_kj_mol", comments="")
+    np.savetxt(table, rows, delimiter=",", header=f"{column},pmf_kj_mol", comments="")
     files = {"pmf": profile, "csv": table, "overlap": _write_overlap(folder, overlap)}
-    return files, {"estimator": estimator, "quantity": "relative_pmf", "units": {"coordinate": "nm", "pmf": "kJ/mol"},
+    return files, {"estimator": estimator, "quantity": "relative_pmf", "units": {"coordinate": unit, "pmf": "kJ/mol"},
                    "window_free_energy_kT": f.tolist(), "samples_per_window": counts,
                    "kish_weight_effective_frames": float(1.0 / np.square(weights).sum()),
                    "interpretation": "Kish weight ESS does not correct for time correlation; no standard-state correction."}
@@ -146,6 +147,27 @@ def run_reus_mbar(_method, inputs, params, folder, _gmx, _command):
             blocks[i].append(distance)
     blocks = [block[::params["stride_frames"]] for block in blocks]
     return distance_mbar(blocks, centers, [k]*len(centers), metadata["temperature_K"], params, folder, "reus_mbar")
+
+
+def run_path_umbrella_mbar(_method, inputs, params, folder, _gmx, _command):
+    from workflow.research_path_umbrella import read_path_umbrella_colvar
+
+    if not params["equilibrium_ensemble_reviewed"] or params["end_ps"] <= params["begin_ps"]:
+        raise ValidationError("请确认窗口已平衡，并选择有效的分析时间范围。")
+    bundle, files = read_bundle(inputs["sampling"], DataType.PATH_WINDOWS)
+    metadata = bundle["metadata"]
+    if metadata.get("bias_model") != "harmonic_path_progress" or metadata.get("walls_applied") is not False:
+        raise ValidationError("路径 PMF 需要同一恒温体系的静态谐和路径窗口。")
+    centers, kappas, blocks = [], [], []
+    for window in metadata["windows"]:
+        center, kappa = window["center_s"], window["kappa_kj_mol"]
+        rows = read_path_umbrella_colvar(files[window["colvar_role"]], center, kappa)
+        centers.append(center)
+        kappas.append(kappa)
+        blocks.append([s for time, s, _, _ in rows if params["begin_ps"] <= time <= params["end_ps"]]
+                      [::params["stride_frames"]])
+    return distance_mbar(blocks, centers, kappas, metadata["temperature_K"], params, folder,
+                         "path_umbrella_mbar", path_progress=True)
 
 
 def leg_identity(params):

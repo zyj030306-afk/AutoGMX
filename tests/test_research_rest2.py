@@ -34,26 +34,34 @@ def test_rest2_requires_complete_molecule_and_neutral_hot_group(tmp_path):
 
 
 @pytest.mark.integration
-def test_native_rest2_matches_three_term_energy_partition_and_swaps(tmp_path):
-    gmx = os.environ.get("AUTOGMX_TEST_GROMACS_MPI")
-    mpi = os.environ.get("AUTOGMX_TEST_MPI_LAUNCHER")
-    if not gmx or not mpi:
-        pytest.skip("Requires external MPI GROMACS")
+@pytest.mark.parametrize("ladder", [False, True], ids=["native-two-state", "plumed-three-state"])
+def test_native_rest2_matches_three_term_energy_partition_and_swaps(tmp_path, ladder):
+    gmx = os.environ.get("AUTOGMX_TEST_GREX_GMX" if ladder else "AUTOGMX_TEST_GROMACS_MPI")
+    mpi = os.environ.get("AUTOGMX_TEST_GREX_MPI" if ladder else "AUTOGMX_TEST_MPI_LAUNCHER")
+    kernel = os.environ.get("AUTOGMX_TEST_GREX_KERNEL")
+    if not gmx or not mpi or (ladder and not kernel):
+        pytest.skip("Requires external MPI GROMACS and for a ladder, PLUMED GREX/HREX")
     top, _ = _fixture(tmp_path)
-    scale = .75
+    scales = [1., .875, .75] if ladder else [1., .75]
     tasks = [{"id": "rx", "method": "rest2", "inputs": {"topology": "a.top", "structure": "a.gro",
-        "mdp": "base.mdp", "index": "index.ndx", "mpi_launcher": mpi}, "parameters": {
-            "steps": 200, "stride": 10, "exchange_steps": 20, "mpi_ranks": 2,
-            "temperature_K": 300, "hot_group": "Hot", "scale": scale}},
+        "mdp": "base.mdp", "index": "index.ndx", "mpi_launcher": mpi,
+        **({"plumed_kernel": kernel} if ladder else {})}, "parameters": {
+            "steps": 200, "stride": 10, "exchange_steps": 20, "mpi_ranks": len(scales),
+            "temperature_K": 300, "hot_group": "Hot", **({"scales": scales} if ladder else {"scale": scales[-1]})}},
         {"id": "demux", "method": "exchange_demux", "inputs": {"rest2": {"task": "rx"}}}]
     plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
     root = tmp_path / "runs"
     result = run_plan(plan, ["rx"], root, gmx=gmx, emit=lambda _: None)
     data, files = read_bundle(result["rx"], DataType.REST2_RUN)
-    assert data["metadata"]["hot_effective_temperature_K"] == 400
-    assert data["metadata"]["adjacent_exchange"][0]["accepted"] > 0
-    actual = [_potential(gmx, tmp_path, files[f"replica-{label}/energy"], f"sampled-{label}")
-              for label in ('000', '001')]
+    info = data["metadata"]
+    if ladder:
+        assert info["hot_effective_temperatures_K"] == pytest.approx([300 / scale for scale in scales])
+        assert all(info["grex_cross_hamiltonian_counts"])
+    else:
+        assert info["hot_effective_temperature_K"] == 400
+    assert all(row["accepted"] > 0 for row in info["adjacent_exchange"])
+    actual = [_potential(gmx, tmp_path, files[f"replica-{slot:03d}/energy"], f"sampled-{slot:03d}")
+              for slot in range(len(scales))]
 
     atoms = (tmp_path / "a.gro").read_text().splitlines()
     hamiltonian = []
@@ -69,5 +77,5 @@ def test_native_rest2_matches_three_term_energy_partition_and_swaps(tmp_path):
     full, solute, cold = hamiltonian
     cross = full - solute - cold
     assert min(map(abs, (solute, cold, cross))) > .01
-    assert actual == pytest.approx([full, scale * solute + math.sqrt(scale) * cross + cold], abs=5e-4)
+    assert actual == pytest.approx([scale * solute + math.sqrt(scale) * cross + cold for scale in scales], abs=5e-4)
     run_plan(plan, ["demux"], root, gmx="", emit=lambda _: None)
