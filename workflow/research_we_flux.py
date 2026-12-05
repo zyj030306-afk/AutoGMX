@@ -3,6 +3,7 @@
 from collections import defaultdict
 import csv
 import math
+import re
 
 from analysis.provenance import hash_file_sha256
 
@@ -16,12 +17,45 @@ def _close(value, expected):
     return math.isclose(value, expected, abs_tol=1e-12, rel_tol=1e-10)
 
 
+def _source_distribution(manifest, target):
+    metadata = manifest["metadata"]
+    declared = metadata.get("source_distribution")
+    if declared is None:
+        rows = [{"index": 1, "sha256": metadata["input_sha256"]["structure"],
+                 "probability": 1.0, "distance_nm": metadata["source_distance_nm"]}]
+    else:
+        rows = declared
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
+        raise ValueError("source count")
+    bounds = metadata.get("source_bounds_nm")
+    if bounds is not None:
+        bounds = distance_bounds(bounds, "WE 源态")
+        if max(bounds[0], target[0]) <= min(bounds[1], target[1]):
+            raise ValueError("source bounds")
+    if len(rows) > 1 and bounds is None:
+        raise ValueError("source bounds")
+    normalized, hashes = [], set()
+    for i, row in enumerate(rows, 1):
+        sha = row["sha256"]
+        probability, distance = float(row["probability"]), float(row["distance_nm"])
+        if declared is not None and manifest["files"][row["role"]]["sha256"] != sha:
+            raise ValueError("source artifact signature")
+        if (row["index"] != i or not re.fullmatch(r"[0-9a-f]{64}", sha) or sha in hashes
+                or not 0 < probability <= 1 or not math.isfinite(distance) or distance < 0
+                or inside(distance, target) or (bounds is not None and not inside(distance, bounds))):
+            raise ValueError("source configuration")
+        hashes.add(sha)
+        normalized.append((sha, probability, distance))
+    if not _close(math.fsum(probability for _, probability, _ in normalized), 1):
+        raise ValueError("source probabilities")
+    return normalized
+
+
 def _read_recycling_run(path):
     manifest, files = read_bundle(path, DataType.WE_RECYCLE_RUN)
     metadata = manifest["metadata"]
     try:
         if (metadata["method"] != "weighted_ensemble_recycle"
-                or metadata["ensemble"] != "endpoint_recycling_fixed_coordinates_maxwell_velocities"
                 or metadata["time_semantics"] != "target_checked_at_segment_endpoints"):
             raise ValueError("ensemble")
         duration = float(metadata["segment_duration_ps"])
@@ -29,18 +63,24 @@ def _read_recycling_run(path):
         if not math.isfinite(duration) or duration <= 0 or not 1 <= iterations <= 2048:
             raise ValueError("duration")
         target = distance_bounds(metadata["target_bounds_nm"], "WE 目标态")
-        if inside(float(metadata["source_distance_nm"]), target):
-            raise ValueError("source")
+        sources = _source_distribution(manifest, target)
+        expected_ensemble = ("endpoint_recycling_coordinate_mixture_maxwell_velocities" if len(sources) > 1
+                             else "endpoint_recycling_fixed_coordinates_maxwell_velocities")
+        if metadata["ensemble"] != expected_ensemble:
+            raise ValueError("ensemble")
         parameters = metadata["parameters"]
         hashes = metadata["input_sha256"]
         identity = (
-            {name: hashes[name] for name in ("structure", "mdp", "topology", "index")},
+            tuple(sorted(sources)),
+            {name: hashes[name] for name in ("mdp", "topology", "index")},
             metadata["backend_sha256"], metadata["plumed_kernel_sha256"],
             {key: value for key, value in parameters.items()
-             if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed"}},
+             if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed", "source_bounds_nm"}},
             target, duration,
         )
         weights, arrivals, lineage, parents = defaultdict(list), defaultdict(list), {}, {}
+        source_assignments, recycle_assignments = {}, {}
+        audited_sources = metadata.get("source_distribution") is not None
         with files["events"].open(newline="", encoding="ascii") as handle:
             for row in csv.DictReader(handle):
                 i, weight = int(row["iteration"]), float(row["weight"])
@@ -56,6 +96,15 @@ def _read_recycling_run(path):
                         or (i > 1 and (bool(parent) == bool(recycled)
                                       or lineage.get(parent or recycled) != (i - 1, bool(recycled))))):
                     raise ValueError("lineage")
+                if audited_sources:
+                    source = int(row["source_configuration"]) if row["source_configuration"] else None
+                    destination = int(row["recycle_to_configuration"]) if row["recycle_to_configuration"] else None
+                    if (bool(source) != (i == 1 or bool(recycled)) or bool(destination) != hit
+                            or any(not 1 <= index <= len(sources) for index in (source, destination) if index is not None)
+                            or (recycled and source != recycle_assignments.get(recycled))):
+                        raise ValueError("source assignment")
+                    source_assignments[segment] = source
+                    recycle_assignments[segment] = destination
                 lineage[segment] = i, hit
                 parents[segment] = parent
                 weights[i].append(weight)
@@ -86,6 +135,10 @@ def _read_recycling_run(path):
                 if (segment not in lineage or segment in segments or row["parent_segment"] != parents[segment]
                         or bool(row["parent_segment"]) == bool(row["gen_seed"])):
                     raise ValueError("seed map")
+                if audited_sources and (source := source_assignments[segment]) is not None:
+                    if not math.isclose(float(row["initial_distance_nm"]), sources[source - 1][2],
+                                        rel_tol=0, abs_tol=2e-6):
+                        raise ValueError("source distance")
                 segments.add(segment)
                 for key in ("ld_seed", "gen_seed"):
                     if row[key]:
@@ -163,7 +216,10 @@ def estimate_we_flux(_method, inputs, params, folder, _gmx, command):
         "first_iteration": first, "last_iteration": last, "target_observation_interval_ps": duration,
         "independent_runs": len(runs), "mean_flux_per_ps": average, "flux_interval_95_per_ps": interval,
         "interval_method": "bayesian_bootstrap_over_independent_runs" if interval is not None else None,
-        "source_protocol": "fixed_coordinates_fresh_maxwell_velocities",
+        "source_protocol": ("weighted_coordinate_mixture_fresh_maxwell_velocities" if len(protocol[0]) > 1
+                            else "fixed_coordinates_fresh_maxwell_velocities"),
+        "source_distribution": [{"sha256": sha, "probability": probability, "distance_nm": distance}
+                                for sha, probability, distance in protocol[0]],
         "stationarity_reviewed": params["stationarity_reviewed"],
         "rate_estimate_per_ps": rate, "mfpt_estimate_ps": 1 / rate if rate is not None else None,
         "mfpt_interval_95_ps": [1 / interval[1], 1 / interval[0]] if rate and interval and interval[0] > 0 else None,

@@ -337,6 +337,8 @@ class ResearchPage(QWidget):
                     "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
                     "centers_nm": '[0.45, 0.50, 0.55]',
                     "source_bounds": '[[0.35, 0.45]]',
+                    "source_bounds_nm": '[0.35, 0.45]',
+                    "source_weights": '[1, 3]',
                     "target_bounds": '[[0.6, 1.5]]',
                     "contacts": '[{"kind": "contact", "atoms": [1, 10]}]',
                     "axis_start_nm": '[1.0, 1.15, 1.0]',

@@ -134,6 +134,11 @@ def compile_plan(raw: object, base: Path, *, draft: bool = False,
                 raise ValidationError(f"{task_id} 需要起始坐标和原子组索引。")
             if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
                 raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
+            if method.id == "weighted_ensemble_recycle":
+                if len({"structure", "source_ensemble"} & inputs.keys()) != 1:
+                    raise ValidationError(f"{task_id} 需要一个单源 GRO 或一个源构象集合。")
+                if "source_ensemble" in inputs and not effective["source_bounds_nm"]:
+                    raise ValidationError(f"{task_id} 使用源构象集合时需要填写源态区间。")
             if method.id == "sampling_conformation" and len(inputs) != 1:
                 raise ValidationError(f"{task_id} 需要且仅需要一种已登记采样结果。")
             if method.id == "fes_conformation" and len({"sampling", "exchange_sampling"} & inputs.keys()) != 1:
@@ -374,6 +379,7 @@ def run_plan(
     from .research_rest2 import run_rest2
     from .research_rare_events import estimate_weighted_arrivals, run_tps, run_weighted_ensemble
     from .research_we_flux import estimate_we_flux
+    from .research_we_sources import build_we_source_ensemble
     from .research_swarm_string import run_swarm_string
     from .research_walkers import run_walkers
     from .research_remd import run_h_remd, run_reus, run_temperature_remd
@@ -462,6 +468,7 @@ def run_plan(
                   "neb": run_potential_path, "potential_string": run_potential_path,
                   "swarm_string": run_swarm_string,
                   "tps": run_tps, "weighted_ensemble": run_weighted_ensemble,
+                  "we_source_ensemble": build_we_source_ensemble,
                   "weighted_ensemble_recycle": run_weighted_ensemble, "we_flux": estimate_we_flux,
                   "we_first_passage": estimate_weighted_arrivals,
                   "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,

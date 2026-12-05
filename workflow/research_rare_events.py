@@ -12,6 +12,7 @@ from .errors import ValidationError
 from .research_methods import DataType
 from .research_stochastic_paths import StochasticSegments, distance_bounds, inside
 from .research_tasks import read_bundle
+from .research_we_sources import freeze_recycling_sources
 
 
 def resample_weighted_bin(entries, count, random):
@@ -42,10 +43,24 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
     if budget > 4096:
         raise ValidationError("单次 WE 最多可产生 4096 段，请减少分箱、副本数或迭代数。")
     random = Random(params["seed"])
-    runner = StochasticSegments(inputs, params, folder, gmx, command, random, limit=budget)
-    if inside(runner.source_distance, target):
-        raise ValidationError("WE 初始构象已位于吸收目标态。")
-    walkers = [(None, 1/limit)] * limit
+    source_models = freeze_recycling_sources(inputs, folder, command) if recycle else []
+    paths = tuple(path for _, path, _, _ in source_models) if recycle else (inputs["structure"],)
+    probabilities = tuple(probability for _, _, probability, _ in source_models) if recycle else (1.0,)
+    runner = StochasticSegments(inputs, params, folder, gmx, command, random, limit=budget, source_paths=paths)
+    source_bounds = params.get("source_bounds_nm")
+    if source_bounds:
+        source_bounds = distance_bounds(source_bounds, "WE 源态")
+        if max(source_bounds[0], target[0]) <= min(source_bounds[1], target[1]):
+            raise ValidationError("WE 源态与目标态不得重叠或共享边界。")
+        if any(not inside(distance, source_bounds) for distance in runner.source_distances):
+            raise ValidationError("WE 源构象集合中存在不在指定源态区间的构象。")
+    if any(inside(distance, target) for distance in runner.source_distances):
+        raise ValidationError("WE 源构象不得落在目标态。")
+
+    def draw_source():
+        return random.choices(range(len(paths)), weights=probabilities, k=1)[0] if len(paths) > 1 else 0
+
+    walkers = [((None, draw_source()), 1/limit) for _ in range(limit)]
     rounds = folder / "iteration-weights.csv"
     events = folder / "weighted-segments.csv"
     assignments = folder / "resampling.csv"
@@ -62,28 +77,36 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
             history.writerow(["iteration", "incoming_walkers", "absorbed_walkers", "occupied_bins", "surviving_weight",
                               "absorbed_this_iteration", "cumulative_absorbed", "weight_after_resampling"])
         event_fields = ["iteration", "segment", "parent_segment", "weight", "start_ps", "observed_hit_ps", "end_distance_nm"]
-        rows.writerow([*event_fields, "recycled_from"] if recycle else event_fields)
+        if recycle:
+            event_fields.extend(("recycled_from", "source_configuration", "recycle_to_configuration"))
+        rows.writerow(event_fields)
         choices.writerow(["iteration", "bin", "parent_segment", "parent_weight", "copies", "combined_child_weight"])
         for iteration in range(1, iterations+1):
             command.emit(f"WE 迭代 {iteration}/{iterations} · {len(walkers)} 个轨迹副本")
             bins = defaultdict(list)
             arrivals = []
-            for parent, weight in walkers:
-                reinjection = recycle and parent is not None and inside(parent.end_distance, target)
+            for (parent, source_index), weight in walkers:
+                reinjection = parent is not None and source_index is not None
                 lineage = parent.id if reinjection else None
-                segment = runner.propagate(None if reinjection else parent, absorbing=None if recycle else target)
+                segment = runner.propagate(parent if source_index is None else None,
+                                           absorbing=None if recycle else target,
+                                           source_index=source_index if source_index is not None else 0)
                 start_step = (iteration - 1) * runner.steps
                 hit = (runner.steps if inside(segment.end_distance, target) else None) if recycle else segment.first_hit_step
                 if hit == 0:
                     raise ValidationError("发现已吸收的端点进入下一 WE 迭代。")
                 if hit is not None:
                     arrivals.append(weight)
+                next_source = draw_source() if recycle and hit is not None else None
                 if recycle or hit is None:
-                    bin_distance = runner.source_distance if hit is not None else segment.end_distance
-                    bins[bisect_right(edges, bin_distance)].append((segment, weight))
+                    bin_distance = runner.source_distances[next_source] if next_source is not None else segment.end_distance
+                    bins[bisect_right(edges, bin_distance)].append(((segment, next_source), weight))
                 event = (iteration, segment.id, segment.parent, weight, start_step * runner.dt,
                          (start_step + hit) * runner.dt if hit is not None else None, segment.end_distance)
-                rows.writerow((*event, lineage) if recycle else event)
+                if recycle:
+                    event += (lineage, source_index + 1 if source_index is not None else None,
+                              next_source + 1 if next_source is not None else None)
+                rows.writerow(event)
             incoming = len(walkers)
             live = [(segment, weight) for entries in bins.values() for segment, weight in entries]
             reached, remaining = math.fsum(arrivals), math.fsum(weight for _, weight in live)
@@ -97,9 +120,9 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
                 for label, entries in sorted(bins.items()):
                     selected = resample_weighted_bin(entries, count, random)
                     totals = defaultdict(list)
-                    for segment, weight in selected:
+                    for (segment, _), weight in selected:
                         totals[segment.id].append(weight)
-                    for segment, weight in entries:
+                    for (segment, _), weight in entries:
                         copied = totals[segment.id]
                         choices.writerow((iteration, label, segment.id, weight, len(copied), math.fsum(copied)))
                     walkers.extend(selected)
@@ -111,19 +134,32 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
                 break
     with population.open("w", newline="", encoding="ascii") as handle:
         table = csv.writer(handle)
-        table.writerow(["segment", "weight", "distance_nm", "recycle_at_restart"] if recycle else ["segment", "weight", "distance_nm"])
-        for segment, weight in walkers:
+        columns = ["segment", "weight", "distance_nm"]
+        if recycle:
+            columns.extend(("recycle_at_restart", "recycle_to_configuration"))
+        table.writerow(columns)
+        for (segment, next_source), weight in walkers:
             row = (segment.id, weight, segment.end_distance)
-            table.writerow((*row, int(inside(segment.end_distance, target))) if recycle else row)
+            if recycle:
+                row += (int(next_source is not None), next_source + 1 if next_source is not None else None)
+            table.writerow(row)
     files = {**runner.record(), "weights": rounds, "events": events, "resampling": assignments}
     metadata = {"temperature_K": params["temperature_K"], "target_bounds_nm": list(target), "bin_edges_nm": edges,
                 "segment_duration_ps": runner.steps * runner.dt, "observation_interval_ps": runner.stride * runner.dt,
                 "iterations_run": iteration, "branches": len(runner.series)}
     if recycle:
+        distribution = [
+            {"index": i, "role": role, "sha256": signature, "probability": probability, "distance_nm": distance}
+            for i, ((role, _, probability, signature), distance) in enumerate(
+                zip(source_models, runner.source_distances, strict=True), 1)
+        ]
+        files.update({role: path for role, path, _, _ in source_models})
+        ensemble = ("endpoint_recycling_coordinate_mixture_maxwell_velocities" if len(paths) > 1
+                    else "endpoint_recycling_fixed_coordinates_maxwell_velocities")
         return {**files, "population": population}, {
-            **metadata, "ensemble": "endpoint_recycling_fixed_coordinates_maxwell_velocities",
-            "time_semantics": "target_checked_at_segment_endpoints",
-            "source_distance_nm": runner.source_distance, "cumulative_arriving_weight": absorbed,
+            **metadata, "ensemble": ensemble, "time_semantics": "target_checked_at_segment_endpoints",
+            "source_distance_nm": runner.source_distance, "source_distribution": distribution,
+            "source_bounds_nm": list(source_bounds) if source_bounds else None, "cumulative_arriving_weight": absorbed,
             "plumed_kernel_sha256": hash_file_sha256(runner.kernel[0]) if runner.kernel else None,
         }
     return {**files, "survivors": population}, {

@@ -81,6 +81,7 @@ class DataType(str, Enum):
     TPS_RUN = "fixed_duration_transition_path_chain"
     WE_RUN = "transient_absorbing_weighted_ensemble"
     WE_ARRIVALS = "weighted_first_passage_distribution"
+    WE_SOURCE_ENSEMBLE = "weighted_ensemble_source_conformations"
     WE_RECYCLE_RUN = "endpoint_recycling_weighted_ensemble"
     WE_FLUX = "weighted_ensemble_target_flux"
     FES = "metadynamics_fes"
@@ -867,8 +868,20 @@ METHODS = MappingProxyType({method.id: method for method in (
            "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS,
            _WE_PARAMETERS,
            DataType.WE_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("we_source_ensemble", "建立 WE 源构象集合", Category.PATH, Execution.TRAJECTORY,
+           "Python / NumPy", (),
+           {f"source_{i}": Input(f"源构象 {i}（GRO）", DataType.STRUCTURE, (".gro",), required=(i == 1))
+            for i in range(1, 9)},
+           {"source_weights": Parameter("按已填写构象编号排列的权重（空为等权）", list, default=[],
+                                        hint="例如 [1, 3] 表示两个源构象的概率分别为 25% 和 75%。")},
+           DataType.WE_SOURCE_ENSEMBLE, validation_status="native_smoke"),
     Method("weighted_ensemble_recycle", "回收式加权系综采样 · Recycling WE", Category.PATH, Execution.SAMPLING,
-           "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS, _WE_PARAMETERS,
+           "GROMACS SD / PLUMED", ("grompp", "mdrun"),
+           {**_STOCHASTIC_PATH_INPUTS, "structure": Input("单一完整源 GRO", DataType.STRUCTURE, (".gro",), required=False),
+            "source_ensemble": Input("已登记的加权源构象集合", DataType.WE_SOURCE_ENSEMBLE, (".json",), required=False)},
+           {**_WE_PARAMETERS,
+            "source_bounds_nm": Parameter("源态距离区间（多构象必填）", list, "nm", default=[],
+                                         hint="填写 [下限, 上限]，所有源构象都须在区间内，并与目标区间分离。")},
            DataType.WE_RECYCLE_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
     Method("we_flux", "加权系综通量和速率 · WE Flux", Category.STATISTICS, Execution.KINETICS,
            "Python / NumPy", (),

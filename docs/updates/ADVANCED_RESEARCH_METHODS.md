@@ -74,7 +74,8 @@
 | tps | 过渡路径采样 · TPS 固定长度正向射击 | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、起始 GRO、PLUMED 内核（可选） | fixed_duration_transition_path_chain | GROMACS SD / PLUMED | 原生路径分支、提案接受与拒绝 |
 | weighted_ensemble | 加权系综采样 · Weighted Ensemble | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、起始 GRO、PLUMED 内核（可选） | transient_absorbing_weighted_ensemble | GROMACS SD / PLUMED | 原生分支、重采样与概率权重守恒 |
 | we_first_passage | 加权首次到达 · WE First Passage | 统计与动力学 | kinetic_analysis | sampling=transient_absorbing_weighted_ensemble | weighted_first_passage_distribution | Python | 原生 WE 结果独立计算 |
-| weighted_ensemble_recycle | 回收式加权系综采样 · Recycling WE | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、单一源 GRO、PLUMED 内核（可选） | endpoint_recycling_weighted_ensemble | GROMACS SD / PLUMED | 原生段端点、权重回收和初速度重新抽取 |
+| we_source_ensemble | 建立 WE 源构象集合 | 构象转变与路径 | trajectory_analysis | 2–8 个完整 GRO 或构象清单、可选权重 | weighted_ensemble_source_conformations | Python / NumPy | 概率与坐标签名，同原子顺序与周期盒核对 |
+| weighted_ensemble_recycle | 回收式加权系综采样 · Recycling WE | 构象转变与路径；分子动力学模拟 | enhanced_sampling | TOP、NDX、MDP、单一源 GRO 或加权源构象集合、PLUMED 内核（可选） | endpoint_recycling_weighted_ensemble | GROMACS SD / PLUMED | 原生段端点、多源概率抽样、回收后分箱和初速度重新抽取 |
 | we_flux | 加权系综通量和速率 · WE Flux | 统计与动力学 | kinetic_analysis | 一至八份已登记的回收式 WE 结果 | weighted_ensemble_target_flux | Python / NumPy | 独立运行流校验、轮次通量、贝叶斯 Bootstrap 与离散观测速率 |
 | pmf_plot | PMF 图表 · PMF Plot | 结果可视化 · Visualization and Reporting | visualization | pmf=wham_pmf | pmf_visualization | Matplotlib | 本机原生小体系或独立渲染实跑 |
 

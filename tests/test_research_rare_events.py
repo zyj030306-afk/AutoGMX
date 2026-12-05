@@ -235,3 +235,88 @@ def test_we_flux_tracks_independent_sources_and_conditions_rate_reporting(tmp_pa
     assert reviewed["mfpt_estimate_ps"] == pytest.approx(1 / .375)
     with pytest.raises(ValidationError, match="独立采样"):
         execute({"sampling": str(a), "repeat_2": str(a)})
+
+
+@pytest.mark.integration
+def test_native_weighted_source_recycling_and_flux(tmp_path):
+    from bisect import bisect_right
+    from pathlib import Path
+
+    gmx, inputs, native = _native_inputs(tmp_path)
+    original = Path(inputs.pop("structure"))
+    second = tmp_path / "source-two.gro"
+    lines = original.read_text(encoding="ascii").splitlines()
+    lines[5] = lines[5][:36] + f"{1.396:8.3f}"
+    second.write_text("\n".join(lines) + "\n", encoding="ascii")
+    params = {**native, "source_bounds_nm": [.39, .40005], "target_bounds_nm": [.4001, 1.],
+              "bin_edges_nm": [.398], "initial_walkers": 3, "walkers_per_bin": 1, "iterations": 5}
+    tasks = [
+        {"id": "source-a", "method": "we_source_ensemble",
+         "inputs": {"source_1": str(original), "source_2": str(second)}, "parameters": {"source_weights": [1, 2]}},
+        {"id": "source-b", "method": "we_source_ensemble",
+         "inputs": {"source_1": str(second), "source_2": str(original)}, "parameters": {"source_weights": [2, 1]}},
+        *({"id": key, "method": "weighted_ensemble_recycle", "inputs": {**inputs, "source_ensemble": {"task": f"source-{key}"}},
+           "parameters": {**params, "seed": seed}} for key, seed in (("a", 1729), ("b", 367))),
+        {"id": "flux", "method": "we_flux", "inputs": {"sampling": {"task": "a"}, "repeat_2": {"task": "b"}}},
+    ]
+    plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "weighted-source"
+    run_plan(plan, ["source-a", "source-b"], root, gmx="", emit=lambda _: None)
+    outcomes = run_plan(plan, ["a", "b"], root, gmx=gmx, emit=lambda _: None)
+    starts, restarted = set(), set()
+    for run in ("a", "b"):
+        manifest, artifacts = read_bundle(outcomes[run], DataType.WE_RECYCLE_RUN)
+        model = manifest["metadata"]["source_distribution"]
+        assert [entry["probability"] for entry in model] == pytest.approx([1/3, 2/3] if run == "a" else [2/3, 1/3])
+        expected = [original, second] if run == "a" else [second, original]
+        assert [artifacts[entry["role"]].read_bytes() for entry in model] == [path.read_bytes() for path in expected]
+        tracks = {row["segment"]: row for row in _table(artifacts["events"])}
+        for segment in _table(artifacts["segments"]):
+            track = tracks[segment["segment"]]
+            if track["source_configuration"]:
+                entry = model[int(track["source_configuration"]) - 1]
+                assert float(segment["initial_distance_nm"]) == pytest.approx(entry["distance_nm"], abs=2e-6)
+                starts.add(round(entry["distance_nm"], 3))
+                if track["recycled_from"]:
+                    assert track["source_configuration"] == tracks[track["recycled_from"]]["recycle_to_configuration"]
+                    restarted.add(round(entry["distance_nm"], 3))
+        for row in _table(artifacts["resampling"]):
+            ending = tracks[row["parent_segment"]]
+            if ending["recycle_to_configuration"]:
+                center = model[int(ending["recycle_to_configuration"]) - 1]["distance_nm"]
+                assert int(row["bin"]) == bisect_right(params["bin_edges_nm"], center)
+        assert all(float(row["population_weight"]) == pytest.approx(1) for row in _table(artifacts["weights"]))
+    assert starts == {.396, .400}
+    assert restarted
+    results = run_plan(plan, ["flux"], root, gmx="", emit=lambda _: None)
+    report, _ = read_bundle(results["flux"], DataType.WE_FLUX)
+    assert report["metadata"]["independent_runs"] == 2
+    assert report["metadata"]["source_protocol"] == "weighted_coordinate_mixture_fresh_maxwell_velocities"
+
+
+def test_we_source_ensemble_builder_binds_gro_and_checks_geometry(tmp_path):
+    from pathlib import Path
+
+    from workflow.errors import ValidationError
+    from workflow.research_tasks import write_bundle
+
+    inputs = _make_structure(tmp_path)
+    target = tmp_path / "target.gro"
+    conformation = write_bundle(tmp_path / "selected.json", DataType.STRUCTURE, {"structure": target}, {})
+    base = {"id": "sources", "method": "we_source_ensemble",
+            "inputs": {"source_1": inputs["structure"], "source_3": str(conformation)},
+            "parameters": {"source_weights": [1, 3]}}
+    plan = compile_plan({"schema_version": 1, "tasks": [base]}, tmp_path)
+    results = run_plan(plan, ["sources"], tmp_path / "valid", gmx="", emit=lambda _: None)
+    data, files = read_bundle(results["sources"], DataType.WE_SOURCE_ENSEMBLE)
+    assert [row["probability"] for row in data["metadata"]["sources"]] == [.25, .75]
+    assert [row["input_role"] for row in data["metadata"]["sources"]] == ["source_1", "source_3"]
+    assert files["source_2"].read_bytes() == target.read_bytes()
+
+    changed = tmp_path / "other-box.gro"
+    lines = Path(inputs["structure"]).read_text().splitlines()
+    changed.write_text("\n".join([*lines[:-1], "4 4 5"]) + "\n")
+    base["inputs"]["source_3"] = str(changed)
+    bad = compile_plan({"schema_version": 1, "tasks": [base]}, tmp_path)
+    with pytest.raises(ValidationError, match="正交周期盒"):
+        run_plan(bad, ["sources"], tmp_path / "invalid", gmx="", emit=lambda _: None)

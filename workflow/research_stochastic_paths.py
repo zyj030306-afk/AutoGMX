@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import ValidationError
-from .research_neb import _gro_image
+from .research_we_sources import matched_source_geometry
 from .research_plumed import _check_thermostat, _plumed_kernel, _plumed_table, resolve_atom_selection
 from .research_pulling import numeric_xvg, run_native_stage, validate_dynamics_mdp
 from .system_builder import read_index_atom_groups
@@ -40,7 +40,7 @@ def inside(value, bounds):
 class StochasticSegments:
     """Start new trajectories or continue (x, v, box) with a fresh SD random stream."""
 
-    def __init__(self, inputs, params, folder, gmx, command, randomness, *, limit):
+    def __init__(self, inputs, params, folder, gmx, command, randomness, *, limit, source_paths=None):
         if not params["ensemble_reviewed"]:
             raise ValidationError("请核对起始构象、全体系原子映射及无额外外力的恒温定容体系。")
         self.base, self.dt = validate_dynamics_mdp(inputs["mdp"], inputs["topology"])
@@ -68,14 +68,19 @@ class StochasticSegments:
             raise ValidationError("分段步数必须是 CV 观测间隔的整数倍。")
         if self.steps // self.stride > 1_000_000:
             raise ValidationError("单段最多输出 100 万个观测间隔。")
-        ids, xyz, box = _gro_image(inputs["structure"])
-        pair = resolve_atom_selection(params["distance_atoms"], read_index_atom_groups(inputs["index"]), len(ids))
+        self.source_paths = tuple(source_paths) if source_paths is not None else (inputs["structure"],)
+        atom_count, images = matched_source_geometry(self.source_paths)
+        pair = resolve_atom_selection(params["distance_atoms"], read_index_atom_groups(inputs["index"]), atom_count)
         if len(pair) != 2:
             raise ValidationError("状态距离需要两个不同的全局原子编号。")
         a, b = pair
-        vector = xyz[a-1] - xyz[b-1]
-        periodic = np.asarray(box)
-        self.source_distance = float(np.linalg.norm(vector - np.round(vector/periodic)*periodic))
+        distances = []
+        for coordinates, box in images:
+            vector = coordinates[a - 1] - coordinates[b - 1]
+            periodic = np.asarray(box)
+            distances.append(float(np.linalg.norm(vector - np.round(vector / periodic) * periodic)))
+        self.source_distances = tuple(distances)
+        self.source_distance = distances[0]
         self.plumed = ("UNITS LENGTH=nm ENERGY=kj/mol TIME=ps\n" + f"d: DISTANCE ATOMS={a},{b}\n"
                        + f"PRINT ARG=d STRIDE={self.stride} FILE=COLVAR FMT=%.12g\n")
         result = command([gmx, "--version"], timeout=30, echo_output=False)
@@ -88,7 +93,7 @@ class StochasticSegments:
         self.artifacts = {}
         self.series = []
 
-    def propagate(self, parent=None, *, absorbing=None):
+    def propagate(self, parent=None, *, absorbing=None, source_index=0):
         self.command.runner.raise_if_cancelled()
         tag = f"s{len(self.series)+1:05d}"
         directory = self.folder / "segments" / tag
@@ -102,7 +107,7 @@ class StochasticSegments:
                     "nstxout-compressed": self.stride, "compressed-x-grps": "", "nstxout": 0, "nstvout": 0,
                     "nstfout": 0}
         files = run_native_stage(directory, "sd", self.gmx, self.command, self.params, settings=settings,
-                                 gro=parent.coordinates if parent else self.inputs["structure"],
+                                 gro=parent.coordinates if parent else self.source_paths[source_index],
                                  top=self.inputs["topology"], ndx=self.inputs["index"],
                                  checkpoint=parent.checkpoint if parent else None, plumed=plumed,
                                  extra_files={"colvar": colvar}, resume=False, tmpi=self.tmpi,
@@ -116,7 +121,7 @@ class StochasticSegments:
                for i, (time, distance) in enumerate(rows)):
             raise ValidationError("原生分段距离或时间网格无效。")
         first, last = rows[0][1], rows[-1][1]
-        expected = parent.end_distance if parent else self.source_distance
+        expected = parent.end_distance if parent else self.source_distances[source_index]
         if not math.isclose(first, expected, rel_tol=0, abs_tol=2e-6):
             raise ValidationError("新分段的起始 CV 与源构象或父检查点不相同。")
         hit = (next((i*self.stride for i, (_, distance) in enumerate(rows) if inside(distance, absorbing)), None)
