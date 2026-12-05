@@ -320,3 +320,79 @@ def test_we_source_ensemble_builder_binds_gro_and_checks_geometry(tmp_path):
     bad = compile_plan({"schema_version": 1, "tasks": [base]}, tmp_path)
     with pytest.raises(ValidationError, match="正交周期盒"):
         run_plan(bad, ["sources"], tmp_path / "invalid", gmx="", emit=lambda _: None)
+
+
+@pytest.mark.integration
+def test_native_we_recycles_within_round_and_audits_flux(tmp_path):
+    gmx, inputs, native = _native_inputs(tmp_path)
+    params = {**native, "segment_steps": 60, "target_bounds_nm": [0., .3999],
+              "bin_edges_nm": [.25], "initial_walkers": 1, "walkers_per_bin": 1, "iterations": 3,
+              "recycling_detection": "observed"}
+    tasks = [
+        {"id": "run", "method": "weighted_ensemble_recycle", "inputs": inputs, "parameters": params},
+        {"id": "flux", "method": "we_flux", "inputs": {"sampling": {"task": "run"}}},
+    ]
+    definition = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "observed"
+    sampling = run_plan(definition, ["run"], root, gmx=gmx, emit=lambda _: None)
+    manifest, files = read_bundle(sampling["run"], DataType.WE_RECYCLE_RUN)
+    meta = manifest["metadata"]
+    events = _table(files["events"])
+    segments = {row["segment"]: row for row in _table(files["segments"])}
+    assert meta["segment_duration_ps"] == pytest.approx(.12)
+    assert meta["target_observation_interval_ps"] == pytest.approx(.01)
+    assert meta["time_semantics"] == "target_checked_at_each_observation"
+    assert any(int(row["start_offset_steps"]) > 0 for row in events)
+    assert all(float(row["population_weight"]) == pytest.approx(1.) for row in _table(files["weights"]))
+    for i in range(1, params["iterations"] + 1):
+        pieces = [row for row in events if int(row["iteration"]) == i]
+        offset = 0
+        for row in pieces:
+            assert int(row["start_offset_steps"]) == offset
+            if offset:
+                assert row["recycled_from"] == previous["segment"]
+                assert not row["parent_segment"]
+                assert float(segments[row["segment"]]["initial_distance_nm"]) == pytest.approx(.4, abs=1e-6)
+            offset += int(row["accepted_steps"])
+            if offset < params["segment_steps"]:
+                prefix = f"segments/{row['segment']}/"
+                assert prefix + "checkpoint" not in files
+                assert files[prefix + "trial_checkpoint"].is_file()
+                assert len(files[prefix + "colvar"].read_text().splitlines()) == (int(row["accepted_steps"]) // 5 + 1)
+            previous = row
+        assert offset == params["segment_steps"]
+    results = run_plan(definition, ["flux"], root, gmx="", emit=lambda _: None)
+    summary, artifacts = read_bundle(results["flux"], DataType.WE_FLUX)
+    assert summary["metadata"]["quantity"] == "observation_recycling_probability_flux"
+    assert summary["metadata"]["mean_flux_per_ps"] == pytest.approx(
+        sum(bool(row["observed_hit_ps"]) for row in events) / (.12 * params["iterations"]),
+    )
+    assert len(_table(artifacts["iteration_flux"])) == params["iterations"]
+
+
+def test_we_can_recycle_twice_inside_one_round_and_preserve_the_time_grid():
+    from types import SimpleNamespace
+
+    from workflow.research_rare_events import _propagate_we_walker
+
+    class Runner:
+        steps = 20
+
+        def __init__(self):
+            self.calls = []
+            self.hits = iter([5, 5, None])
+
+        def propagate(self, parent, *, absorbing, source_index, steps, discard_after_hit):
+            assert parent is None and absorbing == (1, 2) and discard_after_hit
+            self.calls.append((source_index, steps))
+            return SimpleNamespace(id=f"segment-{len(self.calls)}", first_hit_step=next(self.hits))
+
+    runner = Runner()
+    choices = iter([1, 0])
+    records = list(_propagate_we_walker(runner, None, 0, (1, 2), lambda: next(choices), recycle=True, observed=True))
+    assert runner.calls == [(0, 20), (1, 15), (0, 10)]
+    assert [piece[1:] for piece in records] == [
+        (0, 5, 5, None, 0, 1),
+        (5, 5, 5, "segment-1", 1, 0),
+        (10, 10, None, "segment-2", 0, None),
+    ]

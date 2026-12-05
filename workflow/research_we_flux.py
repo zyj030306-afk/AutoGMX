@@ -9,6 +9,7 @@ from analysis.provenance import hash_file_sha256
 
 from .errors import ValidationError
 from .research_methods import DataType
+from .research_pulling import numeric_xvg
 from .research_stochastic_paths import distance_bounds, inside
 from .research_tasks import read_bundle
 
@@ -51,12 +52,29 @@ def _source_distribution(manifest, target):
     return normalized
 
 
+def _observed_piece(row, files, steps, stride, dt, target, endpoint, hit):
+    offset, accepted = int(row["start_offset_steps"]), int(row["accepted_steps"])
+    if (not 0 <= offset < offset + accepted <= steps or offset % stride or accepted % stride
+            or (not hit and offset + accepted != steps)):
+        raise ValueError("piece grid")
+    prefix = f"segments/{row['segment']}/"
+    samples = numeric_xvg(files[prefix + "colvar"], columns=2)
+    if (len(samples) != accepted // stride + 1
+            or any(not _close(t, j * stride * dt) or d < 0 for j, (t, d) in enumerate(samples))
+            or any(inside(d, target) for _, d in samples[:-1])
+            or not _close(samples[-1][1], endpoint) or inside(samples[-1][1], target) != hit):
+        raise ValueError("native observation grid")
+    return offset, offset + accepted
+
+
 def _read_recycling_run(path):
     manifest, files = read_bundle(path, DataType.WE_RECYCLE_RUN)
     metadata = manifest["metadata"]
     try:
+        semantics = metadata["time_semantics"]
+        observed = semantics == "target_checked_at_each_observation"
         if (metadata["method"] != "weighted_ensemble_recycle"
-                or metadata["time_semantics"] != "target_checked_at_segment_endpoints"):
+                or not (observed or semantics == "target_checked_at_segment_endpoints")):
             raise ValueError("ensemble")
         duration = float(metadata["segment_duration_ps"])
         iterations = metadata["iterations_run"]
@@ -69,37 +87,70 @@ def _read_recycling_run(path):
         if metadata["ensemble"] != expected_ensemble:
             raise ValueError("ensemble")
         parameters = metadata["parameters"]
+        target_interval = duration
+        if observed:
+            steps, stride = parameters["segment_steps"], parameters["observation_stride"]
+            if (type(steps) is not int or type(stride) is not int or not 0 < stride <= steps
+                    or steps % stride or parameters.get("recycling_detection") != "observed"):
+                raise ValueError("observed protocol")
+            dt = duration / steps
+            target_interval = dt * stride
+            if not _close(float(metadata["target_observation_interval_ps"]), target_interval):
+                raise ValueError("observation interval")
+        elif parameters.get("recycling_detection", "endpoint") != "endpoint":
+            raise ValueError("endpoint protocol")
         hashes = metadata["input_sha256"]
         identity = (
             tuple(sorted(sources)),
             {name: hashes[name] for name in ("mdp", "topology", "index")},
             metadata["backend_sha256"], metadata["plumed_kernel_sha256"],
             {key: value for key, value in parameters.items()
-             if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed", "source_bounds_nm"}},
-            target, duration,
+             if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed",
+                            "source_bounds_nm", "recycling_detection"}},
+            target, duration, semantics, target_interval,
         )
         weights, arrivals, lineage, parents = defaultdict(list), defaultdict(list), {}, {}
         source_assignments, recycle_assignments = {}, {}
         audited_sources = metadata.get("source_distribution") is not None
+        if observed and not audited_sources:
+            raise ValueError("observed source identity")
+        cursors, boundary = {}, set()
         with files["events"].open(newline="", encoding="ascii") as handle:
             for row in csv.DictReader(handle):
                 i, weight = int(row["iteration"]), float(row["weight"])
                 endpoint, start = float(row["end_distance_nm"]), float(row["start_ps"])
                 hit = inside(endpoint, target)
-                if (not 1 <= i <= iterations or not 0 < weight <= 1
-                        or not math.isfinite(endpoint) or endpoint < 0 or not _close(start, (i - 1) * duration)
-                        or bool(row["observed_hit_ps"]) != hit or
-                        (hit and not _close(float(row["observed_hit_ps"]), i * duration))):
-                    raise ValueError("event time or weight")
                 segment, parent, recycled = row["segment"], row["parent_segment"], row["recycled_from"]
-                if (not segment or segment in lineage or (i == 1 and (parent or recycled))
-                        or (i > 1 and (bool(parent) == bool(recycled)
-                                      or lineage.get(parent or recycled) != (i - 1, bool(recycled))))):
+                if not 1 <= i <= iterations or not 0 < weight <= 1 or not math.isfinite(endpoint) or endpoint < 0:
+                    raise ValueError("event distance or weight")
+                offset_ps, finish_ps = 0.0, duration
+                new_walker = True
+                if observed:
+                    walker = int(row["walker"])
+                    offset, finish = _observed_piece(row, files, steps, stride, dt, target, endpoint, hit)
+                    offset_ps, finish_ps = offset * dt, finish * dt
+                    key = i, walker
+                    previous = cursors.get(key)
+                    new_walker = offset == 0
+                    if (walker < 1 or (new_walker and (previous is not None or walker != len(weights[i]) + 1))
+                            or (not new_walker and (parent or previous != (recycled, offset, weight)))):
+                        raise ValueError("piece lineage or weight")
+                    cursors[key] = segment, finish, weight
+                    if finish == steps:
+                        boundary.add(segment)
+                if (not _close(start, (i - 1) * duration + offset_ps) or bool(row["observed_hit_ps"]) != hit
+                        or (hit and not _close(float(row["observed_hit_ps"]), (i - 1) * duration + finish_ps))):
+                    raise ValueError("event time")
+                if (not segment or segment in lineage
+                        or (new_walker and i == 1 and (parent or recycled))
+                        or (new_walker and i > 1 and (bool(parent) == bool(recycled)
+                            or lineage.get(parent or recycled) != (i - 1, bool(recycled))
+                            or (observed and (parent or recycled) not in boundary)))):
                     raise ValueError("lineage")
                 if audited_sources:
                     source = int(row["source_configuration"]) if row["source_configuration"] else None
                     destination = int(row["recycle_to_configuration"]) if row["recycle_to_configuration"] else None
-                    if (bool(source) != (i == 1 or bool(recycled)) or bool(destination) != hit
+                    if (bool(source) != ((new_walker and i == 1) or bool(recycled)) or bool(destination) != hit
                             or any(not 1 <= index <= len(sources) for index in (source, destination) if index is not None)
                             or (recycled and source != recycle_assignments.get(recycled))):
                         raise ValueError("source assignment")
@@ -107,9 +158,12 @@ def _read_recycling_run(path):
                     recycle_assignments[segment] = destination
                 lineage[segment] = i, hit
                 parents[segment] = parent
-                weights[i].append(weight)
+                if new_walker:
+                    weights[i].append(weight)
                 if hit:
                     arrivals[i].append(weight)
+        if observed and any(finish != steps for _, finish, _ in cursors.values()):
+            raise ValueError("incomplete walker duration")
 
         flux, cumulative = [], 0.0
         with files["weights"].open(newline="", encoding="ascii") as handle:
@@ -212,8 +266,10 @@ def estimate_we_flux(_method, inputs, params, folder, _gmx, command):
         interval = [float(value) for value in np.quantile(np.sum(weights * means, axis=1), [.025, .975])]
     rate = average if params["stationarity_reviewed"] and average > 0 else None
     return {"run_flux": summary, "iteration_flux": profile}, {
-        "quantity": "endpoint_recycling_probability_flux",
-        "first_iteration": first, "last_iteration": last, "target_observation_interval_ps": duration,
+        "quantity": ("observation_recycling_probability_flux" if protocol[-2] == "target_checked_at_each_observation"
+                     else "endpoint_recycling_probability_flux"),
+        "first_iteration": first, "last_iteration": last, "target_observation_interval_ps": protocol[-1],
+        "resampling_interval_ps": duration,
         "independent_runs": len(runs), "mean_flux_per_ps": average, "flux_interval_95_per_ps": interval,
         "interval_method": "bayesian_bootstrap_over_independent_runs" if interval is not None else None,
         "source_protocol": ("weighted_coordinate_mixture_fresh_maxwell_velocities" if len(protocol[0]) > 1

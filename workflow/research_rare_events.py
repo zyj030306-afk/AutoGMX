@@ -31,8 +31,30 @@ def resample_weighted_bin(entries, count, random):
             for i in range(count)]
 
 
+def _propagate_we_walker(runner, parent, source, target, draw_source, *, recycle, observed):
+    """Yield each accepted piece and its recycled or continuing state."""
+    offset = 0
+    while offset < runner.steps:
+        remaining = runner.steps - offset
+        segment = runner.propagate(parent if source is None else None, absorbing=target if observed or not recycle else None,
+                                   source_index=source if source is not None else 0, steps=remaining,
+                                   discard_after_hit=observed)
+        if recycle and not observed:
+            hit = remaining if inside(segment.end_distance, target) else None
+        else:
+            hit = segment.first_hit_step
+        if hit == 0:
+            raise ValidationError("WE 原生传播的起点已位于目标态。")
+        destination = draw_source() if recycle and hit is not None else None
+        consumed = hit if observed and hit is not None else remaining
+        yield segment, offset, consumed, hit, parent.id if parent is not None and source is not None else None, source, destination
+        offset += consumed
+        parent, source = segment, destination
+
+
 def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
     recycle = method == "weighted_ensemble_recycle"
+    observed = recycle and params["recycling_detection"] == "observed"
     target = distance_bounds(params["target_bounds_nm"], "WE 目标态")
     edges = params["bin_edges_nm"]
     if (not 1 <= len(edges) <= 63 or any(type(edge) not in (int, float) or not 0 < edge <= 1e6 for edge in edges)
@@ -46,7 +68,8 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
     source_models = freeze_recycling_sources(inputs, folder, command) if recycle else []
     paths = tuple(path for _, path, _, _ in source_models) if recycle else (inputs["structure"],)
     probabilities = tuple(probability for _, _, probability, _ in source_models) if recycle else (1.0,)
-    runner = StochasticSegments(inputs, params, folder, gmx, command, random, limit=budget, source_paths=paths)
+    native_limit = min(4096, budget * (params["segment_steps"] // params["observation_stride"])) if observed else budget
+    runner = StochasticSegments(inputs, params, folder, gmx, command, random, limit=native_limit, source_paths=paths)
     source_bounds = params.get("source_bounds_nm")
     if source_bounds:
         source_bounds = distance_bounds(source_bounds, "WE 源态")
@@ -79,34 +102,33 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
         event_fields = ["iteration", "segment", "parent_segment", "weight", "start_ps", "observed_hit_ps", "end_distance_nm"]
         if recycle:
             event_fields.extend(("recycled_from", "source_configuration", "recycle_to_configuration"))
+        if observed:
+            event_fields.extend(("walker", "start_offset_steps", "accepted_steps"))
         rows.writerow(event_fields)
         choices.writerow(["iteration", "bin", "parent_segment", "parent_weight", "copies", "combined_child_weight"])
         for iteration in range(1, iterations+1):
             command.emit(f"WE 迭代 {iteration}/{iterations} · {len(walkers)} 个轨迹副本")
             bins = defaultdict(list)
             arrivals = []
-            for (parent, source_index), weight in walkers:
-                reinjection = parent is not None and source_index is not None
-                lineage = parent.id if reinjection else None
-                segment = runner.propagate(parent if source_index is None else None,
-                                           absorbing=None if recycle else target,
-                                           source_index=source_index if source_index is not None else 0)
+            for walker, ((parent, source_index), weight) in enumerate(walkers, 1):
                 start_step = (iteration - 1) * runner.steps
-                hit = (runner.steps if inside(segment.end_distance, target) else None) if recycle else segment.first_hit_step
-                if hit == 0:
-                    raise ValidationError("发现已吸收的端点进入下一 WE 迭代。")
-                if hit is not None:
-                    arrivals.append(weight)
-                next_source = draw_source() if recycle and hit is not None else None
+                for segment, offset, consumed, hit, lineage, source, next_source in _propagate_we_walker(
+                    runner, parent, source_index, target, draw_source, recycle=recycle, observed=observed,
+                ):
+                    if hit is not None:
+                        arrivals.append(weight)
+                    distance = segment.first_hit_distance if observed and hit is not None else segment.end_distance
+                    event = (iteration, segment.id, segment.parent, weight, (start_step + offset) * runner.dt,
+                             (start_step + offset + hit) * runner.dt if hit is not None else None, distance)
+                    if recycle:
+                        event += (lineage, source + 1 if source is not None else None,
+                                  next_source + 1 if next_source is not None else None)
+                    if observed:
+                        event += (walker, offset, consumed)
+                    rows.writerow(event)
                 if recycle or hit is None:
                     bin_distance = runner.source_distances[next_source] if next_source is not None else segment.end_distance
                     bins[bisect_right(edges, bin_distance)].append(((segment, next_source), weight))
-                event = (iteration, segment.id, segment.parent, weight, start_step * runner.dt,
-                         (start_step + hit) * runner.dt if hit is not None else None, segment.end_distance)
-                if recycle:
-                    event += (lineage, source_index + 1 if source_index is not None else None,
-                              next_source + 1 if next_source is not None else None)
-                rows.writerow(event)
             incoming = len(walkers)
             live = [(segment, weight) for entries in bins.values() for segment, weight in entries]
             reached, remaining = math.fsum(arrivals), math.fsum(weight for _, weight in live)
@@ -157,7 +179,9 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
         ensemble = ("endpoint_recycling_coordinate_mixture_maxwell_velocities" if len(paths) > 1
                     else "endpoint_recycling_fixed_coordinates_maxwell_velocities")
         return {**files, "population": population}, {
-            **metadata, "ensemble": ensemble, "time_semantics": "target_checked_at_segment_endpoints",
+            **metadata, "ensemble": ensemble,
+            "time_semantics": "target_checked_at_each_observation" if observed else "target_checked_at_segment_endpoints",
+            "target_observation_interval_ps": (runner.stride if observed else runner.steps) * runner.dt,
             "source_distance_nm": runner.source_distance, "source_distribution": distribution,
             "source_bounds_nm": list(source_bounds) if source_bounds else None, "cumulative_arriving_weight": absorbed,
             "plumed_kernel_sha256": hash_file_sha256(runner.kernel[0]) if runner.kernel else None,

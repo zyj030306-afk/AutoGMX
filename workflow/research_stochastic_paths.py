@@ -24,6 +24,7 @@ class Segment:
     initial_distance: float
     end_distance: float
     first_hit_step: int | None
+    first_hit_distance: float | None
 
 
 def distance_bounds(values, label):
@@ -89,19 +90,23 @@ class StochasticSegments:
         self.kernel = [Path(self.environment["PLUMED_KERNEL"])] if self.environment else []
         self.tmpi = re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", version) is not None
         self.inputs, self.params, self.folder, self.gmx, self.command = inputs, params, folder, gmx, command
+        self.limit = limit
         self.seeds = iter(randomness.sample(range(1, 2**31), limit * 2))
         self.artifacts = {}
         self.series = []
 
-    def propagate(self, parent=None, *, absorbing=None, source_index=0):
+    def propagate(self, parent=None, *, absorbing=None, source_index=0, steps=None, discard_after_hit=False):
         self.command.runner.raise_if_cancelled()
+        if len(self.series) >= self.limit:
+            raise ValidationError("WE 原生传播调用数达到上限。请减少轮数或缩短每轮传播长度。")
+        steps = self.steps if steps is None else steps
         tag = f"s{len(self.series)+1:05d}"
         directory = self.folder / "segments" / tag
         directory.mkdir(parents=True)
         plumed, colvar = directory / "plumed.dat", directory / "COLVAR"
         plumed.write_text(self.plumed, encoding="ascii")
         ld_seed, gen_seed = next(self.seeds), next(self.seeds)
-        settings = {**self.base, "nsteps": self.steps, "init-step": 0, "tinit": 0, "comm-mode": "none",
+        settings = {**self.base, "nsteps": steps, "init-step": 0, "tinit": 0, "comm-mode": "none",
                     "gen-vel": "no" if parent else "yes", "continuation": "yes" if parent else "no",
                     "gen-temp": self.params["temperature_K"], "gen-seed": gen_seed, "ld-seed": ld_seed,
                     "nstxout-compressed": self.stride, "compressed-x-grps": "", "nstxout": 0, "nstvout": 0,
@@ -113,7 +118,7 @@ class StochasticSegments:
                                  extra_files={"colvar": colvar}, resume=False, tmpi=self.tmpi,
                                  plumed_inputs=self.kernel, engine_env=self.environment)
         fields, count = _plumed_table(colvar)
-        grid = self.steps // self.stride + 1
+        grid = steps // self.stride + 1
         if fields != ["time", "d"] or count != grid:
             raise ValidationError("原生分段距离记录的列或帧数与计划不符。")
         rows = numeric_xvg(colvar, columns=2)
@@ -124,10 +129,20 @@ class StochasticSegments:
         expected = parent.end_distance if parent else self.source_distances[source_index]
         if not math.isclose(first, expected, rel_tol=0, abs_tol=2e-6):
             raise ValidationError("新分段的起始 CV 与源构象或父检查点不相同。")
-        hit = (next((i*self.stride for i, (_, distance) in enumerate(rows) if inside(distance, absorbing)), None)
-               if absorbing is not None else None)
-        item = Segment(tag, parent.id if parent else None, files["checkpoint"], files["structure"], first, last, hit)
-        self.artifacts.update({f"segments/{tag}/{role}": path for role, path in {**files, "plumed_input": plumed}.items()})
+        hit = (next(((i * self.stride, distance) for i, (_, distance) in enumerate(rows)
+                     if inside(distance, absorbing)), (None, None)) if absorbing is not None else (None, None))
+        item = Segment(tag, parent.id if parent else None, files["checkpoint"], files["structure"], first, last, *hit)
+        if discard_after_hit and hit[0] is not None and hit[0] < steps:
+            # Expose the speculative tail only as raw trial evidence. A trial
+            # checkpoint after the first hit is never passed to a future leg.
+            outputs = {f"trial_{role}": path for role, path in files.items()}
+            used = directory / "accepted-colvar.xvg"
+            with used.open("w", encoding="ascii") as handle:
+                handle.writelines(f"{time:.12g} {distance:.12g}\n" for time, distance in rows[:hit[0] // self.stride + 1])
+            outputs["colvar"] = used
+        else:
+            outputs = files
+        self.artifacts.update({f"segments/{tag}/{role}": path for role, path in {**outputs, "plumed_input": plumed}.items()})
         self.series.append((item, ld_seed, None if parent else gen_seed))
         return item
 
