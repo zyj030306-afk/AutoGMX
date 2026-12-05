@@ -20,8 +20,10 @@ def extract_trajectory_gro(gmx, command, target, tpr, trajectory, *, time_ps=Non
         required.append(index)
         args.extend(["-fr", index.name])
         stdin += "0\n"
-    else:
+    elif time_ps is not None:
         args.extend(["-dump", str(time_ps)])
+    elif trajectory.suffix.casefold() != ".cpt":
+        raise ValidationError("多帧轨迹须指定帧或提取时间。")
     command(args, cwd=target.parent, stdin=stdin, required_inputs=required, expected_outputs=[target])
     title = target.read_text(encoding="utf-8", errors="replace").splitlines()[0]
     actual = re.search(r"\bt=\s*([-+\d.eE]+)", title)

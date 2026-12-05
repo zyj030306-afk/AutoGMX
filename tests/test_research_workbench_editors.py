@@ -163,3 +163,48 @@ def test_catalog_dialog_filters_and_binds_a_portable_result(tmp_path, keep_qappl
     finally:
         deadline.stop()
         dialog.deleteLater()
+
+
+def test_blank_graph_can_bind_and_unbind_without_blocking_separate_tasks(monkeypatch, keep_qapplication_alive):
+    from PySide6.QtWidgets import QInputDialog
+
+    from app.gui.research_page import ResearchPage
+    from workflow.research_methods import METHODS
+    from workflow.research_wsl import transport_definition
+
+    page = ResearchPage()
+    labels = iter([METHODS["umbrella"].label, METHODS["trajectory_frame"].label, METHODS["structure_view"].label])
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *_args: (next(labels), True))
+    try:
+        page._add_graph_task()
+        page._add_graph_task()
+        page._add_graph_task()
+        page._set_graph_binding("structure_view-1", "structure", "trajectory_frame-1")
+        assert page.dependency_graph.canvas.definition.node("structure_view-1").depends_on == ("trajectory_frame-1",)
+        page._set_graph_binding("structure_view-1", "structure")
+        assert page.dependency_graph.canvas.definition.node("structure_view-1").depends_on == ()
+        with pytest.raises(ValidationError, match="缺少"):
+            page._definition(selected={"structure_view-1"})
+        page.drafts["structure_view-1"]["inputs"]["structure"] = "ready.gro"
+        checked = page._definition(selected={"structure_view-1"})
+        assert checked.node("trajectory_frame-1").metadata["research_incomplete"]
+        assert checked.node("structure_view-1").params["inputs"]["structure"].endswith("ready.gro")
+        assert checked.node("umbrella-1").metadata["research_incomplete"]
+        if Path.cwd().drive:
+            forwarded = transport_definition(checked, "Ubuntu")
+            assert forwarded["tasks"][0]["parameters"] == {}
+            remote = compile_plan(forwarded, Path.cwd(), required_tasks={"structure_view-1"})
+            assert remote.node("umbrella-1").metadata["research_incomplete"]
+    finally:
+        page.deleteLater()
+
+
+def test_target_observation_reports_sampled_duration_and_window():
+    from workflow.research_target_state import summarize_target_trace
+
+    states = [0, 1, 1, 0, 1, 1, 1]
+    params = {"target_duration_ps": 2., "target_samples": 2, "target_fraction": 2/3}
+    for rule, expected in (("first", 1), ("hold", 6), ("consecutive", 2), ("occupancy", 2), ("entries", 4)):
+        outcome = summarize_target_trace(enumerate(states), {**params, "target_rule": rule}, 1., lambda: None)
+        assert outcome["target_first_hit_ps"] == 1
+        assert outcome["target_rule_satisfied_ps"] == expected

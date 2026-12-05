@@ -59,7 +59,8 @@ def test_native_rest2_matches_three_term_energy_partition_and_swaps(tmp_path, la
         **({"plumed_kernel": kernel} if ladder else {})}, "parameters": {
             "steps": 200, "stride": 10, "exchange_steps": 20, "mpi_ranks": len(scales),
             "temperature_K": 300, "hot_group": "Hot", **({"scales": scales} if ladder else {"scale": scales[-1]})}},
-        {"id": "demux", "method": "exchange_demux", "inputs": {"rest2": {"task": "rx"}}}]
+        {"id": "demux", "method": "exchange_demux", "inputs": {"rest2": {"task": "rx"}}},
+        {"id": "pick", "method": "sampling_conformation", "inputs": {"rest2": {"task": "rx"}}}]
     plan = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
     root = tmp_path / "runs"
     result = run_plan(plan, ["rx"], root, gmx=gmx, emit=lambda _: None)
@@ -90,6 +91,12 @@ def test_native_rest2_matches_three_term_energy_partition_and_swaps(tmp_path, la
     assert min(map(abs, (solute, cold, cross))) > .01
     assert actual == pytest.approx([scale * solute + math.sqrt(scale) * cross + cold for scale in scales], abs=5e-4)
     run_plan(plan, ["demux"], root, gmx="", emit=lambda _: None)
+    picked = run_plan(plan, ["pick"], root, gmx=gmx, emit=lambda _: None)
+    frame, _ = read_bundle(picked["pick"], DataType.STRUCTURE)
+    assert frame["metadata"]["rest2_scale"] == 1.0
+    assert frame["metadata"]["slot_index"] == 0
+    assert frame["metadata"]["frame_number"] == 21
+    assert frame["metadata"]["atom_count"] == 4
 
 
 @pytest.mark.integration

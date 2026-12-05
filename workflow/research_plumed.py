@@ -71,13 +71,58 @@ def validate_metad_cvs(cvs, method=None):
             raise ValidationError(f"CV {i}：{exc}") from exc
 
 
+def _linear_terms(row):
+    if set(row) & {"atoms", "groups", "r0_nm"}:
+        raise ValidationError("线性组合通过 terms 定义各分量。")
+    terms = row.get("terms")
+    if not isinstance(terms, list) or not 2 <= len(terms) <= 8:
+        raise ValidationError("线性组合需要 2–8 个非周期分量。")
+    units = set()
+    for term in terms:
+        if not isinstance(term, dict) or set(term) - {"kind", "atoms", "groups", "r0_nm", "coefficient"}:
+            raise ValidationError("线性组合分量需要基本 CV 与 coefficient。")
+        kind = term.get("kind")
+        if not isinstance(kind, str) or kind not in METAD_CV_TYPES or kind == "torsion":
+            raise ValidationError("线性组合分量可使用距离、质心距离、键角或平滑配位数。")
+        coefficient = finite_number(term.get("coefficient"), "线性组合系数")
+        if coefficient == 0:
+            raise ValidationError("线性组合系数须非零。")
+        _validate_cv_definition({k: v for k, v in {**term, "sigma": 1.0}.items() if k != "coefficient"})
+        units.add(METAD_CV_TYPES[kind][2])
+    if len(units) != 1:
+        raise ValidationError("线性组合分量应具有相同单位。")
+    return terms, next(iter(units))
+
+
 def _validate_cv_definition(row):
-    if not isinstance(row, dict) or set(row) - {"kind", "atoms", "groups", "sigma", "r0_nm", *_WALL_PARAMETERS}:
+    if not isinstance(row, dict) or set(row) - {"kind", "atoms", "groups", "terms", "sigma", "r0_nm", *_WALL_PARAMETERS}:
         raise ValidationError("CV 包含无法识别的参数。")
     kind = row.get("kind")
-    if not isinstance(kind, str) or kind not in METAD_CV_TYPES:
-        raise ValidationError(f"CV 类型须为 {'、'.join(METAD_CV_TYPES)}。")
-    _, count, unit = METAD_CV_TYPES[kind]
+    if kind == "linear":
+        _, unit = _linear_terms(row)
+    elif not isinstance(kind, str) or kind not in METAD_CV_TYPES or "terms" in row:
+        raise ValidationError(f"CV 类型须为 {'、'.join(METAD_CV_TYPES)} 或 linear。")
+    else:
+        _, count, unit = METAD_CV_TYPES[kind]
+        _validate_basic_cv(row, kind, count)
+    sigma = finite_number(row.get("sigma"), f"sigma ({unit})", positive=True)
+    limits = {bound: finite_number(row[bound], f"{bound} ({unit})") for bound in ("lower", "upper") if bound in row}
+    strength = None
+    if limits:
+        if kind == "torsion":
+            raise ValidationError("周期性扭转角需要专用边界定义，不能使用常规上下壁。")
+        lower, upper = limits.get("lower"), limits.get("upper")
+        if (kind != "linear" and any(value < 0 or (unit == "rad" and value > math.pi) for value in limits.values())) or (
+            lower is not None and upper is not None and upper <= lower
+        ):
+            raise ValidationError("墙位置须匹配 CV 单位及定义域，且下壁小于上壁。")
+        strength = finite_number(row.get("wall_kappa"), "wall_kappa", positive=True)
+    elif "wall_kappa" in row:
+        raise ValidationError("启用墙势力常数时必须指定下壁或上壁。")
+    return sigma, limits, strength, unit
+
+
+def _validate_basic_cv(row, kind, count):
     if kind in GROUP_CV_TYPES:
         selectors = row.get("groups")
         if not isinstance(selectors, list) or len(selectors) != 2 or "atoms" in row:
@@ -103,21 +148,38 @@ def _validate_cv_definition(row):
         finite_number(row.get("r0_nm"), "配位数 R₀ (nm)", positive=True)
     elif "r0_nm" in row:
         raise ValidationError("只有配位数 CV 使用 R₀。")
-    sigma = finite_number(row.get("sigma"), f"sigma ({unit})", positive=True)
-    limits = {bound: finite_number(row[bound], f"{bound} ({unit})") for bound in ("lower", "upper") if bound in row}
-    strength = None
-    if limits:
-        if kind == "torsion":
-            raise ValidationError("周期性扭转角需要专用边界定义，不能使用常规上下壁。")
-        lower, upper = limits.get("lower"), limits.get("upper")
-        if any(value < 0 or (unit == "rad" and value > math.pi) for value in limits.values()) or (
-            lower is not None and upper is not None and upper <= lower
-        ):
-            raise ValidationError("墙位置须匹配 CV 单位及定义域，且下壁小于上壁。")
-        strength = finite_number(row.get("wall_kappa"), "wall_kappa", positive=True)
-    elif "wall_kappa" in row:
-        raise ValidationError("启用墙势力常数时必须指定下壁或上壁。")
-    return sigma, limits, strength
+
+
+def cv_definition_lines(row, label, groups, atom_count):
+    lines = []
+    kind = row["kind"]
+    if kind == "linear":
+        terms = row["terms"]
+        labels = [f"{label}term{i}" for i in range(1, len(terms) + 1)]
+        for term, name in zip(terms, labels):
+            lines.extend(cv_definition_lines(term, name, groups, atom_count))
+        coefficients = ",".join(str(float(term["coefficient"])) for term in terms)
+        lines.append(f"{label}: COMBINE ARG={','.join(labels)} COEFFICIENTS={coefficients} "
+                     f"POWERS={','.join('1' for _ in terms)} PERIODIC=NO")
+        return lines
+    action, count, _ = METAD_CV_TYPES[kind]
+    if kind in GROUP_CV_TYPES:
+        group_a, group_b = (resolve_atom_selection(group, groups, atom_count) for group in row["groups"])
+        if set(group_a).intersection(group_b):
+            raise ValidationError("两个原子组不得共享原子。")
+        if kind == "coordination":
+            lines.append(f"{label}: COORDINATION GROUPA={_atom_list(group_a)} GROUPB={_atom_list(group_b)} "
+                         f"R_0={float(row['r0_nm'])} D_0=0 NN=6 MM=12")
+        else:
+            lines.extend(f"{label}{letter}: COM ATOMS={_atom_list(values)}"
+                         for letter, values in (("a", group_a), ("b", group_b)))
+            lines.append(f"{label}: DISTANCE ATOMS={label}a,{label}b")
+    else:
+        atoms = resolve_atom_selection(row["atoms"], groups, atom_count)
+        if len(atoms) != count:
+            raise ValidationError(f"{kind} 需要 {count} 个原子。")
+        lines.append(f"{label}: {action} ATOMS={_atom_list(atoms)}")
+    return lines
 
 
 def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered, acceleration=False):
@@ -127,25 +189,8 @@ def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered, accele
     labels, widths, wall_biases, units = [], [], [], []
     for ordinal, row in enumerate(cvs, 1):
         label = f"cv{ordinal}"
-        sigma, limits, strength = _validate_cv_definition(row)
-        kind = row["kind"]
-        action, count, unit = METAD_CV_TYPES[kind]
-        if kind in GROUP_CV_TYPES:
-            group_a, group_b = (resolve_atom_selection(group, groups, atom_count) for group in row["groups"])
-            if set(group_a).intersection(group_b):
-                raise ValidationError("两个原子组不得共享原子。")
-            if kind == "coordination":
-                lines.append(f"{label}: COORDINATION GROUPA={_atom_list(group_a)} GROUPB={_atom_list(group_b)} "
-                             f"R_0={float(row['r0_nm'])} D_0=0 NN=6 MM=12")
-            else:
-                lines.extend(f"{label}{letter}: COM ATOMS={_atom_list(values)}"
-                             for letter, values in (("a", group_a), ("b", group_b)))
-                lines.append(f"{label}: DISTANCE ATOMS={label}a,{label}b")
-        else:
-            atoms = resolve_atom_selection(row["atoms"], groups, atom_count)
-            if len(atoms) != count:
-                raise ValidationError(f"{kind} 需要 {count} 个原子。")
-            lines.append(f"{label}: {action} ATOMS={_atom_list(atoms)}")
+        sigma, limits, strength, unit = _validate_cv_definition(row)
+        lines.extend(cv_definition_lines(row, label, groups, atom_count))
         labels.append(label)
         units.append(unit)
         widths.append(sigma)
@@ -323,6 +368,12 @@ def run_plumed(method, inputs, params, folder, gmx, command):
                 "r: RMSD REFERENCE=target-reference.pdb TYPE=OPTIMAL NOPBC\n"
                 f"pull: MOVINGRESTRAINT ARG=r STEP0=0 AT0={start} KAPPA0={k} STEP1={steps} AT1={stop} KAPPA1={k}\n"
                 f"PRINT ARG=r,pull.bias,pull.work STRIDE={params['colvar_stride']} FILE=COLVAR\n")
+        if params["target_mode"] != "disabled":
+            from .research_target_state import tmd_target_deck
+
+            text += tmd_target_deck(params, read_index_atom_groups(inputs["index"]),
+                                    len(_structure_atoms(inputs["structure"])))
+            outputs["target_trace"] = folder / "TARGET_TRACE"
         native_inputs.append(target)
         metadata.update({"interpretation": "Driven RMSD path. Target accessibility is not established.",
                          "target_rmsd_nm": stop, "topology_sha256": hash_file_sha256(inputs["topology"])})
@@ -341,13 +392,19 @@ def run_plumed(method, inputs, params, folder, gmx, command):
                 "nstxout-compressed": params["stride"], "compressed-x-grps": ""}
     files = run_native_stage(folder, method, gmx, command, params, settings=settings, gro=inputs["structure"],
                              top=inputs["topology"], ndx=inputs["index"], plumed=plumed, extra_files=outputs,
-                             resume=False, tmpi=tmpi, plumed_inputs=native_inputs, engine_env=environment)
+                             resume=False, tmpi=tmpi, plumed_inputs=native_inputs, engine_env=environment,
+                             require_final_structure=method != "tmd" or params["target_mode"] != "first")
     files["plumed_input"] = plumed
     native_log = folder / "PLUMED.OUT"
     if native_log.is_file():
         files["plumed_log"] = native_log
     if method == "tmd":
-        _, count, minimum, final = _plumed_table(files["colvar"], tracked="r")
+        min_rows = 1 if params["target_mode"] == "first" else 2
+        _, count, minimum, final = _plumed_table(files["colvar"], min_rows=min_rows, tracked="r")
+        if params["target_mode"] != "disabled":
+            from .research_target_state import audit_tmd_target
+
+            metadata.update(audit_tmd_target(files, params, dt, command, gmx))
         metadata.update({"colvar_rows": count, "minimum_rmsd_nm": minimum, "final_rmsd_nm": final,
                          "within_target_tolerance": minimum <= stop + params["target_tolerance_nm"]})
         files["target_reference"] = target

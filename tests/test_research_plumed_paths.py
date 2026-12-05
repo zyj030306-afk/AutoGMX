@@ -260,7 +260,11 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
             "smoothing_nm_minus2":100,"sigma_s":0.1,"frames_reviewed":True,
             "bias_path_deviation":True,"sigma_z_nm2":0.02}
     tasks = [
-        {"id":"meta","method":"metad","inputs":inputs,"parameters":metad},
+        {"id":"meta","method":"metad","inputs":inputs,"parameters":{
+            **metad, "cvs": [{"kind": "linear", "sigma": .03, "terms": [
+                {"kind": "distance", "atoms": [1, 2], "coefficient": 1},
+                {"kind": "distance", "atoms": [1, 4], "coefficient": -2},
+            ]}]}},
         {"id":"wt","method":"wt_metad","inputs":inputs,"parameters":{
             **metad,"temperature_K":300,"bias_factor":8,
             "cvs":[{"kind":"coordination","groups":[[1, 2], [3, 4]],"sigma":.1,"r0_nm":.4}]}},
@@ -280,6 +284,10 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
         info, files=read_bundle(out[key],DataType.BIASED)
         assert info["metadata"]["deposited_hills"] > 2
         assert files["colvar"].is_file()
+    linear_info, linear_files = read_bundle(out["meta"], DataType.BIASED)
+    first = next(line for line in linear_files["colvar"].read_text().splitlines() if not line.startswith("#"))
+    assert float(first.split()[1]) == pytest.approx(-.4, abs=.001)
+    assert linear_info["metadata"]["cv_units"] == ["nm"]
     wt_info, wt_files = read_bundle(out["wt"], DataType.BIASED)
     initial = next(row for row in wt_files["colvar"].read_text().splitlines() if not row.startswith("#"))
     expected = 2 / (1 + 1**6) + 2 / (1 + math.sqrt(2)**6)
@@ -398,3 +406,38 @@ def test_fes_plot_reuses_existing_grid_without_plumed(tmp_path, dims):
     assert data["metadata"]["grid_shape"] == [2] * dims
     assert files["png"].read_bytes().startswith(b"\x89PNG")
     assert files["pdf"].read_bytes().startswith(b"%PDF")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["observe", "first"])
+def test_native_tmd_compound_target_evidence(tmp_path, mode):
+    gmx = os.environ.get("AUTOGMX_TEST_PLUMED_GMX")
+    kernel = os.environ.get("AUTOGMX_TEST_PLUMED_KERNEL")
+    if not (gmx and kernel):
+        pytest.skip("Requires a patched local GROMACS and PLUMED kernel")
+    inputs = {**_make_structure(tmp_path), "plumed_kernel": kernel, "target": str(tmp_path / "target.gro")}
+    task = {"id": "tmd", "method": "tmd", "inputs": inputs, "parameters": {
+        "steps": 500, "stride": 1, "colvar_stride": 10, "target_check_stride": 1, "target_mode": mode,
+        "target_rule": "first" if mode == "first" else "hold", "target_duration_ps": .006,
+        "initial_rmsd_nm": .05, "force_constant": 300, "align_group": "Fit", "measure_group": "Measure",
+        "target_mapping_reviewed": True, "target_logic": "and",
+        "target_conditions": [{"kind": "rmsd", "upper": .1},
+                              {"kind": "distance", "atoms": [1, 2], "lower": .3, "upper": .5}],
+    }}
+    plan = compile_plan({"schema_version": 1, "tasks": [task]}, tmp_path)
+    bundles = run_plan(plan, ["tmd"], tmp_path / mode, gmx=gmx, emit=lambda _: None)
+    result, files = read_bundle(bundles["tmd"], DataType.BIASED)
+    metadata = result["metadata"]
+    assert metadata["target_first_hit_ps"] == 0
+    assert metadata["target_entries"] >= 1
+    assert files["target_trace"].is_file()
+    if mode == "first":
+        assert metadata["termination_reason"] == "target_reached"
+        assert metadata["final_integration_step"] < 500
+        assert "COMMITTED TO BASIN 1" in files["target_events"].read_text(encoding="utf-8")
+    else:
+        assert metadata["termination_reason"] == "step_limit"
+        assert metadata["final_integration_step"] == 500
+        assert metadata["target_rule_satisfied_ps"] == pytest.approx(.006)
+        assert "target_events" not in files
+    assert files["structure"].is_file()

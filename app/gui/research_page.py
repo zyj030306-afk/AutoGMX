@@ -113,13 +113,20 @@ class ResearchPage(QWidget):
         queue = self.workspaces.add_workspace("tasks", "任务与执行")
         graph = self.workspaces.add_workspace("dependencies", "依赖图")
         results = self.workspaces.add_workspace("log", "运行记录")
-        graph.addWidget(QLabel("先保存任务，再把右端圆点拖到下游任务并选择输入。"))
+        graph.addWidget(QLabel("添加任务草稿，从右端圆点拖到下游任务。双击任务可补充输入和参数。"))
         self.dependency_graph = ResearchGraphView()
         self.dependency_graph.connectionRequested.connect(self._connect_graph)
+        self.dependency_graph.editRequested.connect(self._edit_task)
         graph.addWidget(self.dependency_graph, 1)
+        graph_actions = QHBoxLayout()
+        add = QPushButton("添加任务草稿…")
+        add.clicked.connect(self._add_graph_task)
+        graph_actions.addWidget(add)
         unlink = QPushButton("解绑所选任务的输入…")
         unlink.clicked.connect(self._unlink_graph)
-        graph.addWidget(unlink)
+        graph_actions.addWidget(unlink)
+        graph_actions.addStretch()
+        graph.addLayout(graph_actions)
 
         find = QHBoxLayout()
         self.category = QComboBox()
@@ -326,6 +333,7 @@ class ResearchPage(QWidget):
                     "windows": '[{"center_nm": 0.5, "structure": "window.gro"}]',
                     "temperatures_K": '[300, 320, 340, 360]',
                     "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
+                    "target_conditions": '[{"kind": "rmsd", "upper": 0.1}]',
                     "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
                     "centers_nm": '[0.45, 0.50, 0.55]',
                     "source_bounds": '[[0.35, 0.45]]',
@@ -345,13 +353,21 @@ class ResearchPage(QWidget):
             field.setToolTip(" · ".join(part for part in (spec.native, spec.hint) if part))
             self.parameter_fields[name] = field
             widget = field
-            if name == "cvs":
+            if name in {"cvs", "target_conditions"}:
                 widget = QWidget()
                 row = QVBoxLayout(widget)
                 row.setContentsMargins(0, 0, 0, 0)
-                cv_editor = QPushButton("编辑 CV…")
+                cv_editor = QPushButton("编辑目标条件…" if name == "target_conditions" else "编辑 CV…")
                 cv_editor.clicked.connect(lambda _checked=False, target=field, key=method.id: self._edit_cvs(target, key))
                 row.addWidget(cv_editor)
+                row.addWidget(field)
+            elif name == "windows":
+                widget = QWidget()
+                row = QVBoxLayout(widget)
+                row.setContentsMargins(0, 0, 0, 0)
+                editor = QPushButton("编辑伞形窗口…")
+                editor.clicked.connect(lambda _checked=False, target=field: self._edit_umbrella_windows(target))
+                row.addWidget(editor)
                 row.addWidget(field)
             self.form.addRow(spec.label + (f"（{spec.unit}）" if spec.unit else ""), widget)
         self._set_fields({}, {})
@@ -445,7 +461,7 @@ class ResearchPage(QWidget):
             task_id = self.task_id.text().strip()
             edited = {"id": task_id, "method": method.id, "inputs": inputs, "parameters": values}
             combined = {**self.drafts, task_id: edited}
-            compile_plan({"schema_version": 1, "tasks": list(combined.values())}, self.base)
+            compile_plan({"schema_version": 1, "tasks": list(combined.values())}, self.base, draft=True)
         except (ValueError, WorkflowError) as exc:
             self.status.setText(str(exc))
             return
@@ -466,7 +482,27 @@ class ResearchPage(QWidget):
                 item = QTableWidgetItem(value)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.tasks.setItem(row, column, item)
-        self.dependency_graph.load(self._definition() if self.drafts else None)
+        self.dependency_graph.load(self._definition(draft=True) if self.drafts else None)
+
+    def _add_graph_task(self):
+        if self.busy():
+            return
+        labels = {method.label: key for key, method in METHODS.items()}
+        current = METHODS.get(self.method.currentData())
+        index = list(labels).index(current.label) if current is not None else 0
+        label, ok = QInputDialog.getItem(self, "添加任务草稿", "方法", list(labels), index, False)
+        if not ok:
+            return
+        method = labels[label]
+        reserved = {key.casefold() for key in self.drafts}
+        suffix = 1
+        while f"{method}-{suffix}" in reserved:
+            suffix += 1
+        task_id = f"{method}-{suffix}"
+        self.drafts[task_id] = {"id": task_id, "method": method, "inputs": {}}
+        self._refresh_table(self._selected())
+        self.dependency_graph.canvas.node_items[task_id].setSelected(True)
+        self.status.setText(f"已添加草稿 {task_id}")
 
     def _set_graph_binding(self, target, port, producer=None):
         if self.busy():
@@ -479,7 +515,7 @@ class ResearchPage(QWidget):
             sources[port] = {"task": producer}
         trials = {**self.drafts, target: {**draft, "inputs": sources}}
         try:
-            compile_plan({"schema_version": 1, "tasks": list(trials.values())}, self.base)
+            compile_plan({"schema_version": 1, "tasks": list(trials.values())}, self.base, draft=True)
         except (ValueError, WorkflowError) as exc:
             self.status.setText(str(exc))
             return
@@ -539,7 +575,11 @@ class ResearchPage(QWidget):
     def _edit_row(self, row, _column):
         if self.busy() or row < 0:
             return
-        task_id = self.tasks.item(row, 1).text()
+        self._edit_task(self.tasks.item(row, 1).text())
+
+    def _edit_task(self, task_id):
+        if self.busy():
+            return
         draft = self.drafts[task_id]
         self.search.clear()
         self.category.setCurrentIndex(0)
@@ -561,8 +601,18 @@ class ResearchPage(QWidget):
         self.drafts.pop(task)
         self._refresh_table(selected)
 
-    def _definition(self):
-        return compile_plan({"schema_version": 1, "tasks": list(self.drafts.values())}, self.base)
+    def _definition(self, *, draft=False, selected=None):
+        needed = None
+        if selected is not None:
+            needed = set(selected)
+            pending = list(needed)
+            while pending:
+                for source in self.drafts[pending.pop()].get("inputs", {}).values():
+                    if isinstance(source, dict) and source["task"] not in needed:
+                        pending.append(source["task"])
+                        needed.add(source["task"])
+        return compile_plan({"schema_version": 1, "tasks": list(self.drafts.values())}, self.base,
+                            draft=draft, required_tasks=needed)
 
     def _import(self):
         if self.busy():
@@ -593,6 +643,92 @@ class ResearchPage(QWidget):
                 Path(name).write_text(content, encoding="utf-8")
         except (OSError, ValueError, WorkflowError) as exc:
             self.status.setText(str(exc))
+
+    def _edit_umbrella_windows(self, field):
+        if self.busy():
+            return
+        method = METHODS["umbrella"]
+        try:
+            values = json.loads(field.toPlainText()) if field.toPlainText().strip() else []
+            if not isinstance(values, list) or len(values) > 250 or any(not isinstance(row, dict) for row in values):
+                raise ValueError("窗口须为包含至多 250 项的 JSON 列表。")
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+
+        keys = ("center_nm", "structure", "force_constant", "equilibration_steps", "steps")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("编辑伞形窗口")
+        dialog.resize(920, 450)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("起始构象留空时从已绑定的 SMD 轨迹提取。采样步数与力常数留空时使用任务参数。"))
+        table = QTableWidget(0, len(keys))
+        table.setHorizontalHeaderLabels(("中心（nm）", "起始坐标", "力常数", "平衡步数", "采样步数"))
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        layout.addWidget(table)
+
+        def add_window(entry=None):
+            if table.rowCount() >= 250:
+                return
+            entry = entry or {}
+            row = table.rowCount()
+            table.insertRow(row)
+            for column, key in enumerate(keys):
+                value = str(entry[key]) if key in entry else ""
+                if key == "structure":
+                    path = StructurePathEdit((".gro", ".pdb"))
+                    path.setText(value)
+                    widget = self._picker(path)
+                else:
+                    widget = QLineEdit(value)
+                table.setCellWidget(row, column, widget)
+            table.setCurrentCell(row, 0)
+
+        for value in values or [{}]:
+            add_window(value)
+        actions = QHBoxLayout()
+        add = QPushButton("添加窗口")
+        add.clicked.connect(lambda: add_window())
+        remove = QPushButton("移除窗口")
+        remove.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 else None)
+        actions.addWidget(add)
+        actions.addWidget(remove)
+        actions.addStretch()
+        layout.addLayout(actions)
+        status = QLabel()
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+
+        def apply():
+            windows = []
+            try:
+                for row in range(table.rowCount()):
+                    center = float(table.cellWidget(row, 0).text().strip())
+                    if not 0 <= center < float("inf"):
+                        raise ValueError("窗口中心须为有限的非负距离。")
+                    entry = {"center_nm": center}
+                    path = table.cellWidget(row, 1).findChild(QLineEdit).text().strip()
+                    if path:
+                        entry["structure"] = path
+                    for column, key in enumerate(keys[2:], 2):
+                        raw = table.cellWidget(row, column).text().strip()
+                        if raw:
+                            spec = method.parameters[key]
+                            entry[key] = spec.validate(key, spec.kind(raw))
+                    windows.append(entry)
+                if not windows or len({row["center_nm"] for row in windows}) != len(windows):
+                    raise ValueError("请填写至少一个窗口。各中心应互不重复。")
+            except (ValueError, WorkflowError) as exc:
+                status.setText(str(exc))
+                return
+            field.setPlainText(json.dumps(windows, ensure_ascii=False, indent=2))
+            dialog.accept()
+
+        buttons.accepted.connect(apply)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _import_window_pairs(self, target):
         dialog = QDialog(self)
@@ -667,10 +803,10 @@ class ResearchPage(QWidget):
         if self.busy():
             return
         try:
-            definition = self._definition()
             selected = self._selected()
             if not selected or not self.output.text().strip():
                 raise ValueError("请勾选要运行的任务，并选择输出目录。")
+            definition = self._definition(selected=selected)
             root = Path(self.output.text().strip()).expanduser().resolve()
         except (OSError, ValueError, WorkflowError) as exc:
             self.status.setText(str(exc))

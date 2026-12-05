@@ -53,6 +53,8 @@ def read_path_frames(path, atom_count, *, minimum_frames=2):
 
 
 def extract_tmd_path(_method, inputs, params, folder, gmx, command):
+    from analysis.research_exchange_trajectories import read_xtc_timestamps
+
     from .research_conformation import extract_trajectory_gro
     from .research_plumed import _reference_records, _structure_atoms
 
@@ -62,27 +64,24 @@ def extract_tmd_path(_method, inputs, params, folder, gmx, command):
     meta = manifest["metadata"]
     if meta.get("method") != "tmd" or "target_reference" not in files or "topology_sha256" not in meta:
         raise ValidationError("路径提取需要已登记的 TMD 原子映射与轨迹。")
-    schedule = meta["parameters"]
-    dt = meta["time_step_ps"]
-    begin, end = params["begin_ps"], params["end_ps"]
-    frame_ps = schedule["stride"] * dt
-    start_index = max(0, math.ceil((begin-5e-8)/frame_ps))
-    stop_index = min(schedule["steps"] // schedule["stride"], math.floor((end+5e-8)/frame_ps))
-    frames = params["milestones"]
-    if stop_index - start_index + 1 < frames:
-        raise ValidationError("时间范围中的轨迹帧少于所需里程碑数。")
-    indices = np.linspace(start_index, stop_index, frames, dtype=int)
     tpr, xtc = files["tpr"], files["trajectory"]
+    times_ps, _ = read_xtc_timestamps(xtc, command.runner.raise_if_cancelled)
+    begin, end = params["begin_ps"], params["end_ps"]
+    available = [i for i, time in enumerate(times_ps, 1) if begin - 5e-8 <= time <= end + 5e-8]
+    frames = params["milestones"]
+    if len(available) < frames:
+        raise ValidationError("时间范围中的实际轨迹帧少于所需里程碑数。")
+    indices = np.linspace(0, len(available) - 1, frames, dtype=int)
     atom_count = len(_structure_atoms(files["structure"]))
     _, weights = read_path_frames(files["target_reference"], atom_count, minimum_frames=1)
     path = folder / "path-reference.pdb"
     records, times = {}, []
     with path.open("w", encoding="ascii") as handle:
-        for position, frame in enumerate(indices, 1):
-            time = float(frame * frame_ps)
+        for position, index in enumerate(indices, 1):
+            frame = available[index]
             sample = folder / f"milestone-{position:03d}.gro"
-            _, atoms = extract_trajectory_gro(gmx, command, sample, tpr, xtc, time_ps=time,
-                                              tolerance_ps=max(1e-5, frame_ps/100))
+            time, atoms = extract_trajectory_gro(gmx, command, sample, tpr, xtc,
+                                                 time_ps=times_ps[frame - 1], frame_number=frame)
             if len(atoms) != atom_count:
                 raise ValidationError("里程碑与 TMD 体系的原子计数不一致。")
             handle.writelines(_reference_records(atoms, weights))

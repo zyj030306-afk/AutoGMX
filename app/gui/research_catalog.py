@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from workflow.errors import WorkflowError
-from workflow.research_catalog import ConformationEntry, scan_conformations
+from workflow.research_catalog import ConformationEntry, scan_conformations, verify_sampling_entry
 from workflow.research_tasks import read_conformation
 
 
@@ -197,11 +197,13 @@ class ResearchCatalogDialog(QDialog):
         if not entry.binding.startswith("@"):
             path = Path(entry.binding)
             try:
-                if path.suffix.casefold() == ".json":
+                if entry.source_manifest is not None:
+                    verify_sampling_entry(entry, self.suffixes)
+                elif path.suffix.casefold() == ".json":
                     read_conformation(path, self.suffixes)
                 elif path.suffix.casefold() not in self.suffixes or not path.is_file() or not path.stat().st_size:
                     raise ValueError("所选坐标不存在或格式不兼容。")
-            except (OSError, ValueError, WorkflowError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, WorkflowError) as exc:
                 self.status.setText(str(exc))
                 return
         self.binding = entry.binding

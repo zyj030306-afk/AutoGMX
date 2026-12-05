@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import math
+import os
 import re
 from random import Random
 from pathlib import Path
@@ -118,7 +120,8 @@ def write_mdp(mdp, settings):
 
 def run_native_stage(directory, name, gmx, command, params, *, settings, gro, top, ndx,
                      checkpoint=None, plumed=None, extra_files=None, resume=True, tmpi=True,
-                     native_pull=True, mdrun_args=(), plumed_inputs=(), engine_env=None, before_mdrun=None):
+                     native_pull=True, mdrun_args=(), plumed_inputs=(), engine_env=None, before_mdrun=None,
+                     require_final_structure=True):
     directory.mkdir(parents=True, exist_ok=True)
     mdp = directory / f"{name}.mdp"
     tpr, processed = (directory / f"{name}.{suffix}" for suffix in ("tpr", "processed.mdp"))
@@ -151,8 +154,9 @@ def run_native_stage(directory, name, gmx, command, params, *, settings, gro, to
     argv.extend(mdrun_args)
     if before_mdrun is not None:
         before_mdrun()
+    expected = [path for role, path in files.items() if role != "structure" or require_final_structure]
     command(argv, cwd=directory, required_inputs=required, checkpoint_paths=[files["checkpoint"]],
-            expected_outputs=list(files.values()), env=engine_env)
+            expected_outputs=expected, env=engine_env)
     files.update({"tpr": tpr, "mdp": mdp, "effective_mdp": processed})
     return files
 
@@ -205,47 +209,89 @@ def run_pulling(method, inputs, params, folder, gmx, command):
                 ))):
             raise ValidationError("SMD 路径的拓扑、索引或拉伸坐标定义与窗口不一致。")
         coords = numeric_xvg(path_files["pullx"], columns=2)
-    outputs = {}
-    rows = []
-    rng = Random(params["seed"])
-    seeds = iter(rng.sample(range(1, 2**31), 3 * len(params["windows"])))
-    for i, window in enumerate(params["windows"], 1):
-        prefix = f"window-{i:03d}"
-        directory = folder / prefix
-        directory.mkdir(exist_ok=True)
-        equil_base = {**base, "gen-seed": next(seeds), "ld-seed": next(seeds)}
-        sample_base = {**equil_base, "ld-seed": next(seeds)}
-        center = window["center_nm"]
-        coordinate = window.get("structure")
-        if coordinate is None:
-            time, value = min(coords, key=lambda pair: abs(pair[1] - center))
-            if abs(value - center) > params["selection_tolerance_nm"] or time in chosen_times:
+    workers = min(params["parallel_windows"], len(params["windows"]))
+    available_cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    if workers > 1 and (params["gpu"] or workers * params["threads"] > available_cpus):
+        raise ValidationError("并行伞形窗口仅支持 CPU，且并行窗口数乘以每窗口线程数不能超过可用逻辑 CPU。")
+    seeds = iter(Random(params["seed"]).sample(range(1, 2**31), 3 * len(params["windows"])))
+    jobs = []
+    for index, window in enumerate(params["windows"], 1):
+        prefix = f"window-{index:03d}"
+        time = None
+        if "structure" not in window:
+            time, value = min(coords, key=lambda pair: abs(pair[1] - window["center_nm"]))
+            if abs(value - window["center_nm"]) > params["selection_tolerance_nm"] or time in chosen_times:
                 raise ValidationError(f"{prefix} 找不到容差内的独立 SMD 帧。请调整窗口中心或导入构象。")
             chosen_times.add(time)
-            gro = directory / "seed.gro"
-            command([gmx, "trjconv", "-s", str(path_files["tpr"]), "-f", str(path_files["trajectory"]),
-                     "-dump", str(time), "-o", str(gro)], cwd=directory, stdin="0\n",
-                    required_inputs=[path_files["tpr"], path_files["trajectory"]], expected_outputs=[gro])
-            outputs[f"{prefix}/seed"] = gro
-        else:
-            gro = Path(coordinate)
         if params["stride"] > window["steps"]:
             raise ValidationError(f"{prefix} 输出间隔不能超过采样步数。")
+        jobs.append((prefix, window, time, next(seeds), next(seeds), next(seeds)))
+
+    def run_window(job):
+        prefix, window, time, velocity_seed, equil_seed, sample_seed = job
+        directory = folder / prefix
+        directory.mkdir(exist_ok=True)
+        command.emit(f"{prefix} · 开始，中心 {window['center_nm']:g} nm")
+        outputs = {}
+        if time is not None:
+            from .research_conformation import extract_trajectory_gro
+
+            gro = directory / "seed.gro"
+            extract_trajectory_gro(gmx, command, gro, path_files["tpr"], path_files["trajectory"], time_ps=time)
+            outputs[f"{prefix}/seed"] = gro
+        else:
+            gro = Path(window["structure"])
+        equil_base = {**base, "gen-seed": velocity_seed, "ld-seed": equil_seed}
+        sample_base = {**equil_base, "ld-seed": sample_seed}
+        center = window["center_nm"]
         checkpoint = None
         if window["equilibration_steps"]:
+            command.emit(f"{prefix} · 平衡")
             equil = pull_settings(equil_base, params, center=center, rate=0, steps=window["equilibration_steps"],
                                   k=window["force_constant"], restart=False)
             equilibrated = run_native_stage(directory, "equil", gmx, command, params, settings=equil,
-                                      gro=gro, **source_md)
+                                            gro=gro, **source_md)
             gro, checkpoint = equilibrated["structure"], equilibrated["checkpoint"]
             outputs.update({f"{prefix}/equil/{key}": value for key, value in equilibrated.items() if value.is_file()})
+        command.emit(f"{prefix} · 生产采样")
         settings = pull_settings(sample_base, params, center=center, rate=0, steps=window["steps"],
                                  k=window["force_constant"], restart=checkpoint is not None)
         files = run_native_stage(directory, "sample", gmx, command, params, settings=settings,
-                           gro=gro, checkpoint=checkpoint, **source_md)
-        numeric_xvg(files["pullx"], columns=2)
+                                 gro=gro, checkpoint=checkpoint, **source_md)
+        samples = numeric_xvg(files["pullx"], columns=2)
+        if len(samples) != window["steps"] // params["stride"] + 1:
+            raise ValidationError(f"{prefix} 的原生采样点数与计划不符。")
         outputs.update({f"{prefix}/{role}": file for role, file in files.items()})
-        rows.append({"center_nm": center, "tpr": f"{prefix}/tpr", "pullx": f"{prefix}/pullx",
-                     "source_time_ps": time if coordinate is None else None})
-    return outputs, {"windows": rows, "time_step_ps": dt, "time_semantics": "static_harmonic_windows",
+        command.emit(f"{prefix} · 已完成")
+        return outputs, {"center_nm": center, "tpr": f"{prefix}/tpr", "pullx": f"{prefix}/pullx",
+                         "source_time_ps": time}
+
+    def reported_window(job):
+        try:
+            return run_window(job)
+        except Exception as exc:
+            command.emit(f"{job[0]} · 未完成：{exc}")
+            raise
+
+    total_ps = dt * sum(window["steps"] + window["equilibration_steps"] for window in params["windows"])
+    command.emit(f"伞形采样 · {len(jobs)} 个窗口 / {workers} 个并行 / 总模拟时间 {total_ps:g} ps")
+    if workers == 1:
+        results = [reported_window(job) for job in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="autogmx-umbrella") as pool:
+            futures = [pool.submit(reported_window, job) for job in jobs]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
+            results = [future.result() for future in futures]
+    outputs, rows = {}, []
+    for files, row in results:
+        outputs.update(files)
+        rows.append(row)
+    return outputs, {"windows": rows, "parallel_windows": workers, "total_simulation_ps": total_ps,
+                     "time_step_ps": dt, "time_semantics": "static_harmonic_windows",
                      "interpretation": "Verify equilibrium, overlap and uncertainty before interpreting a PMF."}

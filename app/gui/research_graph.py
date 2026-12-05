@@ -20,6 +20,7 @@ class _OutputPort(QGraphicsEllipseItem):
 
 class ResearchGraphView(QGraphicsView):
     connectionRequested = Signal(str, str)
+    editRequested = Signal(str)
 
     def __init__(self, parent=None):
         canvas = WorkflowGraphCanvas()
@@ -70,6 +71,16 @@ class ResearchGraphView(QGraphicsView):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        item = self.itemAt(event.position().toPoint())
+        while item is not None and not isinstance(item, WorkflowNodeItem):
+            item = item.parentItem()
+        if item is not None and event.button() == Qt.LeftButton:
+            self.editRequested.emit(item.node_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         if self.port is None:

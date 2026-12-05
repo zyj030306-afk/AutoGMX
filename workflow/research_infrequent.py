@@ -22,7 +22,9 @@ def basin_bounds(source, target, cvs):
             if not isinstance(row, list) or len(row) != 2:
                 raise ValidationError("盆地的每一项须为 [下界, 上界]。")
             low, high = [finite_number(item, "盆地边界") for item in row]
-            domain = {"torsion": (-math.pi, math.pi), "angle": (0, math.pi)}.get(cv["kind"], (0, math.inf))
+            domain = {"torsion": (-math.pi, math.pi), "angle": (0, math.pi), "linear": (-math.inf, math.inf)}.get(
+                cv["kind"], (0, math.inf),
+            )
             if not domain[0] <= low < high <= domain[1]:
                 raise ValidationError("盆地边界需递增且位于 CV 定义域内。周期扭角暂仅支持不跨 ±π 的区间。")
             bounds.append((low, high))

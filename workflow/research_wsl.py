@@ -41,7 +41,7 @@ def transport_definition(definition, distribution):
         sources = {key: linux_binding(value, distribution) if isinstance(value, str) else value
                    for key, value in node.params["inputs"].items()}
         effective = dict(node.params["parameters"])
-        if node.kind == "umbrella":
+        if node.kind == "umbrella" and not node.metadata.get("research_incomplete"):
             effective["windows"] = [{**item, "structure": linux_binding(item["structure"], distribution)}
                                     if "structure" in item else item for item in effective["windows"]]
         tasks.append({"id": node.id, "method": node.kind, "inputs": sources, "parameters": effective})
@@ -49,6 +49,8 @@ def transport_definition(definition, distribution):
 
 
 def run_in_wsl(definition, selected, root, *, distribution, python, gmx, stop_scope, emit):
+    if definition.metadata.get("research_draft"):
+        raise ValidationError("请先完成草稿的输入与参数校验。")
     if os.name != "nt":
         raise DependencyError("WSL 执行只适用于 Windows。")
     if not re.fullmatch(r"[\w .-]+", distribution) or distribution.startswith("-"):
@@ -60,7 +62,9 @@ def run_in_wsl(definition, selected, root, *, distribution, python, gmx, stop_sc
         raise DependencyError("此入口需要 AutoGMX 源码目录，供 WSL 中的 Python 读取。")
     destination = linux_binding(str(root), distribution)
     token = f"AUTOGMX_WSL_RESULT_{uuid4().hex}:"
+    validated = [node.id for node in definition.nodes if not node.metadata.get("research_incomplete")]
     payload = {"plan": transport_definition(definition, distribution), "selected": sorted(selected),
+               "required_tasks": validated,
                "root": destination, "gmx": gmx.removeprefix(WSL_PREFIX), "stop_scope": stop_scope, "token": token}
     args = build_wsl_command([python.removeprefix(WSL_PREFIX), "-u", "-m", "workflow.research_wsl"],
                              WslSettings(distribution=distribution, conda_enabled=False),
@@ -107,7 +111,8 @@ def main():
     os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
     code = 0
     try:
-        plan = compile_plan(raw["plan"], root)
+        required = raw.get("required_tasks")
+        plan = compile_plan(raw["plan"], root, required_tasks=set(required) if required is not None else None)
         result = run_plan(plan, raw["selected"], root, gmx=raw["gmx"], stop_scope=raw["stop_scope"])
         response = {"status": "passed", "results": {key: file.relative_to(root).as_posix()
                                                     for key, file in result.items()}}

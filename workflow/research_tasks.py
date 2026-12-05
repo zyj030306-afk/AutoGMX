@@ -58,8 +58,9 @@ def _native_file(raw):
     return checked_file(Path(raw))
 
 
-def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
-    """Resolve external paths and reject incompatible or implicit task edges."""
+def compile_plan(raw: object, base: Path, *, draft: bool = False,
+                 required_tasks: Collection[str] | None = None) -> WorkflowDefinition:
+    """Validate typed task edges. Drafts defer required input and method checks until execution."""
     if (not isinstance(raw, dict) or set(raw) != {"schema_version", "tasks"}
             or type(raw["schema_version"]) is not int or raw["schema_version"] != _VERSION):
         raise ValidationError("需要 schema_version=1 且包含 tasks 的科研工作流。")
@@ -88,10 +89,11 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
         if not isinstance(sources, dict) or sources.keys() - method.inputs.keys() or not isinstance(parameters, dict):
             raise ValidationError(f"{task_id} 的输入端口或参数字典无效。")
         inputs, dependencies = {}, []
+        missing = []
         for role, spec in method.inputs.items():
             if role not in sources:
                 if spec.required:
-                    raise ValidationError(f"{task_id} 缺少 {role}（{spec.label}）。")
+                    missing.append(f"{role}（{spec.label}）")
                 continue
             source = sources[role]
             if isinstance(source, dict):
@@ -109,57 +111,84 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
                     inputs[role] = _plan_file(source, base, spec.binding_suffixes)
                 except ValidationError as exc:
                     raise ValidationError(f"{task_id}.{role} · {exc}") from exc
-        effective = method.normalize(parameters)
-        if "cvs" in effective:
-            from .research_plumed import validate_metad_cvs
+        if draft:
+            if parameters.keys() - method.parameters.keys():
+                raise ValidationError(f"{task_id} 包含未注册参数。")
+            effective = {key: method.parameters[key].validate(key, value) for key, value in parameters.items()}
+            nodes.append(NodeDefinition(task_id, method.id, method.label, tuple(dependencies),
+                                        {"inputs": inputs, "parameters": effective}))
+            continue
+        try:
+            if missing:
+                raise ValidationError(f"{task_id} 缺少 {missing[0]}。")
+            effective = method.normalize(parameters)
+            if "cvs" in effective:
+                from .research_plumed import validate_metad_cvs
 
-            validate_metad_cvs(effective["cvs"], method.id)
-        if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
-            raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
-        if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and len({"topology", "hybrid", "boresch"} & inputs.keys()) != 1:
-            raise ValidationError(f"{task_id} 需要一份直接输入或已登记拓扑。")
-        if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and "hybrid" not in inputs and not {"structure", "index"} <= inputs.keys():
-            raise ValidationError(f"{task_id} 需要起始坐标和原子组索引。")
-        if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
-            raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
-        if method.id == "fes_conformation" and len({"sampling", "exchange_sampling"} & inputs.keys()) != 1:
-            raise ValidationError(f"{task_id} 需要选择一种 FES 的原始采样结果。")
-        if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
-                and len({"path", "references"} & set(inputs)) != 1):
-            raise ValidationError(f"{task_id} 需要一个来源：已登记的路径参考清单或多帧 PDB。")
-        if method.id == "umbrella":
-            windows = effective["windows"]
-            if not 2 <= len(windows) <= 250:
-                raise ValidationError("伞形采样需要 2–250 个窗口。")
-            bound = []
-            for window in windows:
-                if not isinstance(window, dict) or set(window) - {
-                    "center_nm", "structure", "force_constant", "steps", "equilibration_steps",
-                }:
-                    raise ValidationError("伞形窗口需要 center_nm，可覆盖起始结构、力常数和步数。")
-                center = window.get("center_nm")
-                try:
-                    valid_center = type(center) in (int, float) and math.isfinite(center) and center >= 0
-                except OverflowError:
-                    valid_center = False
-                if not valid_center:
-                    raise ValidationError("center_nm 必须是有限的非负距离。")
-                entry = {"center_nm": center}
-                if "structure" in window:
-                    entry["structure"] = _plan_file(window["structure"], base, (".gro", ".pdb"))
-                elif "path" not in inputs:
-                    raise ValidationError("每个窗口需要 structure，或提供可提取窗口的 SMD 路径。")
-                for key in ("force_constant", "steps", "equilibration_steps"):
-                    entry[key] = method.parameters[key].validate(key, window.get(key, effective[key]))
-                bound.append(entry)
-            if len({row["center_nm"] for row in bound}) != len(bound):
-                raise ValidationError("每个窗口中心必须唯一。")
-            effective["windows"] = sorted(bound, key=lambda item: item["center_nm"])
+                validate_metad_cvs(effective["cvs"], method.id)
+            if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
+                raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
+            if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and len({"topology", "hybrid", "boresch"} & inputs.keys()) != 1:
+                raise ValidationError(f"{task_id} 需要一份直接输入或已登记拓扑。")
+            if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and "hybrid" not in inputs and not {"structure", "index"} <= inputs.keys():
+                raise ValidationError(f"{task_id} 需要起始坐标和原子组索引。")
+            if method.id in {"exchange_report", "exchange_demux", "hamiltonian_overlap"} and len(inputs) != 1:
+                raise ValidationError(f"{task_id} 需要且仅需要一种真实副本交换结果。")
+            if method.id == "sampling_conformation" and len(inputs) != 1:
+                raise ValidationError(f"{task_id} 需要且仅需要一种已登记采样结果。")
+            if method.id == "fes_conformation" and len({"sampling", "exchange_sampling"} & inputs.keys()) != 1:
+                raise ValidationError(f"{task_id} 需要选择一种 FES 的原始采样结果。")
+            if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
+                    and len({"path", "references"} & set(inputs)) != 1):
+                raise ValidationError(f"{task_id} 需要一个来源：已登记的路径参考清单或多帧 PDB。")
+            if method.id == "tmd":
+                from .research_target_state import validate_tmd_targets
+
+                validate_tmd_targets(effective)
+            if method.id == "umbrella":
+                windows = effective["windows"]
+                if not 1 <= len(windows) <= 250:
+                    raise ValidationError("伞形采样需要 1–250 个窗口。计算 PMF 时须提供至少两个窗口。")
+                workers = min(effective["parallel_windows"], len(windows))
+                if workers > 1 and effective["gpu"]:
+                    raise ValidationError("多个伞形窗口并行仅支持 CPU；使用 GPU 时请将并行窗口数设为 1。")
+                bound = []
+                for window in windows:
+                    if not isinstance(window, dict) or set(window) - {
+                        "center_nm", "structure", "force_constant", "steps", "equilibration_steps",
+                    }:
+                        raise ValidationError("伞形窗口需要 center_nm，可覆盖起始结构、力常数和步数。")
+                    center = window.get("center_nm")
+                    try:
+                        valid_center = type(center) in (int, float) and math.isfinite(center) and center >= 0
+                    except OverflowError:
+                        valid_center = False
+                    if not valid_center:
+                        raise ValidationError("center_nm 必须是有限的非负距离。")
+                    entry = {"center_nm": center}
+                    if "structure" in window:
+                        entry["structure"] = _plan_file(window["structure"], base, (".gro", ".pdb"))
+                    elif "path" not in inputs:
+                        raise ValidationError("每个窗口需要 structure，或提供可提取窗口的 SMD 路径。")
+                    for key in ("force_constant", "steps", "equilibration_steps"):
+                        entry[key] = method.parameters[key].validate(key, window.get(key, effective[key]))
+                    bound.append(entry)
+                if len({row["center_nm"] for row in bound}) != len(bound):
+                    raise ValidationError("每个窗口中心必须唯一。")
+                effective["windows"] = sorted(bound, key=lambda item: item["center_nm"])
+        except ValidationError:
+            if required_tasks is None or task_id in required_tasks:
+                raise
+            nodes.append(NodeDefinition(task_id, method.id, method.label, tuple(dependencies),
+                                        {"inputs": inputs, "parameters": parameters},
+                                        metadata={"research_incomplete": True}))
+            continue
         nodes.append(NodeDefinition(task_id, method.id, method.label, tuple(dependencies),
                                     {"inputs": inputs, "parameters": effective},
                                     metadata={"capability_scope": [task_id]}))
     try:
-        return WorkflowDefinition("advanced-research", "advanced-research", _VERSION, tuple(nodes))
+        return WorkflowDefinition("advanced-research", "advanced-research", _VERSION, tuple(nodes),
+                                  metadata={"research_draft": True} if draft else {})
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
 
@@ -294,6 +323,9 @@ def run_plan(
     stop_scope: str | None = None,
 ) -> dict[str, Path]:
     """Run selected nodes, with verified existing dependencies and no implicit MD."""
+    if definition.metadata.get("research_draft"):
+        raise ValidationError("请先完成草稿的输入与参数校验。")
+
     from analysis.research_analysis import run_endpoint, run_trajectory
     from analysis.research_binding import run_binding_cycle, run_rbfe_closure
     from analysis.research_bpmd import run_bpmd_score
@@ -327,6 +359,7 @@ def run_plan(
         run_cluster_conformation, run_fel_conformation, run_state_conformation, run_trajectory_frame, run_vina_conformation,
     )
     from .research_fes_conformation import run_fes_conformation
+    from .research_sampling_conformation import run_sampling_conformation
     from .research_fep import run_fep
     from .research_hybrid_topology import run_hybrid_topology
     from .research_terminal_topology import run_terminal_topology
@@ -350,6 +383,8 @@ def run_plan(
     for node_id in reversed(definition.topological_order()):
         if node_id in active:
             active.update(definition.node(node_id).depends_on)
+    if any(definition.node(node_id).metadata.get("research_incomplete") for node_id in active):
+        raise ValidationError("所选任务或其上游仍缺少有效的输入或参数。")
     needs_binary = any(METHODS[definition.node(node).kind].commands for node in selected)
     binary = shutil.which(gmx) if needs_binary and gmx else None
     binary = str(Path(binary).resolve()) if binary else ""
@@ -414,7 +449,7 @@ def run_plan(
                   "exchange_report": run_exchange_report, "exchange_demux": run_exchange_demux,
                   "exchange_energy": run_exchange_energy, "hamiltonian_overlap": run_hamiltonian_overlap,
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
-                  "trajectory_frame": run_trajectory_frame,
+                  "trajectory_frame": run_trajectory_frame, "sampling_conformation": run_sampling_conformation,
                   "cluster_conformation": run_cluster_conformation, "fel_conformation": run_fel_conformation,
                   "fes_conformation": run_fes_conformation, "state_conformation": run_state_conformation,
                   "vina_conformation": run_vina_conformation,

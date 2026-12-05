@@ -79,7 +79,14 @@ def test_real_gromacs_research_workflow(tmp_path):
     gmx = os.environ.get("AUTOGMX_RESEARCH_TEST_GMX")
     if not gmx:
         pytest.skip("Set AUTOGMX_RESEARCH_TEST_GMX to a thread-MPI GROMACS executable")
+    from workflow.research_catalog import scan_conformations, verify_sampling_entry
+
     raw = _plan(tmp_path)
+    if (getattr(os, "process_cpu_count", os.cpu_count)() or 1) > 1:
+        raw["tasks"][1]["parameters"]["parallel_windows"] = 2
+    raw["tasks"].append({"id": "window_frame", "method": "sampling_conformation",
+                         "inputs": {"windows": {"task": "us"}},
+                         "parameters": {"source_index": 2, "selection": "frame", "frame_number": 3}})
     definition = compile_plan(raw, tmp_path)
     root = tmp_path / "results with spaces"
     with pytest.raises(ValidationError, match="需要 us 的已验证结果"):
@@ -93,6 +100,18 @@ def test_real_gromacs_research_workflow(tmp_path):
     assert windows["metadata"]["windows"][1]["source_time_ps"] is not None
     assert "pull-coord1-k = 150" in window_files["window-001/mdp"].read_text()
     assert "nsteps = 2200" in window_files["window-002/mdp"].read_text()
+    picked = run_plan(definition, ["window_frame"], root, gmx=gmx)
+    result, artifacts = read_bundle(picked["window_frame"], DataType.STRUCTURE)
+    assert result["metadata"]["window_index"] == 2
+    assert result["metadata"]["frame_number"] == 3
+    assert result["metadata"]["time_ps"] == pytest.approx(.04)
+    assert result["metadata"]["center_nm"] == pytest.approx(.53)
+    assert len(artifacts["structure"].read_text().splitlines()) == 5
+    assert windows["metadata"]["parallel_windows"] == raw["tasks"][1]["parameters"].get("parallel_windows", 1)
+    entries = [item for item in scan_conformations([root], (".gro",)) if item.source_manifest == bundles["us"]]
+    assert len(entries) == 2
+    for entry in entries:
+        verify_sampling_entry(entry, (".gro",))
     pmf, pmf_files = read_bundle(bundles["wham"], DataType.PMF)
     assert pmf["metadata"]["adjacent_histogram_overlap"][0] > 0.01
     assert pmf_files["csv"].read_text().splitlines()[0] == "distance_nm,pmf_kj_mol"

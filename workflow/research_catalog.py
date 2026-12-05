@@ -7,7 +7,11 @@ import json
 from math import isfinite
 from pathlib import Path
 
-from .research_methods import DataType, METHODS
+from analysis.provenance import hash_file_sha256
+
+from .errors import ValidationError
+from .research_methods import DataType, METHODS, SAMPLING_CONFORMATION_SOURCES
+from .research_sampling_conformation import sampling_description, sampling_prefixes
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,8 @@ class ConformationEntry:
     rank: int | None = None
     energy: float | None = None
     energy_unit: str = ""
+    source_manifest: Path | None = None
+    source_role: str = ""
 
 
 def _value(payload, key):
@@ -39,6 +45,47 @@ def _value(payload, key):
 def _integer(payload, key):
     value = _value(payload, key)
     return int(value) if value is not None and value.is_integer() and 0 <= value < 2**31 else None
+
+
+def _catalog_coordinate(manifest, record, suffixes):
+    source = record["path"]
+    if not isinstance(source, str) or not isinstance(record["sha256"], str):
+        return None
+    coordinate = (manifest.parent / source).resolve()
+    if (coordinate.is_relative_to(manifest.parent) and coordinate.suffix.casefold() in suffixes
+            and coordinate.is_file()):
+        return coordinate
+    return None
+
+
+def verify_sampling_entry(entry, suffixes):
+    payload = json.loads(entry.source_manifest.read_text(encoding="utf-8"))
+    record = payload["files"][entry.source_role]
+    coordinate = _catalog_coordinate(entry.source_manifest, record, suffixes)
+    if (coordinate is None or str(coordinate) != entry.binding
+            or hash_file_sha256(coordinate) != record["sha256"]):
+        raise ValidationError("窗口或槽位的末状态坐标与采样清单不一致。请刷新构象目录。")
+
+
+def _sampling_entries(manifest, root, label, payload, suffixes):
+    metadata, files = payload["metadata"], payload["files"]
+    method = metadata.get("method")
+    for key, (kind, expected, method_label) in SAMPLING_CONFORMATION_SOURCES.items():
+        if payload.get("type") != kind.value or (expected is not None and method != expected):
+            continue
+        for prefix in sampling_prefixes(key, files).values():
+            role = f"{prefix}structure"
+            if role not in files:
+                continue
+            coordinate = _catalog_coordinate(manifest, files[role], suffixes)
+            if coordinate is None:
+                continue
+            description, _ = sampling_description(key, prefix, metadata)
+            name = " / ".join(part for part in (label, description, "末状态") if part)
+            yield coordinate, ConformationEntry(
+                str(coordinate), str(root), name, METHODS[method].label if method in METHODS else method_label,
+                coordinate.suffix.casefold(), source_manifest=manifest, source_role=role,
+            )
 
 
 def scan_conformations(roots, suffixes, cancelled=lambda: False):
@@ -71,15 +118,17 @@ def scan_conformations(roots, suffixes, cancelled=lambda: False):
                 if not manifest.is_relative_to(root) or manifest in entries:
                     continue
                 payload = json.loads(manifest.read_text(encoding="utf-8"))
-                if not isinstance(payload, dict) or payload.get("schema_version") != 1 or payload.get("type") != DataType.STRUCTURE.value:
+                if not isinstance(payload, dict) or payload.get("schema_version") != 1:
                     continue
-                source = payload["files"]["structure"]["path"]
+                label = f"{manifest.parent.parent.name} / {manifest.parent.name}"
+                if payload.get("type") != DataType.STRUCTURE.value:
+                    entries.update(_sampling_entries(manifest, root, label, payload, suffixes))
+                    continue
                 metadata = payload["metadata"]
-                if not isinstance(source, str) or not isinstance(metadata, dict):
+                if not isinstance(metadata, dict):
                     continue
-                coordinate = (manifest.parent / source).resolve()
-                if (not coordinate.is_relative_to(manifest.parent) or coordinate.suffix.casefold() not in suffixes
-                        or not coordinate.is_file()):
+                coordinate = _catalog_coordinate(manifest, payload["files"]["structure"], suffixes)
+                if coordinate is None:
                     continue
                 method = METHODS.get(metadata.get("method"))
                 energy = _value(metadata, "relative_energy")
@@ -88,12 +137,12 @@ def scan_conformations(roots, suffixes, cancelled=lambda: False):
                     if energy is None and (candidate := _value(metadata, field)) is not None:
                         energy, unit = candidate, fallback_unit
                 entries[manifest] = ConformationEntry(
-                    str(manifest), str(root), f"{manifest.parent.parent.name} / {manifest.parent.name}",
+                    str(manifest), str(root), label,
                     method.label if method else str(metadata.get("method", "")), coordinate.suffix.casefold(),
                     frame=_integer(metadata, "frame_number"), time=_value(metadata, "time_ps"),
                     cluster=_integer(metadata, "cluster_id"), state=_integer(metadata, "state_id"), rank=_integer(metadata, "pose_rank"),
                     energy=energy, energy_unit=unit if isinstance(unit, str) else "",
                 )
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError, OverflowError):
                 continue
     return sorted(entries.values(), key=lambda entry: (entry.project.casefold(), entry.name.casefold()))
