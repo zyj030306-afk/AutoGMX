@@ -398,7 +398,7 @@ _EXCHANGE_INPUTS = {key: Input(f"已有 {label} 结果", kind, (".json",), requi
                     for key, (kind, _, label) in EXCHANGE_SOURCES.items()}
 SAMPLING_CONFORMATION_SOURCES = MappingProxyType({
     **EXCHANGE_SOURCES,
-    "windows": (DataType.WINDOWS, "umbrella", "距离伞形采样"),
+    "windows": (DataType.WINDOWS, ("umbrella", "umbrella_extend"), "距离伞形采样"),
     "path_windows": (DataType.PATH_WINDOWS, "path_umbrella", "路径伞形采样"),
     "smd": (DataType.SMD, "smd", "SMD"),
     "biased": (DataType.BIASED, None, "TMD / MetaD"),
@@ -967,6 +967,14 @@ METHODS = MappingProxyType({method.id: method for method in (
                                             maximum=2**31-1, native="nsteps"),
             "selection_tolerance_nm": Parameter("路径取帧距离容差", float, "nm", default=0.05, minimum=1e-9,
                                                 native="trjconv -dump")},
+           DataType.WINDOWS, checkpoint_resume=True, validation_status="native_smoke"),
+    Method("umbrella_extend", "独立延长伞形窗口 · Extend Umbrella Window", Category.SIMULATION,
+           Execution.SAMPLING, "GROMACS", ("convert-tpr", "mdrun", "trjconv"),
+           {"windows": Input("已完成的原生伞形采样", DataType.WINDOWS, (".json",))},
+           {"window_index": Parameter("源窗口编号（从 1 开始）", int, default=1, minimum=1, maximum=250),
+            "additional_steps": Parameter("额外生产采样步数", int, "step", minimum=1, maximum=2**31-1,
+                                          native="convert-tpr -nsteps"),
+            **{key: _DYNAMICS[key] for key in ("threads", "gpu", "checkpoint_minutes")}},
            DataType.WINDOWS, checkpoint_resume=True, validation_status="native_smoke"),
     Method("awh", "加速权重直方图 · AWH 距离采样", Category.SIMULATION, Execution.SAMPLING,
            "GROMACS", ("grompp", "mdrun"),

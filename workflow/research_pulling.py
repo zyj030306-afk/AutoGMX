@@ -118,6 +118,11 @@ def write_mdp(mdp, settings):
         _write_text_atomic(mdp, mdp_text)
 
 
+def uses_thread_mpi(gmx, command):
+    version = command([gmx, "--version"], timeout=30, echo_output=False)
+    return bool(re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", version.stdout + version.stderr))
+
+
 def run_native_stage(directory, name, gmx, command, params, *, settings, gro, top, ndx,
                      checkpoint=None, plumed=None, extra_files=None, resume=True, tmpi=True,
                      native_pull=True, mdrun_args=(), plumed_inputs=(), engine_env=None, before_mdrun=None,
@@ -179,7 +184,7 @@ def _work(files, out: Path, rate: float) -> None:
 
 def run_pulling(method, inputs, params, folder, gmx, command):
     base, dt = _pull_base(inputs, params)
-    source_md = {"top": inputs["topology"], "ndx": inputs["index"]}
+    source_md = {"top": inputs["topology"], "ndx": inputs["index"], "tmpi": uses_thread_mpi(gmx, command)}
     if method == "smd":
         rate = params["rate_nm_ps"]
         if rate == 0 or params["stride"] > params["steps"]:

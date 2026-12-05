@@ -11,7 +11,7 @@ from analysis.provenance import hash_file_sha256
 
 from .errors import ValidationError
 from .research_methods import DataType, METHODS, SAMPLING_CONFORMATION_SOURCES
-from .research_sampling_conformation import sampling_description, sampling_prefixes
+from .research_sampling_conformation import sampling_description, sampling_method_matches, sampling_prefixes
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ def _sampling_entries(manifest, root, label, payload, suffixes):
     metadata, files = payload["metadata"], payload["files"]
     method = metadata.get("method")
     for key, (kind, expected, method_label) in SAMPLING_CONFORMATION_SOURCES.items():
-        if payload.get("type") != kind.value or (expected is not None and method != expected):
+        if payload.get("type") != kind.value or not sampling_method_matches(expected, method):
             continue
         for prefix in sampling_prefixes(key, files).values():
             role = f"{prefix}structure"

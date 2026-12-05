@@ -44,6 +44,7 @@
 | reus_mbar | REUS 距离自由能 · MBAR | 自由能 · Free Energy | free_energy_estimation | sampling=gromacs_reus_sampling | wham_pmf | SciPy | WSL 外部 MPI 小体系实跑 |
 | smd | 导向分子动力学 · SMD | 构象转变与路径 · Transition Path；分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | nonequilibrium_pull_path | GROMACS | 本机原生小体系或独立渲染实跑 |
 | umbrella | 静态距离伞形采样 · Umbrella Sampling | 分子动力学模拟 · MD Simulation | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；path=nonequilibrium_pull_path（可选） | equilibrium_umbrella_windows | GROMACS | 本机原生小体系或独立渲染实跑 |
+| umbrella_extend | 独立延长伞形窗口 · Extend Umbrella Window | 分子动力学模拟 | enhanced_sampling | 原生 GROMACS 伞形窗口采样清单及检查点 | equilibrium_umbrella_windows | GROMACS convert-tpr / mdrun | 从单窗口检查点继续、保留历史帧和该批次的 PMF 输入 |
 | awh | 加速权重直方图 · AWH 距离采样 | 分子动力学模拟 · MD Simulation；自由能 · Free Energy | enhanced_sampling | topology=molecular_topology；index=index_groups；mdp=gromacs_parameter_file；structure=molecular_structure | gromacs_awh_sampling | GROMACS | 本机原生小体系或独立渲染实跑 |
 | awh_pmf | 提取 AWH 自由能 · AWH PMF | 自由能 · Free Energy | free_energy_estimation | sampling=gromacs_awh_sampling | wham_pmf | GROMACS | 本机原生小体系或独立渲染实跑 |
 | umbrella_mbar | 一维伞形 PMF · MBAR | 自由能 · Free Energy | free_energy_estimation | windows=equilibrium_umbrella_windows | wham_pmf | SciPy / GROMACS | 解析/可手算数据检查 |

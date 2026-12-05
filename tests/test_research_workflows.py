@@ -87,6 +87,10 @@ def test_real_gromacs_research_workflow(tmp_path):
     raw["tasks"].append({"id": "window_frame", "method": "sampling_conformation",
                          "inputs": {"windows": {"task": "us"}},
                          "parameters": {"source_index": 2, "selection": "frame", "frame_number": 3}})
+    raw["tasks"].append({"id": "extend", "method": "umbrella_extend", "inputs": {"windows": {"task": "us"}},
+                         "parameters": {"window_index": 2, "additional_steps": 50}})
+    raw["tasks"].append({"id": "wham_extended", "method": "wham", "inputs": {"windows": {"task": "extend"}},
+                         "parameters": {"temperature_K": 300, "bins": 20}})
     definition = compile_plan(raw, tmp_path)
     root = tmp_path / "results with spaces"
     with pytest.raises(ValidationError, match="需要 us 的已验证结果"):
@@ -112,6 +116,15 @@ def test_real_gromacs_research_workflow(tmp_path):
     assert len(entries) == 2
     for entry in entries:
         verify_sampling_entry(entry, (".gro",))
+    extended = run_plan(definition, ["extend", "wham_extended"], root, gmx=gmx)
+    continuation, assets = read_bundle(extended["extend"], DataType.WINDOWS)
+    assert continuation["metadata"]["initial_steps"] == 2200
+    assert continuation["metadata"]["total_steps"] == 2250
+    assert continuation["metadata"]["source_window_index"] == 2
+    assert "nsteps = 2250" in assets["window-002/mdp"].read_text()
+    assert assets["window-001/pullx"].read_bytes() == window_files["window-001/pullx"].read_bytes()
+    assert read_bundle(extended["wham_extended"], DataType.PMF)[1]["csv"].is_file()
+    read_bundle(bundles["us"], DataType.WINDOWS)
     pmf, pmf_files = read_bundle(bundles["wham"], DataType.PMF)
     assert pmf["metadata"]["adjacent_histogram_overlap"][0] > 0.01
     assert pmf_files["csv"].read_text().splitlines()[0] == "distance_nm,pmf_kj_mol"
@@ -124,7 +137,8 @@ def test_real_gromacs_research_workflow(tmp_path):
     assert len(list((root / "tasks" / "wham").iterdir())) == 1
 
     manifest = import_window_catalog(tmp_path / "imported.json", [
-        (window_files[f"window-{i:03d}/tpr"], window_files[f"window-{i:03d}/pullx"]) for i in (1, 2)
+        (window_files["window-001/tpr"], window_files["window-001/pullx"]),
+        (assets["window-002/tpr"], assets["window-002/pullx"]),
     ])
     reuse = {"schema_version": 1, "tasks": [
         {"id": "wham", "method": "wham", "inputs": {"windows": str(manifest)},

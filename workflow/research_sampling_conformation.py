@@ -9,6 +9,14 @@ from .research_methods import EXCHANGE_SOURCES, SAMPLING_CONFORMATION_SOURCES
 from .research_tasks import read_bundle
 
 
+def sampling_method_matches(expected, method):
+    if expected is None:
+        return True
+    if isinstance(expected, tuple):
+        return method in expected
+    return method == expected
+
+
 def sampling_prefixes(source_key, files):
     """Map displayed one-based indices to the artifact roles used by each sampler."""
     if source_key in EXCHANGE_SOURCES:
@@ -80,8 +88,8 @@ def run_sampling_conformation(_method, inputs, params, folder, gmx, command):
     kind, method, _ = SAMPLING_CONFORMATION_SOURCES[source_key]
     manifest, files = read_bundle(source, kind)
     metadata = manifest["metadata"]
-    if method is not None and metadata.get("method") != method:
-        raise ValidationError(f"采样来源与所选方法 {method} 不一致。")
+    if not sampling_method_matches(method, metadata.get("method")):
+        raise ValidationError("采样来源与所选方法不一致。")
     sources = sampling_prefixes(source_key, files)
     index = params["source_index"]
     prefix = sources.get(index) if index else _automatic_prefix(source_key, sources, metadata)

@@ -370,6 +370,7 @@ def run_plan(
     from .research_path_umbrella import run_path_umbrella
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
+    from .research_window_extend import run_umbrella_extend
     from .research_rest2 import run_rest2
     from .research_rare_events import estimate_weighted_arrivals, run_tps, run_weighted_ensemble
     from .research_swarm_string import run_swarm_string
@@ -426,7 +427,8 @@ def run_plan(
                 scopes.pop(node.id, None)
         engine.initialize()
         engine.reconcile(scopes)
-        router = {"smd": run_pulling, "umbrella": run_pulling, "wham": run_wham, "pmf_plot": run_pmf_plot,
+        router = {"smd": run_pulling, "umbrella": run_pulling, "umbrella_extend": run_umbrella_extend,
+                  "wham": run_wham, "pmf_plot": run_pmf_plot,
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
                   "rdf": run_rdf, "msd": run_msd, "diffusion": fit_diffusion, "nma": run_nma, "qha": run_qha,
                   "pocket_volume": run_pocket_volume, "tunnel": run_tunnel,

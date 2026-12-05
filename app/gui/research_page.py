@@ -314,7 +314,7 @@ class ResearchPage(QWidget):
                 field.setToolTip("使用 WSL 执行时可输入 wsl:/home/... 或同一发行版内的文件路径。")
             self.input_fields[name] = field
             picker = self._picker(field)
-            if spec.kind is DataType.WINDOWS:
+            if spec.kind is DataType.WINDOWS and method.id in {"wham", "umbrella_mbar"}:
                 import_button = QPushButton("配对已有窗口…")
                 import_button.clicked.connect(lambda _checked=False, target=field: self._import_window_pairs(target))
                 picker.layout().addWidget(import_button)

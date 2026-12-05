@@ -84,7 +84,7 @@ def inspect_windows(inputs, params, gmx, command):
     windows = metadata.get("windows")
     if not isinstance(windows, list) or len(windows) < 2:
         raise ValidationError("至少需要两个已配对的静态窗口。")
-    if (metadata.get("method") != "umbrella"
+    if (metadata.get("method") not in {"umbrella", "umbrella_extend"}
             and metadata.get("paired_same_system_reviewed") is not True):
         raise ValidationError("外部窗口需要确认 TPR/pullx 逐一配对且使用同一体系和哈密顿量。")
     if params["end_ps"] <= params["begin_ps"]:
