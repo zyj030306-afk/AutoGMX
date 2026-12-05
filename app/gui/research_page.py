@@ -334,6 +334,7 @@ class ResearchPage(QWidget):
                     "temperatures_K": '[300, 320, 340, 360]',
                     "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
                     "target_conditions": '[{"kind": "rmsd", "upper": 0.1}]',
+                    "reaction_changes": '[{"atoms": [1, 4], "change": "form", "threshold_nm": 0.18}]',
                     "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
                     "centers_nm": '[0.45, 0.50, 0.55]',
                     "source_bounds": '[[0.35, 0.45]]',

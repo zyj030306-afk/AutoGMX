@@ -79,20 +79,47 @@ def run_substrate_entry(_method, inputs, params, folder, gmx, command):
     return files, report
 
 
-def run_product_release(_method, inputs, params, folder, gmx, command):
-    entry, files = read_bundle(inputs["entry"], DataType.SUBSTRATE_ENTRY)
+def confirmed_entry(path):
+    entry, files = read_bundle(path, DataType.SUBSTRATE_ENTRY)
     meta = entry["metadata"]
     if meta.get("method") != "substrate_entry" or meta.get("entry_confirmed") is not True or "bound_substrate" not in files:
-        raise ValidationError("产物释放要求上游底物模拟达到对接姿势阈值并保存对应全原子帧。")
+        raise ValidationError("此任务要求上游底物模拟达到对接姿势阈值并保存对应全原子帧。")
+    fields = ("entry_frame", "entry_time_ps", "entry_fit_atoms")
+    if any(meta.get(key) is None for key in fields) or not meta.get("topology_sha256"):
+        raise ValidationError("入袋结果缺少轨迹帧、受体映射或原始拓扑来源。")
+    source = {**{key: meta[key] for key in fields},
+              "entry_result_sha256": hash_file_sha256(path),
+              "entry_structure_sha256": entry["files"]["bound_substrate"]["sha256"],
+              "substrate_topology_sha256": meta["topology_sha256"]}
+    return source, files["bound_substrate"]
+
+
+def run_product_release(_method, inputs, params, folder, gmx, command):
+    chemistry_source = "user_prepared_product_state"
+    reaction = inputs.get("reaction")
+    if reaction is not None:
+        manifest, assets = read_bundle(reaction, DataType.REACTION_PRODUCT)
+        meta = manifest["metadata"]
+        required = {"bound_substrate", "structure", "topology", "index", "mdp"}
+        if (meta.get("method") != "reaction_product" or not required <= assets.keys()
+                or manifest["files"]["bound_substrate"]["sha256"] != meta.get("entry_structure_sha256")):
+            raise ValidationError("反应产物态清单缺少已核对的坐标、拓扑或入袋来源。")
+        bound = assets["bound_substrate"]
+        inputs = {role: assets[role] for role in required - {"bound_substrate"}}
+        chemistry_source = "imported_reaction_endpoint"
+    else:
+        meta, bound = confirmed_entry(inputs["entry"])
     if not params["product_state_reviewed"]:
         raise ValidationError("请核对已建模的反应产物及其拓扑，并确认产物已放置在对应口袋。")
     product_top = hash_file_sha256(inputs["topology"])
-    if product_top == meta.get("topology_sha256"):
+    if product_top == meta.get("substrate_topology_sha256"):
         raise ValidationError("产物释放需要单独准备产物态拓扑，同一份底物拓扑无法表达这次切换。")
-    substrate, product = (_structure_atoms(path) for path in (files["bound_substrate"], inputs["structure"]))
+    substrate, product = (_structure_atoms(path) for path in (bound, inputs["structure"]))
     groups = read_index_atom_groups(inputs["index"])
     original = resolve_atom_selection(meta.get("entry_fit_atoms"), {}, len(substrate))
     fit = resolve_atom_selection(params["product_receptor_fit_group"], groups, len(product))
+    if reaction is not None and fit != meta.get("product_fit_atoms"):
+        raise ValidationError("产物受体对齐组必须与已核对的反应原子映射一致（含顺序）。")
     pocket = resolve_atom_selection(params["reference_group"], groups, len(product))
     ligand = resolve_atom_selection(params["mobile_group"], groups, len(product))
     if set(ligand) & (set(fit) | set(pocket)):
@@ -108,15 +135,17 @@ def run_product_release(_method, inputs, params, folder, gmx, command):
         raise ValidationError("产物开始时已达到释放距离阈值。请核对产物初始位置、参考组及阈值。")
     confirmed = final >= cutoff
     handoff = {
-        "entry_result_sha256": hash_file_sha256(inputs["entry"]),
+        "entry_result_sha256": meta["entry_result_sha256"],
         "entry_frame": meta["entry_frame"], "entry_time_ps": meta["entry_time_ps"],
-        "entry_structure_sha256": entry["files"]["bound_substrate"]["sha256"],
-        "substrate_topology_sha256": meta["topology_sha256"], "product_topology_sha256": product_top,
+        "entry_structure_sha256": meta["entry_structure_sha256"],
+        "substrate_topology_sha256": meta["substrate_topology_sha256"], "product_topology_sha256": product_top,
         "product_initial_structure_sha256": hash_file_sha256(inputs["structure"]),
-        "handoff_receptor_rmsd_nm": rmsd, "chemistry_source": "user_prepared_product_state",
+        "handoff_receptor_rmsd_nm": rmsd, "chemistry_source": chemistry_source,
         "initial_pocket_distance_nm": initial, "final_pocket_distance_nm": final,
         "release_distance_nm": cutoff, "release_distance_criterion_met": confirmed,
     }
+    if reaction is not None:
+        handoff["reaction_result_sha256"] = hash_file_sha256(reaction)
     summary = folder / "product-release.json"
     summary.write_text(json.dumps(handoff, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     command.emit(f"产物释放 · 末帧距参考组 {final:.3f} nm，{'已达到' if confirmed else '未达到'}设定阈值 {cutoff:.3f} nm")

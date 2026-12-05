@@ -80,6 +80,13 @@ def _sampling_entries(manifest, root, label, payload, suffixes):
                 coordinate.suffix.casefold(), frame=_integer(metadata, "entry_frame"), time=_value(metadata, "entry_time_ps"),
                 source_manifest=manifest, source_role=role,
             )
+    if payload.get("type") == DataType.REACTION_PRODUCT.value and method == "reaction_product":
+        coordinate = _catalog_coordinate(manifest, files["structure"], suffixes)
+        if coordinate is not None:
+            yield coordinate, ConformationEntry(
+                str(coordinate), str(root), f"{label} / 反应产物初始构象", METHODS[method].label,
+                coordinate.suffix.casefold(), source_manifest=manifest, source_role="structure",
+            )
     for key, (kind, expected, method_label) in SAMPLING_CONFORMATION_SOURCES.items():
         if payload.get("type") != kind.value or not sampling_method_matches(expected, method):
             continue

@@ -76,6 +76,40 @@ def test_native_docking_substrate_and_product_release(tmp_path):
     with pytest.raises(ValidationError, match="产物态拓扑"):
         run_plan(invalid, ["release"], root, gmx=gmx, emit=lambda _: None)
 
+    # The fake endpoint and log exercise the interface, not a chemical mechanism.
+    start = frames["bound_substrate"]
+    endpoint = tmp_path / "endpoint.gro"
+    endpoint.write_bytes(start.read_bytes())
+    (tmp_path / "external.log").write_text("Synthetic endpoint compatibility test\n")
+    imported = {"id": "reaction", "method": "reaction_product", "inputs": {
+        "entry": {"task": "entry"}, "reaction_start": str(start), "reaction_end": "endpoint.gro",
+        "reaction_log": "external.log", "structure": "product.gro", "topology": "product.top",
+        "index": "product.ndx", "mdp": inputs["mdp"],
+    }, "parameters": {"reaction_mapping_reviewed": True, "reaction_changes": [
+        {"atoms": [1, 4], "change": "form", "threshold_nm": .25},
+    ]}}
+    release = {**tasks[-1], "inputs": {"reaction": {"task": "reaction"}},
+               "parameters": {**tasks[-1]["parameters"], "steps": 900, "release_distance_nm": .45}}
+    linked = compile_plan({"schema_version": 1, "tasks": [*tasks[:2], imported, release]}, tmp_path)
+    with pytest.raises(ValidationError, match="未按 form 跨越"):
+        run_plan(linked, ["reaction"], root, gmx=gmx, emit=lambda _: None)
+    lines = start.read_text().splitlines()
+    lines[5] = lines[5][:20] + lines[2][20:36] + f"{float(lines[2][36:44]) + .2:8.3f}"
+    endpoint.write_text("\n".join(lines) + "\n")
+    results = run_plan(linked, ["reaction", "release"], root, gmx=gmx, emit=lambda _: None)
+    reaction, assets = read_bundle(results["reaction"], DataType.REACTION_PRODUCT)
+    assert reaction["metadata"]["entry_frame"] == entry["metadata"]["entry_frame"]
+    assert reaction["metadata"]["bond_distances"][0]["end_nm"] == pytest.approx(.2)
+    assert assets["preflight_tpr"].is_file()
+    assert assets["structure"].read_text().splitlines()[5][20:44] == lines[5][20:44]
+    result, outputs = read_bundle(results["release"], DataType.SMD)
+    assert result["metadata"]["chemistry_source"] == "imported_reaction_endpoint"
+    assert result["metadata"]["product_initial_structure_sha256"] == reaction["files"]["structure"]["sha256"]
+    assert result["metadata"]["release_distance_criterion_met"]
+    assert "P4" in outputs["structure"].read_text()
+    row = next(row for row in scan_conformations([root], (".gro",)) if row.source_manifest == results["reaction"])
+    verify_sampling_entry(row, (".gro",))
+
 
 def test_product_release_rejects_a_missed_entry_before_pulling(tmp_path):
     from workflow.research_reaction_path import run_product_release
@@ -86,3 +120,25 @@ def test_product_release_rejects_a_missed_entry_before_pulling(tmp_path):
                             {"method": "substrate_entry", "entry_confirmed": False})
     with pytest.raises(ValidationError, match="达到对接姿势阈值"):
         run_product_release("product_release", {"entry": manifest}, {}, tmp_path, None, None)
+
+
+def test_reaction_product_geometry_and_mapping_validation(tmp_path):
+    import numpy as np
+
+    from workflow.research_reaction_product import _bond_distances, _product_order
+
+    atom_map = tmp_path / "map.csv"
+    atom_map.write_text("reaction_atom,product_atom\n1,2\n2,1\n")
+    assert _product_order(atom_map, 2) == [1, 0]
+    atom_map.write_text("reaction_atom,product_atom\n1,2\n1,1\n")
+    with pytest.raises(ValidationError, match="一一对应"):
+        _product_order(atom_map, 2)
+    box = 4 * np.eye(3)
+    initial = np.asarray([[0.1, 0, 0], [3.9, 0, 0]])
+    final = np.asarray([[0.1, 0, 0], [3.4, 0, 0]])
+    changes = [{"atoms": [1, 2], "change": "break", "threshold_nm": .4}]
+    report = _bond_distances(changes, initial, final, box, box)
+    assert report[0]["start_nm"] == pytest.approx(.2)
+    assert report[0]["end_nm"] == pytest.approx(.7)
+    with pytest.raises(ValidationError, match="未按 break 跨越"):
+        _bond_distances(changes, final, initial, box, box)

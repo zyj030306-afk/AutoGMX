@@ -74,6 +74,9 @@ class DataType(str, Enum):
     FUNNEL_BINDING = "funnel_standard_binding_estimate"
     TARGET = "target_conformation"
     SUBSTRATE_ENTRY = "docking_guided_substrate_entry"
+    REACTION_PRODUCT = "imported_reaction_product_state"
+    REACTION_MAPPING = "reaction_product_atom_mapping"
+    REACTION_LOG = "external_reaction_calculation_log"
     PATH_REFERENCE = "mapped_path_reference"
     PATH_WINDOWS = "equilibrium_path_umbrella_windows"
     ADAPTIVE_PATH_RUN = "adaptive_metadynamics_path_sampling"
@@ -757,11 +760,30 @@ METHODS = MappingProxyType({method.id: method for method in (
             "entry_rmsd_nm": Parameter("底物入袋的对接姿势 RMSD 阈值", float, "nm", default=.15, minimum=1e-6),
             "target_mapping_reviewed": Parameter("已核对全体系原子映射与周期拼合", bool, default=False)},
            DataType.SUBSTRATE_ENTRY, validation_status="plumed_smoke"),
+    Method("reaction_product", "导入并核对反应产物态", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS grompp · 外部反应结果", ("grompp",),
+           {"entry": Input("已达标的底物入袋结果", DataType.SUBSTRATE_ENTRY, (".json",)),
+            "reaction_start": Input("反应计算实际起点 GRO", DataType.STRUCTURE, (".gro",)),
+            "reaction_end": Input("反应计算全体系终点 GRO（保持反应起点原子顺序）", DataType.STRUCTURE, (".gro",)),
+            "reaction_log": Input("外部反应计算输出日志", DataType.REACTION_LOG, (".out", ".log", ".txt")),
+            "structure": Input("经典产物体系的原子命名及顺序模板 GRO", DataType.STRUCTURE, (".gro",)),
+            "atom_map": Input("换序时的全体系映射 CSV（reaction_atom,product_atom）",
+                              DataType.REACTION_MAPPING, (".csv",), required=False),
+            **_PULL_INPUTS},
+           {"reaction_changes": Parameter("要核对的成键与断键距离", list,
+                                          hint='按反应 GRO 的原子行号，从 1 开始。例如 [{"atoms":[1,4],"change":"form","threshold_nm":0.18}]。'),
+            "reaction_mapping_reviewed": Parameter("已核对反应方法、产物身份、全体系原子对应关系和周期边界",
+                                                   bool, default=False)},
+           DataType.REACTION_PRODUCT, validation_status="native_smoke"),
     Method("product_release", "反应产物导向释放", Category.PATH, Execution.SAMPLING,
            "GROMACS SMD", ("grompp", "mdrun"),
-           {**_PULL_INPUTS,
-            "entry": Input("成功达到对接目标的底物进入结果", DataType.SUBSTRATE_ENTRY, (".json",)),
-            "structure": Input("已建模的全体系产物 GRO", DataType.STRUCTURE, (".gro",))},
+           {"reaction": Input("已核对的反应产物态结果（或填写下方全部手动输入）",
+                              DataType.REACTION_PRODUCT, (".json",), required=False),
+            "entry": Input("手动模式 · 底物入袋结果", DataType.SUBSTRATE_ENTRY, (".json",), required=False),
+            "structure": Input("手动模式 · 已建模的全体系产物 GRO", DataType.STRUCTURE, (".gro",), required=False),
+            "topology": Input("手动模式 · 体系拓扑", DataType.TOPOLOGY, (".top",), required=False),
+            "index": Input("手动模式 · 原子组索引", DataType.INDEX, (".ndx",), required=False),
+            "mdp": Input("手动模式 · 基础模拟参数", DataType.MDP, (".mdp",), required=False)},
            {**_PULL_PARAMETERS,
             "product_receptor_fit_group": Parameter("产物体系中与入袋受体对应的对齐 NDX 组", str),
             "receptor_rmsd_limit_nm": Parameter("换产物时受体对齐 RMSD 上限", float, "nm", default=.2, minimum=1e-6),

@@ -143,6 +143,10 @@ def compile_plan(raw: object, base: Path, *, draft: bool = False,
                     raise ValidationError(f"{task_id} 使用源构象集合时需要填写源态区间。")
             if method.id == "sampling_conformation" and len(inputs) != 1:
                 raise ValidationError(f"{task_id} 需要且仅需要一种已登记采样结果。")
+            if method.id == "product_release" and inputs.keys() not in (
+                {"reaction"}, {"entry", "structure", "topology", "index", "mdp"},
+            ):
+                raise ValidationError(f"{task_id} 请选择反应产物态结果，或填写全部五项手动输入。")
             if method.id == "fes_conformation" and len({"sampling", "exchange_sampling"} & inputs.keys()) != 1:
                 raise ValidationError(f"{task_id} 需要选择一种 FES 的原始采样结果。")
             if (method.id in {"path_metad", "path_umbrella", "adaptive_path_metad"}
@@ -378,6 +382,7 @@ def run_plan(
     from .research_plumed import reconstruct_fes, run_plumed
     from .research_pulling import run_pulling
     from .research_reaction_path import run_product_release, run_substrate_entry
+    from .research_reaction_product import run_reaction_product
     from .research_window_extend import run_umbrella_extend
     from .research_rest2 import run_rest2
     from .research_rare_events import estimate_weighted_arrivals, run_tps, run_weighted_ensemble
@@ -439,6 +444,7 @@ def run_plan(
         engine.reconcile(scopes)
         router = {"smd": run_pulling, "umbrella": run_pulling, "umbrella_extend": run_umbrella_extend,
                   "substrate_entry": run_substrate_entry, "product_release": run_product_release,
+                  "reaction_product": run_reaction_product,
                   "wham": run_wham, "pmf_plot": run_pmf_plot,
                   **{key: run_trajectory for key in ("rmsd", "rmsf", "pca")},
                   "rdf": run_rdf, "msd": run_msd, "diffusion": fit_diffusion, "nma": run_nma, "qha": run_qha,
