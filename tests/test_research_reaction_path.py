@@ -142,3 +142,57 @@ def test_reaction_product_geometry_and_mapping_validation(tmp_path):
     assert report[0]["end_nm"] == pytest.approx(.7)
     with pytest.raises(ValidationError, match="未按 break 跨越"):
         _bond_distances(changes, final, initial, box, box)
+
+
+def test_qmmm_preparation_and_native_preflight(tmp_path):
+    from analysis.provenance import hash_file_sha256
+    from workflow.errors import DependencyError
+    from workflow.research_pulling import read_mdp, write_mdp
+    from workflow.research_tasks import write_bundle
+    from workflow.runner import CommandRunner
+
+    inputs = _make_structure(tmp_path)
+    start, topology, mdp = (Path(inputs[k]) for k in ("structure", "topology", "mdp"))
+    topology.write_text(topology.read_text().replace("A1 1 0 20", "A1 1 0.1 20").replace("A2 2 0 20", "A2 2 -0.1 20"))
+    entry = write_bundle(tmp_path / "entry.json", DataType.SUBSTRATE_ENTRY, {"bound_substrate": start}, {
+        "method": "substrate_entry", "entry_confirmed": True, "entry_frame": 5, "entry_time_ps": 1.0,
+        "entry_fit_atoms": [1, 2, 3], "topology_sha256": hash_file_sha256(topology),
+    })
+    write_mdp(mdp, {**read_mdp(mdp), "integrator": "md", "dt": .001, "constraints": "none",
+                    "tcoupl": "no", "coulombtype": "PME"})
+    prep = {"id": "prepare", "method": "reaction_qmmm_input", "inputs": {
+        "entry": str(entry), **{k: inputs[k] for k in ("topology", "mdp", "index")},
+    }, "parameters": {"qm_region_reviewed": True, "qm_group": "Measure", "qm_charge": 0,
+                      "qm_multiplicity": 1, "steps": 40, "stride": 10, "reaction_restraints": [
+                          {"atoms": [1, 4], "target_nm": .25, "force_constant": 1000},
+                          {"atoms": [2, 4], "target_nm": .65, "force_constant": 800},
+                      ]}}
+    run = {"id": "calculate", "method": "reaction_qmmm", "inputs": {"prepared": {"task": "prepare"}}}
+    plan = compile_plan({"schema_version": 1, "tasks": [prep, run]}, tmp_path)
+    root = tmp_path / "workflow"
+    results = run_plan(plan, ["prepare"], root, gmx="", emit=lambda _: None)
+    prepared, assets = read_bundle(results["prepare"], DataType.REACTION_QMMM_INPUT)
+    props = read_mdp(assets["mdp"])
+    assert prepared["metadata"]["chemistry_status"] == "prepared"
+    assert assets["structure"].read_bytes() == start.read_bytes()
+    assert props["qmmm-cp2k-active"] == "yes"
+    assert props["qmmm-cp2k-qmgroup"] == "Measure"
+    assert float(props["pull-coord1-rate"]) == pytest.approx(-3.75)
+    assert float(props["pull-coord2-rate"]) > 0
+    assert props["pull-ngroups"] == "3"
+    assert props["pull-coord1-groups"] == "1 3" and props["pull-coord2-groups"] == "2 3"
+
+    gmx = os.environ.get("AUTOGMX_RESEARCH_TEST_GMX")
+    if gmx:
+        runner = CommandRunner(tmp_path / "logs", resume=False)
+        # Validate the distance schedule with the real preprocessor even when
+        # the test GROMACS was built without CP2K.
+        classical = tmp_path / "classical-check.mdp"
+        write_mdp(classical, {k: v for k, v in props.items() if not k.startswith("qmmm-cp2k-")})
+        tpr = tmp_path / "check.tpr"
+        runner.run([gmx, "grompp", "-f", classical, "-c", assets["structure"], "-p", assets["topology"],
+                    "-n", assets["index"], "-o", tpr], cwd=tmp_path, expected_outputs=[tpr])
+        version = runner.run([gmx, "--version"], cwd=tmp_path)
+        if "disabled" in next((line for line in version.stdout.splitlines() if "CP2K support:" in line), ""):
+            with pytest.raises(DependencyError, match="未链接 CP2K"):
+                run_plan(plan, ["calculate"], root, gmx=gmx, emit=lambda _: None)

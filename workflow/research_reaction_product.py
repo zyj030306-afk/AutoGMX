@@ -12,9 +12,11 @@ from analysis.provenance import hash_file_sha256
 
 from .box_preview import gro_box_vectors
 from .errors import ValidationError
+from .research_methods import DataType
 from .research_plumed import resolve_atom_selection
 from .research_pulling import validate_dynamics_mdp, write_mdp
 from .research_reaction_path import confirmed_entry
+from .research_tasks import read_bundle
 
 
 _GRO_FIELD = re.compile(r" *-?[0-9]+\.[0-9]{3}")
@@ -97,6 +99,19 @@ def run_reaction_product(_method, inputs, params, folder, gmx, command):
     if not params["reaction_mapping_reviewed"]:
         raise ValidationError("请核对外部反应方法、产物身份、原子映射与周期边界。")
     source, bound = confirmed_entry(inputs["entry"])
+    qmmm = inputs.get("qmmm")
+    chemistry_source = "imported_reaction_endpoint"
+    if qmmm is not None:
+        reaction, assets = read_bundle(qmmm, DataType.REACTION_QMMM)
+        metadata = reaction["metadata"]
+        if (metadata.get("method") != "reaction_qmmm" or metadata.get("chemistry_status") != "driven_qmmm_completed"
+                or not {"reaction_start", "structure", "reaction_log", "quantum_energy"} <= assets.keys()
+                or metadata.get("entry_result_sha256") != source["entry_result_sha256"]
+                or reaction["files"]["reaction_start"]["sha256"] != source["entry_structure_sha256"]):
+            raise ValidationError("QM/MM 结果未完成，或与所选底物入袋帧不对应。")
+        inputs = {**inputs, "reaction_start": assets["reaction_start"],
+                  "reaction_end": assets["structure"], "reaction_log": assets["reaction_log"]}
+        chemistry_source = "native_qmmm_endpoint"
     bound_atoms, bound_positions, bound_box, _ = _read_coordinates(bound)
     start_atoms, initial, initial_box, _ = _read_coordinates(inputs["reaction_start"])
     end_atoms, final, final_box, box_line = _read_coordinates(inputs["reaction_end"])
@@ -145,7 +160,9 @@ def run_reaction_product(_method, inputs, params, folder, gmx, command):
         files[key] = folder / (key.replace("_", "-") + path.suffix.casefold())
         shutil.copyfile(path, files[key])
     report = {**source, "product_fit_atoms": fit, "product_topology_sha256": product_topology,
-              "bond_distances": measured, "chemistry_source": "imported_reaction_endpoint"}
+              "bond_distances": measured, "chemistry_source": chemistry_source}
+    if qmmm is not None:
+        report["qmmm_result_sha256"] = hash_file_sha256(qmmm)
     files["report"] = folder / "reaction-handoff.json"
     files["report"].write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     command.emit(f"已核对 {len(measured)} 项端点距离并通过产物拓扑预检。")

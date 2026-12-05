@@ -302,6 +302,7 @@ class ResearchPage(QWidget):
             "plumed_smoke": "已在 WSL 使用真实 GROMACS / PLUMED 验证",
             "mapping_smoke": "已在 WSL 实跑验证，需要带 mapping 模块的 PLUMED",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
+            "requires_cp2k": "预览 · 需要已链接 CP2K 的 GROMACS，本机未完成量化实跑",
             "mmpbsa_smoke": "已在 WSL 实跑验证 gmx_MMPBSA 1.7.1 与 GROMACS 2025.4",
             "existing_backend": "复用独立轨迹分析后端",
         }.get(method.validation_status, "")
@@ -335,6 +336,7 @@ class ResearchPage(QWidget):
                     "cvs": '[{"kind": "distance", "atoms": [1, 2], "sigma": 0.05}]',
                     "target_conditions": '[{"kind": "rmsd", "upper": 0.1}]',
                     "reaction_changes": '[{"atoms": [1, 4], "change": "form", "threshold_nm": 0.18}]',
+                    "reaction_restraints": '[{"atoms": [1, 4], "target_nm": 0.18, "force_constant": 1000}]',
                     "lambda_schedule": '[{"coul": 0, "vdw": 0}, {"coul": 1, "vdw": 0}, {"coul": 1, "vdw": 1}]',
                     "centers_nm": '[0.45, 0.50, 0.55]',
                     "source_bounds": '[[0.35, 0.45]]',

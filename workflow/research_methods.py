@@ -77,6 +77,8 @@ class DataType(str, Enum):
     REACTION_PRODUCT = "imported_reaction_product_state"
     REACTION_MAPPING = "reaction_product_atom_mapping"
     REACTION_LOG = "external_reaction_calculation_log"
+    REACTION_QMMM_INPUT = "reviewed_qmmm_reaction_inputs"
+    REACTION_QMMM = "gromacs_cp2k_driven_reaction"
     PATH_REFERENCE = "mapped_path_reference"
     PATH_WINDOWS = "equilibrium_path_umbrella_windows"
     ADAPTIVE_PATH_RUN = "adaptive_metadynamics_path_sampling"
@@ -760,12 +762,30 @@ METHODS = MappingProxyType({method.id: method for method in (
             "entry_rmsd_nm": Parameter("底物入袋的对接姿势 RMSD 阈值", float, "nm", default=.15, minimum=1e-6),
             "target_mapping_reviewed": Parameter("已核对全体系原子映射与周期拼合", bool, default=False)},
            DataType.SUBSTRATE_ENTRY, validation_status="plumed_smoke"),
+    Method("reaction_qmmm_input", "准备入袋后的 QM/MM 反应", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS–CP2K 输入准备", (),
+           {"entry": Input("已达标的底物入袋结果", DataType.SUBSTRATE_ENTRY, (".json",)), **_PULL_INPUTS},
+           {**{key: _DYNAMICS[key] for key in ("steps", "stride")}, "seed": _SEED,
+            "qm_group": Parameter("量子区域的 NDX 原子组", str),
+            "qm_charge": Parameter("量子区域净电荷", int, "e"),
+            "qm_multiplicity": Parameter("量子区域自旋多重度", int, minimum=1),
+            "qm_method": Parameter("CP2K 泛函", str, default="PBE", choices=("PBE", "BLYP")),
+            "reaction_restraints": Parameter("反应距离引导", list,
+                hint='例如 [{"atoms":[1,4],"target_nm":0.18,"force_constant":1000}]。原子编号从 1 开始。'),
+            "qm_region_reviewed": Parameter("已核对质子化、电荷、自旋、QM/MM 边界和反应原子", bool, default=False)},
+           DataType.REACTION_QMMM_INPUT, validation_status="native_smoke"),
+    Method("reaction_qmmm", "运行 QM/MM 反应距离引导", Category.PATH, Execution.SAMPLING,
+           "GROMACS / CP2K", ("grompp", "mdrun", "energy"),
+           {"prepared": Input("已准备的 QM/MM 反应输入", DataType.REACTION_QMMM_INPUT, (".json",))},
+           {"threads": _DYNAMICS["threads"], "checkpoint_minutes": _DYNAMICS["checkpoint_minutes"]},
+           DataType.REACTION_QMMM, validation_status="requires_cp2k"),
     Method("reaction_product", "导入并核对反应产物态", Category.PATH, Execution.TRAJECTORY,
-           "GROMACS grompp · 外部反应结果", ("grompp",),
+           "GROMACS grompp · 产物态交接", ("grompp",),
            {"entry": Input("已达标的底物入袋结果", DataType.SUBSTRATE_ENTRY, (".json",)),
-            "reaction_start": Input("反应计算实际起点 GRO", DataType.STRUCTURE, (".gro",)),
-            "reaction_end": Input("反应计算全体系终点 GRO（保持反应起点原子顺序）", DataType.STRUCTURE, (".gro",)),
-            "reaction_log": Input("外部反应计算输出日志", DataType.REACTION_LOG, (".out", ".log", ".txt")),
+            "qmmm": Input("已完成的 QM/MM 结果（或手动导入三个外部文件）", DataType.REACTION_QMMM, (".json",), required=False),
+            "reaction_start": Input("外部反应计算实际起点 GRO", DataType.STRUCTURE, (".gro",), required=False),
+            "reaction_end": Input("外部反应计算全体系终点 GRO（保持起点原子顺序）", DataType.STRUCTURE, (".gro",), required=False),
+            "reaction_log": Input("外部反应计算输出日志", DataType.REACTION_LOG, (".out", ".log", ".txt"), required=False),
             "structure": Input("经典产物体系的原子命名及顺序模板 GRO", DataType.STRUCTURE, (".gro",)),
             "atom_map": Input("换序时的全体系映射 CSV（reaction_atom,product_atom）",
                               DataType.REACTION_MAPPING, (".csv",), required=False),

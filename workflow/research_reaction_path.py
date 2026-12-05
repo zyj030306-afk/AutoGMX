@@ -106,7 +106,7 @@ def run_product_release(_method, inputs, params, folder, gmx, command):
             raise ValidationError("反应产物态清单缺少已核对的坐标、拓扑或入袋来源。")
         bound = assets["bound_substrate"]
         inputs = {role: assets[role] for role in required - {"bound_substrate"}}
-        chemistry_source = "imported_reaction_endpoint"
+        chemistry_source = meta.get("chemistry_source", "imported_reaction_endpoint")
     else:
         meta, bound = confirmed_entry(inputs["entry"])
     if not params["product_state_reviewed"]:
