@@ -99,17 +99,21 @@ def compile_plan(raw: object, base: Path) -> WorkflowDefinition:
                 if set(source) != {"task"} or not isinstance(producer, str) or producer not in methods:
                     raise ValidationError(f"{task_id}.{role} 的任务引用无效。")
                 output = methods[producer].output
-                if output is not spec.kind and not (output is DataType.STRUCTURE and spec.kind is DataType.TARGET):
+                if not spec.accepts_output(output):
                     raise ValidationError(f"{task_id}.{role} 需要 {spec.kind.value}，{producer} 的输出类型不同。")
                 inputs[role] = source.copy()
                 if producer not in dependencies:
                     dependencies.append(producer)
             else:
                 try:
-                    inputs[role] = _plan_file(source, base, spec.suffixes)
+                    inputs[role] = _plan_file(source, base, spec.binding_suffixes)
                 except ValidationError as exc:
                     raise ValidationError(f"{task_id}.{role} · {exc}") from exc
         effective = method.normalize(parameters)
+        if "cvs" in effective:
+            from .research_plumed import validate_metad_cvs
+
+            validate_metad_cvs(effective["cvs"], method.id)
         if method.id in {"bar", "mbar", "ti"} and len(inputs) != 1:
             raise ValidationError(f"{task_id} 需要选择已有 CSV 或已登记 FEP 结果之一。")
         if method.id in {"fep_sampling", "h_remd", "abfe_decouple"} and len({"topology", "hybrid", "boresch"} & inputs.keys()) != 1:
@@ -200,6 +204,15 @@ def write_bundle(path: Path, kind: DataType, files: Mapping[str, Path], metadata
     return path
 
 
+def read_conformation(path: Path, suffixes: tuple[str, ...]) -> Path:
+    """Resolve the verified coordinate artifact from a research structure bundle."""
+    _, files = read_bundle(path, DataType.STRUCTURE)
+    structure = files.get("structure")
+    if structure is None or structure.suffix.casefold() not in suffixes:
+        raise ValidationError(f"构象清单缺少兼容坐标（{', '.join(suffixes)}）。")
+    return structure
+
+
 def import_window_catalog(path: Path, rows: list[tuple[Path, Path]]) -> Path:
     """Bind explicitly paired existing harmonic-window files without rerunning them."""
     if not 2 <= len(rows) <= 250:
@@ -238,7 +251,10 @@ def _input_state(node: NodeDefinition) -> dict:
             spec = METHODS[node.kind].inputs[role]
             hashes[role] = hash_file_sha256(path)
             if path.suffix.lower() == ".json":
-                read_bundle(path, spec.kind)
+                if spec.accepts_conformation:
+                    read_conformation(path, spec.suffixes)
+                else:
+                    read_bundle(path, spec.kind)
     if METHODS[node.kind].endpoint and "executable" not in hashes:
         from analysis.free_energy import resolve_mmpbsa_binary
         discovered = Path(resolve_mmpbsa_binary({}))
@@ -308,7 +324,7 @@ def run_plan(
     from .research_bpmd import run_bpmd
     from .research_boresch import run_boresch_topology
     from .research_conformation import (
-        run_cluster_conformation, run_fel_conformation, run_trajectory_frame, run_vina_conformation,
+        run_cluster_conformation, run_fel_conformation, run_state_conformation, run_trajectory_frame, run_vina_conformation,
     )
     from .research_fes_conformation import run_fes_conformation
     from .research_fep import run_fep
@@ -400,7 +416,7 @@ def run_plan(
                   "tmd_path": extract_tmd_path, "interpolate_path": interpolate_path,
                   "trajectory_frame": run_trajectory_frame,
                   "cluster_conformation": run_cluster_conformation, "fel_conformation": run_fel_conformation,
-                  "fes_conformation": run_fes_conformation,
+                  "fes_conformation": run_fes_conformation, "state_conformation": run_state_conformation,
                   "vina_conformation": run_vina_conformation,
                   "mw_metad": run_walkers, "fes_plot": run_fes_plot,
                   "path_umbrella": run_path_umbrella, "path_umbrella_mbar": run_path_umbrella_mbar,
@@ -448,14 +464,10 @@ def run_plan(
             parent.mkdir(parents=True, exist_ok=True)
             dependency_hashes = {role: hash_file_sha256(sources[role]) for role, value in
                                  node.params["inputs"].items() if isinstance(value, dict)}
-            for role in dependency_hashes:
-                producer = node.params["inputs"][role]["task"]
-                if METHODS[definition.node(producer).kind].output is DataType.STRUCTURE:
-                    _, files = read_bundle(sources[role], DataType.STRUCTURE)
-                    structure = files.get("structure")
-                    if structure is None or structure.suffix.casefold() not in method.inputs[role].suffixes:
-                        raise ValidationError(f"{node.id}.{role} 的构象文件格式不兼容。")
-                    sources[role] = structure
+            for role, path in sources.items():
+                spec = method.inputs[role]
+                if spec.accepts_conformation and path.suffix.casefold() == ".json":
+                    sources[role] = read_conformation(path, spec.suffixes)
             explicit_rest2_ladder = method.id == "rest2" and node.params["parameters"]["scales"]
             if method.checkpoint_resume and not explicit_rest2_ladder:
                 attempt = sampling_attempt(parent, {"node": node.to_dict(), "scope": scopes[node.id],

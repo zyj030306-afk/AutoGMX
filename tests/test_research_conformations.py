@@ -57,12 +57,25 @@ def test_native_cluster_representative_uses_full_trajectory(tmp_path):
     task = {"id": "representative", "method": "cluster_conformation", "inputs": {
         "tpr": "sample.tpr", "trajectory": "sample.xtc", "cluster_log": "cluster.log",
     }, "parameters": {"mapping_reviewed": True}}
-    plan = compile_plan({"schema_version": 1, "tasks": [task]}, tmp_path)
-    result = run_plan(plan, ["representative"], tmp_path / "selected", gmx=gmx, emit=lambda _: None)
+    labels = tmp_path / "states.csv"
+    labels.write_text("segment,time_ps,state\nA,0,0\nA,0.04,1\nB,0.02,1\nA,0.08,1\nA,0.16,1\n", encoding="ascii")
+    state = {"id": "state", "method": "state_conformation", "inputs": {
+        "tpr": "sample.tpr", "trajectory": "sample.xtc", "assignments": labels.name,
+    }, "parameters": {"segment": "A", "state_id": 1, "mapping_reviewed": True}}
+    plan = compile_plan({"schema_version": 1, "tasks": [task, state]}, tmp_path)
+    result = run_plan(plan, ["representative", "state"], tmp_path / "selected", gmx=gmx, emit=lambda _: None)
     info, files = read_bundle(result["representative"], DataType.STRUCTURE)
     assert info["metadata"]["atom_count"] == 4
     assert info["metadata"]["members"] > 0
     assert parse_gro(files["structure"])[0][-1]["name"] == "A4"
+    state_data, state_files = read_bundle(result["state"], DataType.STRUCTURE)
+    assert state_data["metadata"]["frame_number"] == 5 and state_data["metadata"]["state_samples"] == 3
+    _native(gmx, tmp_path, "trjconv", "-s", "sample.tpr", "-f", "sample.xtc", "-dump", ".08",
+            "-o", "state-expected.gro", stdin="0\n")
+    assert parse_gro(state_files["structure"]) == parse_gro(tmp_path / "state-expected.gro")
+    labels.write_text(labels.read_text(encoding="ascii").replace("A,0.08,1", "A,0.09,1"), encoding="ascii")
+    with pytest.raises(ValidationError, match="唯一对应"):
+        run_plan(plan, ["state"], tmp_path / "invalid-assignment", gmx=gmx, emit=lambda _: None)
 
 
 def test_fel_selection_respects_replica_region_and_histogram_edges(tmp_path):

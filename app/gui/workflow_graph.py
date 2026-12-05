@@ -85,7 +85,7 @@ class WorkflowNodeItem(QGraphicsRectItem):
     def itemChange(self, change, value):
         result = super().itemChange(change, value)
         if change == QGraphicsItem.ItemPositionHasChanged:
-            QTimer.singleShot(0, self.canvas.redraw_edges)
+            self.canvas.edge_update.start(0)
         return result
 
     def set_runtime_status(self, status: str | None) -> None:
@@ -103,6 +103,9 @@ class WorkflowGraphCanvas(QGraphicsScene):
         self.node_items: dict[str, WorkflowNodeItem] = {}
         self.edge_items: list[QGraphicsPathItem] = []
         self._redrawing = False
+        self.edge_update = QTimer(self)
+        self.edge_update.setSingleShot(True)
+        self.edge_update.timeout.connect(self.redraw_edges)
         self.selectionChanged.connect(self._selection_changed)
 
     def load_definition(self, definition: WorkflowDefinition) -> None:

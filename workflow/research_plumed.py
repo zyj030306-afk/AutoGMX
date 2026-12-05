@@ -47,6 +47,79 @@ def image_ligand(align, ligand, anchor):
             f"WRAPAROUND ATOMS={_atom_list(ligand)} AROUND={anchor} GROUPBY={len(ligand)}"]
 
 
+METAD_CV_TYPES = {
+    "distance": ("DISTANCE", 2, "nm"), "com_distance": ("DISTANCE", 2, "nm"),
+    "angle": ("ANGLE", 3, "rad"), "torsion": ("TORSION", 4, "rad"),
+    "coordination": ("COORDINATION", 2, "dimensionless"),
+}
+GROUP_CV_TYPES = {"com_distance", "coordination"}
+_WALL_PARAMETERS = {"lower", "upper", "wall_kappa"}
+
+
+def validate_metad_cvs(cvs, method=None):
+    minimum, maximum = (2, 8) if method == "bias_exchange_metad" else (1, 4)
+    if not isinstance(cvs, list) or not minimum <= len(cvs) <= maximum:
+        raise ValidationError(f"此方法要求 {minimum}–{maximum} 个 CV。")
+    if method in {"infrequent_metad", "bias_exchange_metad", "parallel_tempering_metad"} and any(
+        isinstance(row, dict) and _WALL_PARAMETERS.intersection(row) for row in cvs
+    ):
+        raise ValidationError("此方法使用无额外墙势的 CV。")
+    for i, row in enumerate(cvs, 1):
+        try:
+            _validate_cv_definition(row)
+        except ValidationError as exc:
+            raise ValidationError(f"CV {i}：{exc}") from exc
+
+
+def _validate_cv_definition(row):
+    if not isinstance(row, dict) or set(row) - {"kind", "atoms", "groups", "sigma", "r0_nm", *_WALL_PARAMETERS}:
+        raise ValidationError("CV 包含无法识别的参数。")
+    kind = row.get("kind")
+    if not isinstance(kind, str) or kind not in METAD_CV_TYPES:
+        raise ValidationError(f"CV 类型须为 {'、'.join(METAD_CV_TYPES)}。")
+    _, count, unit = METAD_CV_TYPES[kind]
+    if kind in GROUP_CV_TYPES:
+        selectors = row.get("groups")
+        if not isinstance(selectors, list) or len(selectors) != 2 or "atoms" in row:
+            raise ValidationError("质心距离和配位数需要两个分离的原子选择。")
+    else:
+        if "groups" in row:
+            raise ValidationError("距离、键角和二面角请使用 atoms 选择。")
+        selectors = [row.get("atoms")]
+    for selector in selectors:
+        if isinstance(selector, str) and selector.strip():
+            continue
+        if (not isinstance(selector, list) or not selector
+                or any(type(value) is not int or value < 1 for value in selector)
+                or len(selector) != len(set(selector))):
+            raise ValidationError("原子选择须用 NDX 组名或不重复的正整数原子编号。")
+        if kind not in GROUP_CV_TYPES and len(selector) != count:
+            raise ValidationError(f"{kind} 需要 {count} 个原子。")
+    if kind in GROUP_CV_TYPES:
+        first, second = selectors
+        if first == second or (isinstance(first, list) and isinstance(second, list) and set(first).intersection(second)):
+            raise ValidationError("两个原子组不得共享原子。")
+    if kind == "coordination":
+        finite_number(row.get("r0_nm"), "配位数 R₀ (nm)", positive=True)
+    elif "r0_nm" in row:
+        raise ValidationError("只有配位数 CV 使用 R₀。")
+    sigma = finite_number(row.get("sigma"), f"sigma ({unit})", positive=True)
+    limits = {bound: finite_number(row[bound], f"{bound} ({unit})") for bound in ("lower", "upper") if bound in row}
+    strength = None
+    if limits:
+        if kind == "torsion":
+            raise ValidationError("周期性扭转角需要专用边界定义，不能使用常规上下壁。")
+        lower, upper = limits.get("lower"), limits.get("upper")
+        if any(value < 0 or (unit == "rad" and value > math.pi) for value in limits.values()) or (
+            lower is not None and upper is not None and upper <= lower
+        ):
+            raise ValidationError("墙位置须匹配 CV 单位及定义域，且下壁小于上壁。")
+        strength = finite_number(row.get("wall_kappa"), "wall_kappa", positive=True)
+    elif "wall_kappa" in row:
+        raise ValidationError("启用墙势力常数时必须指定下壁或上壁。")
+    return sigma, limits, strength
+
+
 def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered, acceleration=False):
     if not 1 <= len(cvs) <= 4:
         raise ValidationError("MetaD 支持 1–4 个 CV。")
@@ -54,50 +127,32 @@ def build_metadynamics(cvs, groups, atom_count, params, *, well_tempered, accele
     labels, widths, wall_biases, units = [], [], [], []
     for ordinal, row in enumerate(cvs, 1):
         label = f"cv{ordinal}"
-        if not isinstance(row, dict) or set(row) - {"kind", "atoms", "groups", "sigma", "lower", "upper", "wall_kappa"}:
-            raise ValidationError("CV 支持 kind、atoms 或 groups、sigma、lower、upper 和 wall_kappa。")
-        kind = row.get("kind")
-        if kind == "com_distance":
-            selectors = row.get("groups")
-            if not isinstance(selectors, list) or len(selectors) != 2 or "atoms" in row:
-                raise ValidationError("COM 距离需要两个分离的原子选择。")
-            group_a, group_b = (resolve_atom_selection(group, groups, atom_count) for group in selectors)
+        sigma, limits, strength = _validate_cv_definition(row)
+        kind = row["kind"]
+        action, count, unit = METAD_CV_TYPES[kind]
+        if kind in GROUP_CV_TYPES:
+            group_a, group_b = (resolve_atom_selection(group, groups, atom_count) for group in row["groups"])
             if set(group_a).intersection(group_b):
-                raise ValidationError("质心距离的两个选择不得共享原子。")
-            lines.extend(f"{label}{letter}: COM ATOMS={_atom_list(values)}"
-                         for letter, values in (("a", group_a), ("b", group_b)))
-            lines.append(f"{label}: DISTANCE ATOMS={label}a,{label}b")
-            unit = "nm"
+                raise ValidationError("两个原子组不得共享原子。")
+            if kind == "coordination":
+                lines.append(f"{label}: COORDINATION GROUPA={_atom_list(group_a)} GROUPB={_atom_list(group_b)} "
+                             f"R_0={float(row['r0_nm'])} D_0=0 NN=6 MM=12")
+            else:
+                lines.extend(f"{label}{letter}: COM ATOMS={_atom_list(values)}"
+                             for letter, values in (("a", group_a), ("b", group_b)))
+                lines.append(f"{label}: DISTANCE ATOMS={label}a,{label}b")
         else:
-            native = {"distance": ("DISTANCE", 2, "nm"), "angle": ("ANGLE", 3, "rad"),
-                      "torsion": ("TORSION", 4, "rad")}
-            if not isinstance(kind, str) or kind not in native or "groups" in row:
-                raise ValidationError("CV 类型须是 distance、com_distance、angle 或 torsion。")
-            action, count, unit = native[kind]
-            atoms = resolve_atom_selection(row.get("atoms"), groups, atom_count)
+            atoms = resolve_atom_selection(row["atoms"], groups, atom_count)
             if len(atoms) != count:
                 raise ValidationError(f"{kind} 需要 {count} 个原子。")
             lines.append(f"{label}: {action} ATOMS={_atom_list(atoms)}")
         labels.append(label)
         units.append(unit)
-        widths.append(finite_number(row.get("sigma"), f"{label}.sigma ({unit})", positive=True))
-        limits = {bound: finite_number(row[bound], f"{label}.{bound} ({unit})")
-                  for bound in ("lower", "upper") if bound in row}
-        if limits:
-            if kind == "torsion":
-                raise ValidationError("周期性扭转角需要专用边界定义，不能使用常规上下壁。")
-            lower, upper = limits.get("lower"), limits.get("upper")
-            if any(value < 0 or (unit == "rad" and value > math.pi) for value in limits.values()) or (
-                lower is not None and upper is not None and upper <= lower
-            ):
-                raise ValidationError(f"{label} 的墙位置须匹配 CV 单位及定义域，且下壁小于上壁。")
-            strength = finite_number(row.get("wall_kappa"), f"{label}.wall_kappa", positive=True)
-            for bound, value in limits.items():
-                name = f"{label}_{bound}"
-                lines.append(f"{name}: {bound.upper()}_WALLS ARG={label} AT={value} KAPPA={strength} EXP=2 EPS=1")
-                wall_biases.append(f"{name}.bias")
-        elif "wall_kappa" in row:
-            raise ValidationError("启用墙势力常数时必须指定下壁或上壁。")
+        widths.append(sigma)
+        for bound, value in limits.items():
+            name = f"{label}_{bound}"
+            lines.append(f"{name}: {bound.upper()}_WALLS ARG={label} AT={value} KAPPA={strength} EXP=2 EPS=1")
+            wall_biases.append(f"{name}.bias")
     step_limit = params["steps"]
     if 2 * params["pace"] > step_limit:
         raise ValidationError("总步数至少应为 PACE 的两倍，以便沉积多个 Gaussian。")

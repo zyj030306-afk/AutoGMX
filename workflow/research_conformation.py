@@ -100,7 +100,7 @@ def run_cluster_conformation(_method, inputs, params, folder, gmx, command):
         "fraction": count/total, "time_ps": time, "cluster_middle_time_ps": requested, "atom_count": len(atoms)}
 
 
-def _match_projection_times(records, trajectory, tolerance):
+def _match_sample_times(requested, trajectory, tolerance):
     import numpy as np
 
     from analysis.trajectory import read_actual_sampling_evidence
@@ -112,14 +112,57 @@ def _match_projection_times(records, trajectory, tolerance):
     if not evidence.frame_count or evidence.monotonicity != "strictly_increasing":
         raise ValidationError("原轨迹时间必须有限且严格递增，不能包含重复时间或重置。")
     times = np.asarray(evidence.timestamps_ps)
-    requested = np.array([record.time_ps for record in records])
+    requested = np.asarray(requested, dtype=float)
     left = np.searchsorted(times, requested - tolerance, side="left")
     right = np.searchsorted(times, requested + tolerance, side="right")
     if np.any(right - left != 1) or np.any(np.diff(left) <= 0):
-        raise ValidationError("每条投影记录必须唯一对应一个原轨迹时间。请核对轨迹、时间单位和容差。")
-    if any(record.frame_index is not None and index != record.frame_index for record, index in zip(records, left)):
+        raise ValidationError("每条记录必须唯一对应一个原轨迹时间。请核对轨迹、时间单位和容差。")
+    return [(int(index) + 1, float(times[index])) for index in left]
+
+
+def _match_projection_times(records, trajectory, tolerance):
+    matches = _match_sample_times([record.time_ps for record in records], trajectory, tolerance)
+    if any(record.frame_index is not None and frame - 1 != record.frame_index for record, (frame, _) in zip(records, matches)):
         raise ValidationError("原轨迹时间和投影表记录的帧号不一致。请核对源轨迹及副本。")
-    return {record.time_ps: (int(index) + 1, float(times[index])) for record, index in zip(records, left)}
+    return {record.time_ps: match for record, match in zip(records, matches)}
+
+
+def run_state_conformation(_method, inputs, params, folder, gmx, command):
+    if not params["mapping_reviewed"]:
+        raise ValidationError("请核对状态标签、原轨迹段与 TPR 的全体系原子映射。")
+    segment, state = params["segment"], params["state_id"]
+    rows = []
+    with inputs["assignments"].open(newline="", encoding="utf-8-sig") as stream:
+        table = csv.reader(stream)
+        if next(table, None) != ["segment", "time_ps", "state"]:
+            raise ValidationError("状态 CSV 需要 segment,time_ps,state 表头。")
+        for number, row in enumerate(table, 2):
+            if len(row) != 3 or not row[0].strip():
+                raise ValidationError(f"状态 CSV 第 {number} 行缺少分段、时间或状态。")
+            if row[0] != segment:
+                continue
+            try:
+                time, label = map(float, row[1:])
+                if not math.isfinite(time) or not label.is_integer() or not 0 <= label < 2**31:
+                    raise ValueError
+            except ValueError as exc:
+                raise ValidationError(f"状态 CSV 第 {number} 行的时间或状态编号无效。") from exc
+            rows.append((time, int(label)))
+    if not rows or any(right[0] <= left[0] for left, right in zip(rows, rows[1:])):
+        raise ValidationError("所选轨迹段须存在且状态记录时间严格递增。")
+    candidates = [index for index, (_, label) in enumerate(rows) if state == label]
+    if not candidates:
+        raise ValidationError(f"轨迹段 {segment} 未访问状态 {state}。")
+    matched = _match_sample_times([time for time, _ in rows], inputs["trajectory"], params["tolerance_ps"])
+    selected = candidates[(len(candidates) - 1) // 2]
+    frame, time = matched[selected]
+    target = folder / "structure.gro"
+    actual, atoms = extract_trajectory_gro(gmx, command, target, inputs["tpr"], inputs["trajectory"],
+                                           frame_number=frame, time_ps=time, tolerance_ps=params["tolerance_ps"])
+    return {"structure": target}, {"state_id": state, "segment": segment, "frame_number": frame,
+                                   "time_ps": actual, "assignment_time_ps": rows[selected][0],
+                                   "state_samples": len(candidates), "segment_samples": len(rows),
+                                   "atom_count": len(atoms), "selection": "chronological_lower_median_state_sample"}
 
 
 def run_fel_conformation(_method, inputs, params, folder, gmx, command):

@@ -11,7 +11,7 @@ from PySide6.QtCore import QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -19,10 +19,14 @@ from analysis.research_vmd import checked_scene_script
 from analysis.vmd_integration import discover_vmd, launch_vmd_script, load_vmd_record, save_vmd_record, validate_vmd_executable
 from workflow.control import request_stop
 from workflow.errors import WorkflowCancelled, WorkflowError
+from workflow.research_catalog import ConformationEntry
 from workflow.research_methods import Category, DataType, METHODS
 from workflow.research_tasks import compile_plan, import_window_catalog, run_plan
 from workflow.research_wsl import run_in_wsl
 
+from .research_catalog import ResearchCatalogDialog
+from .research_cv_editor import ResearchCvEditor
+from .research_graph import ResearchGraphView
 from .safe_inputs import StructurePathEdit
 from .workspace import PageHeader, WorkspaceTabs
 
@@ -107,7 +111,15 @@ class ResearchPage(QWidget):
         layout.addWidget(self.workspaces, 1)
         edit = self.workspaces.add_workspace("configure", "方法与参数")
         queue = self.workspaces.add_workspace("tasks", "任务与执行")
+        graph = self.workspaces.add_workspace("dependencies", "依赖图")
         results = self.workspaces.add_workspace("log", "运行记录")
+        graph.addWidget(QLabel("先保存任务，再把右端圆点拖到下游任务并选择输入。"))
+        self.dependency_graph = ResearchGraphView()
+        self.dependency_graph.connectionRequested.connect(self._connect_graph)
+        graph.addWidget(self.dependency_graph, 1)
+        unlink = QPushButton("解绑所选任务的输入…")
+        unlink.clicked.connect(self._unlink_graph)
+        graph.addWidget(unlink)
 
         find = QHBoxLayout()
         self.category = QComboBox()
@@ -245,6 +257,8 @@ class ResearchPage(QWidget):
             if path:
                 field.setText(path)
         browse.clicked.connect(pick)
+        if isinstance(field, StructurePathEdit):
+            field.file_dropped.connect(field.setText)
         return row
 
     def _filter_methods(self):
@@ -287,7 +301,7 @@ class ResearchPage(QWidget):
         kind = "运行新采样" if method.samples else "处理已有数据"
         self.method_summary.setText(f"{kind}  |  {method.backend}" + (f"  |  {status}" if status else ""))
         for name, spec in method.inputs.items():
-            field = StructurePathEdit(spec.suffixes)
+            field = StructurePathEdit(spec.binding_suffixes)
             field.setPlaceholderText("文件路径或 @任务ID" + ("（可选）" if not spec.required else ""))
             if os.name == "nt":
                 field.setToolTip("使用 WSL 执行时可输入 wsl:/home/... 或同一发行版内的文件路径。")
@@ -297,6 +311,10 @@ class ResearchPage(QWidget):
                 import_button = QPushButton("配对已有窗口…")
                 import_button.clicked.connect(lambda _checked=False, target=field: self._import_window_pairs(target))
                 picker.layout().addWidget(import_button)
+            if spec.accepts_conformation:
+                catalog = QPushButton("构象目录…")
+                catalog.clicked.connect(lambda _checked=False, target=field, port=spec: self._pick_conformation(target, port))
+                picker.layout().addWidget(catalog)
             self.form.addRow(spec.label, picker)
         for name, spec in method.parameters.items():
             if spec.kind is bool:
@@ -326,8 +344,46 @@ class ResearchPage(QWidget):
                 field = QLineEdit()
             field.setToolTip(" · ".join(part for part in (spec.native, spec.hint) if part))
             self.parameter_fields[name] = field
-            self.form.addRow(spec.label + (f"（{spec.unit}）" if spec.unit else ""), field)
+            widget = field
+            if name == "cvs":
+                widget = QWidget()
+                row = QVBoxLayout(widget)
+                row.setContentsMargins(0, 0, 0, 0)
+                cv_editor = QPushButton("编辑 CV…")
+                cv_editor.clicked.connect(lambda _checked=False, target=field, key=method.id: self._edit_cvs(target, key))
+                row.addWidget(cv_editor)
+                row.addWidget(field)
+            self.form.addRow(spec.label + (f"（{spec.unit}）" if spec.unit else ""), widget)
         self._set_fields({}, {})
+
+    def _edit_cvs(self, field, method):
+        if self.busy():
+            return
+        try:
+            values = json.loads(field.toPlainText()) if field.toPlainText().strip() else []
+            if not isinstance(values, list):
+                raise ValueError("CV 参数须为 JSON 列表。")
+            dialog = ResearchCvEditor(method, values, self)
+        except (ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        if dialog.exec():
+            field.setPlainText(json.dumps(dialog.values, ensure_ascii=False, indent=2))
+        dialog.deleteLater()
+
+    def _pick_conformation(self, field, spec):
+        if self.busy():
+            return
+        current_id = self.task_id.text().strip().casefold()
+        current = [ConformationEntry(f"@{task_id}", "当前工作流", task_id, method.label)
+                   for task_id, draft in self.drafts.items() if task_id.casefold() != current_id
+                   and (method := METHODS[draft["method"]]).output is DataType.STRUCTURE and ".gro" in spec.suffixes]
+        output = self.output.text().strip()
+        output = str(self.base / Path(output).expanduser()) if output else ""
+        dialog = ResearchCatalogDialog(self.settings, spec.suffixes, current, output, self)
+        if dialog.exec():
+            field.setText(dialog.binding)
+        dialog.deleteLater()
 
     def _current_inputs(self):
         return {key: {"task": value[1:]} if value.startswith("@") else value
@@ -410,6 +466,56 @@ class ResearchPage(QWidget):
                 item = QTableWidgetItem(value)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.tasks.setItem(row, column, item)
+        self.dependency_graph.load(self._definition() if self.drafts else None)
+
+    def _set_graph_binding(self, target, port, producer=None):
+        if self.busy():
+            return
+        draft = self.drafts[target]
+        sources = draft.get("inputs", {}).copy()
+        if producer is None:
+            sources.pop(port, None)
+        else:
+            sources[port] = {"task": producer}
+        trials = {**self.drafts, target: {**draft, "inputs": sources}}
+        try:
+            compile_plan({"schema_version": 1, "tasks": list(trials.values())}, self.base)
+        except (ValueError, WorkflowError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.drafts = trials
+        self._refresh_table(self._selected())
+        if self.task_id.text().strip() == target and self.method.currentData() == draft["method"]:
+            self.input_fields[port].setText(f"@{producer}" if producer is not None else "")
+        self.status.setText(f"已更新 {target}.{port} 的输入绑定。")
+
+    def _connect_graph(self, source, target):
+        if self.busy():
+            return
+        output = METHODS[self.drafts[source]["method"]].output
+        draft = self.drafts[target]
+        ports = {f"{key} · {spec.label}": key for key, spec in METHODS[draft["method"]].inputs.items()
+                 if spec.accepts_output(output)}
+        if not ports:
+            self.status.setText("下游任务没有类型兼容的输入。")
+            return
+        label, ok = QInputDialog.getItem(self, "绑定上游任务", f"用 @{source} 替换 {target} 的输入", list(ports), 0, False)
+        if ok:
+            self._set_graph_binding(target, ports[label], source)
+
+    def _unlink_graph(self):
+        target = self.dependency_graph.selected_node()
+        if self.busy() or not target:
+            return
+        draft = self.drafts[target]
+        ports = {key: value["task"] for key, value in draft.get("inputs", {}).items() if isinstance(value, dict)}
+        if not ports:
+            self.status.setText("所选任务没有上游任务绑定。")
+            return
+        labels = {f"{key} · @{producer}": key for key, producer in ports.items()}
+        label, ok = QInputDialog.getItem(self, "解绑任务输入", target, list(labels), 0, False)
+        if ok:
+            self._set_graph_binding(target, labels[label])
 
     def _selected(self):
         return {self.tasks.item(row, 1).text() for row in range(self.tasks.rowCount())

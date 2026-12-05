@@ -261,7 +261,9 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
             "bias_path_deviation":True,"sigma_z_nm2":0.02}
     tasks = [
         {"id":"meta","method":"metad","inputs":inputs,"parameters":metad},
-        {"id":"wt","method":"wt_metad","inputs":inputs,"parameters":{**metad,"temperature_K":300,"bias_factor":8}},
+        {"id":"wt","method":"wt_metad","inputs":inputs,"parameters":{
+            **metad,"temperature_K":300,"bias_factor":8,
+            "cvs":[{"kind":"coordination","groups":[[1, 2], [3, 4]],"sigma":.1,"r0_nm":.4}]}},
         {"id":"target","method":"tmd","inputs":{**inputs,"target": str(tmp_path/"target.gro")},
          "parameters":{**domain, "initial_rmsd_nm":0.05, "force_constant":300, "align_group":"Fit",
                        "measure_group":"Measure","target_mapping_reviewed":True}},
@@ -278,6 +280,11 @@ def test_native_plumed_metad_tmd_path_and_fes(tmp_path):
         info, files=read_bundle(out[key],DataType.BIASED)
         assert info["metadata"]["deposited_hills"] > 2
         assert files["colvar"].is_file()
+    wt_info, wt_files = read_bundle(out["wt"], DataType.BIASED)
+    initial = next(row for row in wt_files["colvar"].read_text().splitlines() if not row.startswith("#"))
+    expected = 2 / (1 + 1**6) + 2 / (1 + math.sqrt(2)**6)
+    assert wt_info["metadata"]["cv_units"] == ["dimensionless"]
+    assert float(initial.split()[1]) == pytest.approx(expected, abs=.001)
     path_data, _=read_bundle(out["nodes"],DataType.PATH_REFERENCE)
     assert len(path_data["metadata"]["times_ps"])==4
     data, _=read_bundle(out["fes"],DataType.FES)

@@ -135,6 +135,21 @@ class Input:
     kind: DataType
     suffixes: tuple[str, ...]
     required: bool = True
+    single_frame: bool = True
+
+    @property
+    def accepts_conformation(self) -> bool:
+        return (self.single_frame and self.kind in (DataType.STRUCTURE, DataType.TARGET)
+                and bool({".pdb", ".gro"}.intersection(self.suffixes)))
+
+    @property
+    def binding_suffixes(self) -> tuple[str, ...]:
+        return (*self.suffixes, ".json") if self.accepts_conformation else self.suffixes
+
+    def accepts_output(self, output: DataType) -> bool:
+        if output is DataType.STRUCTURE and not self.single_frame:
+            return False
+        return self.kind is output or (self.kind is DataType.TARGET and output is DataType.STRUCTURE)
 
 
 @dataclass(frozen=True)
@@ -278,7 +293,7 @@ _STOCHASTIC_PATH_PARAMETERS = {
 }
 _PATH_CV_INPUTS = {
     **_PLUMED_INPUTS, "path": Input("已登记的路径参考清单", DataType.PATH_REFERENCE, (".json",), required=False),
-    "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False),
+    "references": Input("已映射的多帧参考 PDB", DataType.STRUCTURE, (".pdb",), required=False, single_frame=False),
 }
 _PATH_CV_PARAMETERS = {
     "frames_reviewed": Parameter("参考帧的原子映射和周期镜像已核对", bool, default=False),
@@ -289,7 +304,7 @@ _COLVAR_STRIDE = Parameter("COLVAR 输出间隔", int, "step", default=10, minim
 _METAD_PARAMETERS = {
     **_DYNAMICS,
     "cvs": Parameter("CV 定义（含 Gaussian σ 与可选墙势）", list,
-                     native="DISTANCE, COM, ANGLE, TORSION",
+                     native="DISTANCE, COM, ANGLE, TORSION, COORDINATION",
                      hint='[{"kind":"distance","atoms":[1,2],"sigma":0.05}]；角度单位 rad，距离单位 nm。'),
     "height_kj_mol": Parameter("Gaussian 高度", float, "kJ/mol", minimum=1e-9, native="METAD HEIGHT"),
     "pace": Parameter("Gaussian 沉积间隔", int, "step", minimum=1, maximum=2**31-1, native="METAD PACE"),
@@ -737,6 +752,14 @@ METHODS = MappingProxyType({method.id: method for method in (
             "legacy_grid_kj_mol": Parameter("已确认旧版网格以 kJ/mol 为单位", bool, default=False),
             "mapping_reviewed": Parameter("已核对网格、投影、源轨迹和 TPR 映射", bool, default=False)},
            DataType.STRUCTURE, (Category.FREE_ENERGY, Category.TRAJECTORY), validation_status="native_smoke"),
+    Method("state_conformation", "选择指定状态构象 · State Representative", Category.PATH, Execution.TRAJECTORY,
+           "GROMACS trjconv", ("trjconv",),
+           {"tpr": _TRAJECTORY["tpr"], "trajectory": _SPATIAL_TRAJECTORY,
+            "assignments": Input("状态标签 CSV（segment,time_ps,state）", DataType.STATE_ASSIGNMENTS, (".csv",))},
+           {"segment": Parameter("源轨迹段 ID", str), "state_id": Parameter("状态编号", int, default=0, minimum=0, maximum=2**31-1),
+            "tolerance_ps": Parameter("时间匹配容差", float, "ps", default=.001, minimum=0),
+            "mapping_reviewed": Parameter("已核对状态标签、源轨迹段与 TPR 映射", bool, default=False)},
+           DataType.STRUCTURE, (Category.STATISTICS, Category.TRAJECTORY), validation_status="native_smoke"),
     Method("fes_conformation", "选择 MetaD 自由能构象 · FES Representative", Category.PATH, Execution.TRAJECTORY,
            "PLUMED FES / GROMACS trjconv / SciPy", ("trjconv",),
            {"fes": Input("已登记的 MetaD FES", DataType.FES, (".json",)),
