@@ -31,7 +31,7 @@ def sampling_prefixes(source_key, files):
             prefix = f"{match[1]}/"
             if f"{prefix}tpr" in files:
                 sources[int(match[2]) + offset] = prefix
-    if source_key in {"smd", "awh", "biased"} and {"tpr", "trajectory"} <= files.keys():
+    if source_key in {"smd", "awh", "biased", "substrate_entry"} and {"tpr", "trajectory"} <= files.keys():
         sources[1] = ""
     return sources
 

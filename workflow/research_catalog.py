@@ -64,12 +64,22 @@ def verify_sampling_entry(entry, suffixes):
     coordinate = _catalog_coordinate(entry.source_manifest, record, suffixes)
     if (coordinate is None or str(coordinate) != entry.binding
             or hash_file_sha256(coordinate) != record["sha256"]):
-        raise ValidationError("窗口或槽位的末状态坐标与采样清单不一致。请刷新构象目录。")
+        raise ValidationError("构象坐标与采样清单不一致。请刷新构象目录。")
 
 
 def _sampling_entries(manifest, root, label, payload, suffixes):
     metadata, files = payload["metadata"], payload["files"]
     method = metadata.get("method")
+    if (payload.get("type") == DataType.SUBSTRATE_ENTRY.value and method == "substrate_entry"
+            and metadata.get("entry_confirmed") is True and "bound_substrate" in files):
+        role = "bound_substrate"
+        coordinate = _catalog_coordinate(manifest, files[role], suffixes)
+        if coordinate is not None:
+            yield coordinate, ConformationEntry(
+                str(coordinate), str(root), f"{label} / 首次入袋帧", METHODS[method].label,
+                coordinate.suffix.casefold(), frame=_integer(metadata, "entry_frame"), time=_value(metadata, "entry_time_ps"),
+                source_manifest=manifest, source_role=role,
+            )
     for key, (kind, expected, method_label) in SAMPLING_CONFORMATION_SOURCES.items():
         if payload.get("type") != kind.value or not sampling_method_matches(expected, method):
             continue

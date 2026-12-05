@@ -73,6 +73,7 @@ class DataType(str, Enum):
     FUNNEL_RUN = "funnel_metadynamics_sampling"
     FUNNEL_BINDING = "funnel_standard_binding_estimate"
     TARGET = "target_conformation"
+    SUBSTRATE_ENTRY = "docking_guided_substrate_entry"
     PATH_REFERENCE = "mapped_path_reference"
     PATH_WINDOWS = "equilibrium_path_umbrella_windows"
     ADAPTIVE_PATH_RUN = "adaptive_metadynamics_path_sampling"
@@ -403,7 +404,8 @@ SAMPLING_CONFORMATION_SOURCES = MappingProxyType({
     **EXCHANGE_SOURCES,
     "windows": (DataType.WINDOWS, ("umbrella", "umbrella_extend"), "距离伞形采样"),
     "path_windows": (DataType.PATH_WINDOWS, "path_umbrella", "路径伞形采样"),
-    "smd": (DataType.SMD, "smd", "SMD"),
+    "smd": (DataType.SMD, ("smd", "product_release"), "SMD / 产物释放"),
+    "substrate_entry": (DataType.SUBSTRATE_ENTRY, "substrate_entry", "底物入袋"),
     "biased": (DataType.BIASED, None, "TMD / MetaD"),
     "awh": (DataType.AWH_RUN, "awh", "AWH"),
 })
@@ -746,6 +748,27 @@ METHODS = MappingProxyType({method.id: method for method in (
             "force_constant": _PULL_PARAMETERS["force_constant"],
             "target_mapping_reviewed": Parameter("已核对原子映射和 PBC 拼合", bool, default=False)},
            DataType.BIASED, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("substrate_entry", "底物定向进入对接口袋", Category.PATH, Execution.SAMPLING,
+           "GROMACS / PLUMED", ("grompp", "mdrun", "trjconv"),
+           {**_PLUMED_INPUTS, "target": Input("已映射的全体系对接目标构象", DataType.TARGET, (".gro", ".pdb"))},
+           {**_DYNAMICS, "align_group": Parameter("受体对齐组（至少三个非共线原子）", str),
+            "measure_group": Parameter("完整底物原子组", str),
+            "force_constant": _PULL_PARAMETERS["force_constant"],
+            "entry_rmsd_nm": Parameter("底物入袋的对接姿势 RMSD 阈值", float, "nm", default=.15, minimum=1e-6),
+            "target_mapping_reviewed": Parameter("已核对全体系原子映射与周期拼合", bool, default=False)},
+           DataType.SUBSTRATE_ENTRY, validation_status="plumed_smoke"),
+    Method("product_release", "反应产物导向释放", Category.PATH, Execution.SAMPLING,
+           "GROMACS SMD", ("grompp", "mdrun"),
+           {**_PULL_INPUTS,
+            "entry": Input("成功达到对接目标的底物进入结果", DataType.SUBSTRATE_ENTRY, (".json",)),
+            "structure": Input("已建模的全体系产物 GRO", DataType.STRUCTURE, (".gro",))},
+           {**_PULL_PARAMETERS,
+            "product_receptor_fit_group": Parameter("产物体系中与入袋受体对应的对齐 NDX 组", str),
+            "receptor_rmsd_limit_nm": Parameter("换产物时受体对齐 RMSD 上限", float, "nm", default=.2, minimum=1e-6),
+            "rate_nm_ps": Parameter("向外拉伸速率", float, "nm/ps", minimum=1e-9),
+            "release_distance_nm": Parameter("产物释放的质心距离阈值", float, "nm", minimum=1e-6),
+            "product_state_reviewed": Parameter("已核对反应产物、拓扑、口袋放置和共用受体原子映射", bool, default=False)},
+           DataType.SMD, checkpoint_resume=True, validation_status="native_smoke"),
     Method("tmd_path", "目标导向轨迹取帧 · TMD Path", Category.PATH, Execution.TRAJECTORY,
            "GROMACS", ("trjconv",), {"sampling": Input("已完成 TMD 结果", DataType.BIASED, (".json",))},
            {**_ANALYSIS_TIME, "milestones": Parameter("路径里程碑数", int, default=8, minimum=2, maximum=64),
