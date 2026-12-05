@@ -178,10 +178,17 @@ def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
         files.update({role: path for role, path, _, _ in source_models})
         ensemble = ("endpoint_recycling_coordinate_mixture_maxwell_velocities" if len(paths) > 1
                     else "endpoint_recycling_fixed_coordinates_maxwell_velocities")
+        requested = sum(segment.requested_steps for segment, _, _ in runner.series)
+        executed = sum(segment.executed_steps for segment, _, _ in runner.series)
+        early = sum(segment.executed_steps < segment.requested_steps for segment, _, _ in runner.series)
+        if params["native_target_stop"]:
+            command.emit(f"WE 原生停机 · {early} 段提前结束，实际积分 {executed}/{requested} 步")
         return {**files, "population": population}, {
             **metadata, "ensemble": ensemble,
             "time_semantics": "target_checked_at_each_observation" if observed else "target_checked_at_segment_endpoints",
             "target_observation_interval_ps": (runner.stride if observed else runner.steps) * runner.dt,
+            "native_target_stop": params["native_target_stop"],
+            "native_early_stops": early, "native_executed_steps": executed, "native_requested_steps": requested,
             "source_distance_nm": runner.source_distance, "source_distribution": distribution,
             "source_bounds_nm": list(source_bounds) if source_bounds else None, "cumulative_arriving_weight": absorbed,
             "plumed_kernel_sha256": hash_file_sha256(runner.kernel[0]) if runner.kernel else None,

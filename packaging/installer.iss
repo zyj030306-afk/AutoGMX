@@ -11,7 +11,7 @@
 ;   * uninstall removes the program only and NEVER deletes user MD projects.
 
 #ifndef AppVersion
-#define AppVersion "0.6.62"
+#define AppVersion "0.6.63"
 #endif
 #define AppName "AutoGMX"
 #define AppPublisher "AutoGMX Project"

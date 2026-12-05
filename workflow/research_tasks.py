@@ -137,6 +137,8 @@ def compile_plan(raw: object, base: Path, *, draft: bool = False,
             if method.id == "weighted_ensemble_recycle":
                 if len({"structure", "source_ensemble"} & inputs.keys()) != 1:
                     raise ValidationError(f"{task_id} 需要一个单源 GRO 或一个源构象集合。")
+                if effective["native_target_stop"] and effective["recycling_detection"] != "observed":
+                    raise ValidationError(f"{task_id} 的 PLUMED 停机仅用于 observed 段内检测。")
                 if "source_ensemble" in inputs and not effective["source_bounds_nm"]:
                     raise ValidationError(f"{task_id} 使用源构象集合时需要填写源态区间。")
             if method.id == "sampling_conformation" and len(inputs) != 1:

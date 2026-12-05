@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import ValidationError
+from .research_conformation import extract_trajectory_gro
 from .research_we_sources import matched_source_geometry
 from .research_plumed import _check_thermostat, _plumed_kernel, _plumed_table, resolve_atom_selection
 from .research_pulling import numeric_xvg, run_native_stage, validate_dynamics_mdp
@@ -25,6 +26,8 @@ class Segment:
     end_distance: float
     first_hit_step: int | None
     first_hit_distance: float | None
+    requested_steps: int
+    executed_steps: int
 
 
 def distance_bounds(values, label):
@@ -36,6 +39,25 @@ def distance_bounds(values, label):
 
 def inside(value, bounds):
     return bounds[0] <= value <= bounds[1]
+
+
+def _validate_committor_event(path, hit, dt):
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    marked = "COMMITTED TO BASIN 1" in text
+    if marked != (hit[0] is not None):
+        raise ValidationError("PLUMED 停机事件与 WE 目标距离记录不一致。")
+    if not marked:
+        return False
+    try:
+        row = next(line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+        time, distance, basin = map(float, row)
+    except (StopIteration, ValueError) as exc:
+        raise ValidationError("PLUMED 停机事件缺少有效的时间、距离和盆地编号。") from exc
+    # COMMITTOR prints its time field with six digits after the decimal.
+    if (basin != 1 or not math.isclose(time, hit[0] * dt, rel_tol=0, abs_tol=5.1e-7)
+            or not math.isclose(distance, hit[1], rel_tol=1e-12, abs_tol=1e-14)):
+        raise ValidationError("PLUMED 报告的首个命中与观测网格不一致。")
+    return True
 
 
 class StochasticSegments:
@@ -90,6 +112,7 @@ class StochasticSegments:
         self.kernel = [Path(self.environment["PLUMED_KERNEL"])] if self.environment else []
         self.tmpi = re.search(r"(?mi)^\s*MPI\s+library:\s*thread_mpi\b", version) is not None
         self.inputs, self.params, self.folder, self.gmx, self.command = inputs, params, folder, gmx, command
+        self.native_target_stop = params.get("native_target_stop", False)
         self.limit = limit
         self.seeds = iter(randomness.sample(range(1, 2**31), limit * 2))
         self.artifacts = {}
@@ -104,7 +127,19 @@ class StochasticSegments:
         directory = self.folder / "segments" / tag
         directory.mkdir(parents=True)
         plumed, colvar = directory / "plumed.dat", directory / "COLVAR"
-        plumed.write_text(self.plumed, encoding="ascii")
+        native_stop = discard_after_hit and self.native_target_stop
+        deck = self.plumed
+        events = directory / "TARGET_EVENTS"
+        if native_stop:
+            low, high = absorbing
+            # COMMITTOR uses strict intervals. Adjacent floats preserve the
+            # inclusive Python interval for every representable distance.
+            lower = math.nextafter(low, -math.inf) if low else -1.0
+            upper = math.nextafter(high, math.inf)
+            deck = deck.replace("FMT=%.12g", "FMT=%.17g")
+            deck += (f"COMMITTOR ARG=d STRIDE={self.stride} BASIN_LL1={lower:.17g} "
+                     f"BASIN_UL1={upper:.17g} FILE={events.name} FMT=%.17g\n")
+        plumed.write_text(deck, encoding="ascii")
         ld_seed, gen_seed = next(self.seeds), next(self.seeds)
         settings = {**self.base, "nsteps": steps, "init-step": 0, "tinit": 0, "comm-mode": "none",
                     "gen-vel": "no" if parent else "yes", "continuation": "yes" if parent else "no",
@@ -116,10 +151,11 @@ class StochasticSegments:
                                  top=self.inputs["topology"], ndx=self.inputs["index"],
                                  checkpoint=parent.checkpoint if parent else None, plumed=plumed,
                                  extra_files={"colvar": colvar}, resume=False, tmpi=self.tmpi,
-                                 plumed_inputs=self.kernel, engine_env=self.environment)
+                                 plumed_inputs=self.kernel, engine_env=self.environment,
+                                 require_final_structure=not native_stop)
         fields, count = _plumed_table(colvar)
         grid = steps // self.stride + 1
-        if fields != ["time", "d"] or count != grid:
+        if fields != ["time", "d"] or count > grid or (not native_stop and count != grid):
             raise ValidationError("原生分段距离记录的列或帧数与计划不符。")
         rows = numeric_xvg(colvar, columns=2)
         if any(not math.isclose(time, i*self.stride*self.dt, rel_tol=1e-9, abs_tol=1e-8) or distance < 0
@@ -131,14 +167,32 @@ class StochasticSegments:
             raise ValidationError("新分段的起始 CV 与源构象或父检查点不相同。")
         hit = (next(((i * self.stride, distance) for i, (_, distance) in enumerate(rows)
                      if inside(distance, absorbing)), (None, None)) if absorbing is not None else (None, None))
-        item = Segment(tag, parent.id if parent else None, files["checkpoint"], files["structure"], first, last, *hit)
+        executed = steps
+        if native_stop:
+            marked = _validate_committor_event(events, hit, self.dt)
+            if marked:
+                files["target_events"] = events
+            if count != grid or not files["structure"].is_file():
+                final = files["structure"] if not files["structure"].is_file() else directory / "final-checkpoint.gro"
+                time, _ = extract_trajectory_gro(self.gmx, self.command, final, files["tpr"], files["checkpoint"])
+                with final.open(encoding="utf-8") as handle:
+                    match = re.search(r"\bstep=\s*(\d+)", handle.readline())
+                if match is None or not math.isclose(time, int(match[1]) * self.dt, rel_tol=1e-8, abs_tol=1e-5):
+                    raise ValidationError("无法核对 WE 原生停机检查点的积分步和时间。")
+                executed = int(match[1])
+                files["structure"] = final
+            if (count != executed // self.stride + 1 or not 0 <= executed <= steps
+                    or (marked and executed < hit[0]) or (not marked and executed != steps)):
+                raise ValidationError("WE 原生停机的检查点、命中时间和 CV 帧数不一致。")
+        item = Segment(tag, parent.id if parent else None, files["checkpoint"], files["structure"],
+                       first, last, *hit, steps, executed)
         if discard_after_hit and hit[0] is not None and hit[0] < steps:
             # Expose the speculative tail only as raw trial evidence. A trial
             # checkpoint after the first hit is never passed to a future leg.
             outputs = {f"trial_{role}": path for role, path in files.items()}
             used = directory / "accepted-colvar.xvg"
             with used.open("w", encoding="ascii") as handle:
-                handle.writelines(f"{time:.12g} {distance:.12g}\n" for time, distance in rows[:hit[0] // self.stride + 1])
+                handle.writelines(f"{time:.17g} {distance:.17g}\n" for time, distance in rows[:hit[0] // self.stride + 1])
             outputs["colvar"] = used
         else:
             outputs = files
@@ -150,7 +204,8 @@ class StochasticSegments:
         index = self.folder / "segments.csv"
         with index.open("w", newline="", encoding="ascii") as handle:
             rows = csv.writer(handle)
-            rows.writerow(["segment", "parent_segment", "ld_seed", "gen_seed", "initial_distance_nm", "end_distance_nm"])
-            rows.writerows((item.id, item.parent, sd, velocity, item.initial_distance, item.end_distance)
-                           for item, sd, velocity in self.series)
+            rows.writerow(["segment", "parent_segment", "ld_seed", "gen_seed", "initial_distance_nm", "end_distance_nm",
+                           "requested_steps", "executed_steps"])
+            rows.writerows((item.id, item.parent, sd, velocity, item.initial_distance, item.end_distance,
+                            item.requested_steps, item.executed_steps) for item, sd, velocity in self.series)
         return {**self.artifacts, "segments": index}

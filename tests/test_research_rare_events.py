@@ -323,11 +323,12 @@ def test_we_source_ensemble_builder_binds_gro_and_checks_geometry(tmp_path):
 
 
 @pytest.mark.integration
-def test_native_we_recycles_within_round_and_audits_flux(tmp_path):
+@pytest.mark.parametrize("native_stop", [False, True], ids=["full-trace", "committor"])
+def test_native_we_recycles_within_round_and_audits_flux(tmp_path, native_stop):
     gmx, inputs, native = _native_inputs(tmp_path)
     params = {**native, "segment_steps": 60, "target_bounds_nm": [0., .3999],
               "bin_edges_nm": [.25], "initial_walkers": 1, "walkers_per_bin": 1, "iterations": 3,
-              "recycling_detection": "observed"}
+              "recycling_detection": "observed", "native_target_stop": native_stop}
     tasks = [
         {"id": "run", "method": "weighted_ensemble_recycle", "inputs": inputs, "parameters": params},
         {"id": "flux", "method": "we_flux", "inputs": {"sampling": {"task": "run"}}},
@@ -342,7 +343,18 @@ def test_native_we_recycles_within_round_and_audits_flux(tmp_path):
     assert meta["segment_duration_ps"] == pytest.approx(.12)
     assert meta["target_observation_interval_ps"] == pytest.approx(.01)
     assert meta["time_semantics"] == "target_checked_at_each_observation"
-    assert any(int(row["start_offset_steps"]) > 0 for row in events)
+    assert int(events[0]["accepted_steps"]) == 5
+    assert int(events[1]["start_offset_steps"]) == 5
+    if native_stop:
+        first = segments[events[0]["segment"]]
+        assert 5 <= int(first["executed_steps"]) < int(first["requested_steps"]) == 60
+        assert meta["native_early_stops"] > 0
+        assert meta["native_executed_steps"] < meta["native_requested_steps"]
+        evidence = files[f"segments/{events[0]['segment']}/trial_target_events"]
+        assert "COMMITTED TO BASIN 1" in evidence.read_text()
+    else:
+        assert meta["native_early_stops"] == 0
+        assert meta["native_executed_steps"] == meta["native_requested_steps"]
     assert all(float(row["population_weight"]) == pytest.approx(1.) for row in _table(files["weights"]))
     for i in range(1, params["iterations"] + 1):
         pieces = [row for row in events if int(row["iteration"]) == i]

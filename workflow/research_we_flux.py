@@ -106,7 +106,7 @@ def _read_recycling_run(path):
             metadata["backend_sha256"], metadata["plumed_kernel_sha256"],
             {key: value for key, value in parameters.items()
              if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed",
-                            "source_bounds_nm", "recycling_detection"}},
+                            "source_bounds_nm", "recycling_detection", "native_target_stop"}},
             target, duration, semantics, target_interval,
         )
         weights, arrivals, lineage, parents = defaultdict(list), defaultdict(list), {}, {}
