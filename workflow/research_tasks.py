@@ -373,6 +373,7 @@ def run_plan(
     from .research_window_extend import run_umbrella_extend
     from .research_rest2 import run_rest2
     from .research_rare_events import estimate_weighted_arrivals, run_tps, run_weighted_ensemble
+    from .research_we_flux import estimate_we_flux
     from .research_swarm_string import run_swarm_string
     from .research_walkers import run_walkers
     from .research_remd import run_h_remd, run_reus, run_temperature_remd
@@ -460,7 +461,9 @@ def run_plan(
                   "freeze_adaptive_path": freeze_adaptive_path,
                   "neb": run_potential_path, "potential_string": run_potential_path,
                   "swarm_string": run_swarm_string,
-                  "tps": run_tps, "weighted_ensemble": run_weighted_ensemble, "we_first_passage": estimate_weighted_arrivals,
+                  "tps": run_tps, "weighted_ensemble": run_weighted_ensemble,
+                  "weighted_ensemble_recycle": run_weighted_ensemble, "we_flux": estimate_we_flux,
+                  "we_first_passage": estimate_weighted_arrivals,
                   "infrequent_metad": run_infrequent_metad, "infrequent_statistics": run_infrequent_statistics,
                   "bias_exchange_metad": run_metad_exchange, "parallel_tempering_metad": run_metad_exchange,
                   "bpmd": run_bpmd, "bpmd_score": run_bpmd_score,

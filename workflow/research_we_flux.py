@@ -1,0 +1,170 @@
+"""Target flux and replicate-level uncertainty for endpoint-recycling WE."""
+
+from collections import defaultdict
+import csv
+import math
+
+from analysis.provenance import hash_file_sha256
+
+from .errors import ValidationError
+from .research_methods import DataType
+from .research_stochastic_paths import distance_bounds, inside
+from .research_tasks import read_bundle
+
+
+def _close(value, expected):
+    return math.isclose(value, expected, abs_tol=1e-12, rel_tol=1e-10)
+
+
+def _read_recycling_run(path):
+    manifest, files = read_bundle(path, DataType.WE_RECYCLE_RUN)
+    metadata = manifest["metadata"]
+    try:
+        if (metadata["method"] != "weighted_ensemble_recycle"
+                or metadata["ensemble"] != "endpoint_recycling_fixed_coordinates_maxwell_velocities"
+                or metadata["time_semantics"] != "target_checked_at_segment_endpoints"):
+            raise ValueError("ensemble")
+        duration = float(metadata["segment_duration_ps"])
+        iterations = metadata["iterations_run"]
+        if not math.isfinite(duration) or duration <= 0 or not 1 <= iterations <= 2048:
+            raise ValueError("duration")
+        target = distance_bounds(metadata["target_bounds_nm"], "WE 目标态")
+        if inside(float(metadata["source_distance_nm"]), target):
+            raise ValueError("source")
+        parameters = metadata["parameters"]
+        hashes = metadata["input_sha256"]
+        identity = (
+            {name: hashes[name] for name in ("structure", "mdp", "topology", "index")},
+            metadata["backend_sha256"], metadata["plumed_kernel_sha256"],
+            {key: value for key, value in parameters.items()
+             if key not in {"seed", "iterations", "checkpoint_minutes", "ensemble_reviewed"}},
+            target, duration,
+        )
+        weights, arrivals, lineage, parents = defaultdict(list), defaultdict(list), {}, {}
+        with files["events"].open(newline="", encoding="ascii") as handle:
+            for row in csv.DictReader(handle):
+                i, weight = int(row["iteration"]), float(row["weight"])
+                endpoint, start = float(row["end_distance_nm"]), float(row["start_ps"])
+                hit = inside(endpoint, target)
+                if (not 1 <= i <= iterations or not 0 < weight <= 1
+                        or not math.isfinite(endpoint) or endpoint < 0 or not _close(start, (i - 1) * duration)
+                        or bool(row["observed_hit_ps"]) != hit or
+                        (hit and not _close(float(row["observed_hit_ps"]), i * duration))):
+                    raise ValueError("event time or weight")
+                segment, parent, recycled = row["segment"], row["parent_segment"], row["recycled_from"]
+                if (not segment or segment in lineage or (i == 1 and (parent or recycled))
+                        or (i > 1 and (bool(parent) == bool(recycled)
+                                      or lineage.get(parent or recycled) != (i - 1, bool(recycled))))):
+                    raise ValueError("lineage")
+                lineage[segment] = i, hit
+                parents[segment] = parent
+                weights[i].append(weight)
+                if hit:
+                    arrivals[i].append(weight)
+
+        flux, cumulative = [], 0.0
+        with files["weights"].open(newline="", encoding="ascii") as handle:
+            for i, row in enumerate(csv.DictReader(handle), 1):
+                weight = math.fsum(arrivals[i])
+                cumulative = math.fsum((cumulative, weight))
+                if (int(row["iteration"]) != i or int(row["incoming_walkers"]) != len(weights[i])
+                        or int(row["target_walkers"]) != len(arrivals[i]) or not _close(math.fsum(weights[i]), 1)
+                        or not _close(float(row["population_weight"]), 1)
+                        or not _close(float(row["weight_after_resampling"]), 1)
+                        or not _close(float(row["arriving_weight"]), weight)
+                        or not _close(float(row["cumulative_arriving_weight"]), cumulative)):
+                    raise ValueError("round weight")
+                flux.append((len(arrivals[i]), weight))
+        if (len(flux) != iterations or len(lineage) != metadata["branches"]
+                or not _close(cumulative, float(metadata["cumulative_arriving_weight"]))):
+            raise ValueError("round count")
+
+        segments, streams = set(), set()
+        with files["segments"].open(newline="", encoding="ascii") as handle:
+            for row in csv.DictReader(handle):
+                segment = row["segment"]
+                if (segment not in lineage or segment in segments or row["parent_segment"] != parents[segment]
+                        or bool(row["parent_segment"]) == bool(row["gen_seed"])):
+                    raise ValueError("seed map")
+                segments.add(segment)
+                for key in ("ld_seed", "gen_seed"):
+                    if row[key]:
+                        seed = int(row[key])
+                        if not 0 < seed < 2**31 or (key, seed) in streams:
+                            raise ValueError("repeated native seed")
+                        streams.add((key, seed))
+                if not row["ld_seed"]:
+                    raise ValueError("native seed")
+        if segments != lineage.keys():
+            raise ValueError("segment coverage")
+        seed = parameters["seed"]
+        if type(seed) is not int or not 0 < seed < 2**31:
+            raise ValueError("run seed")
+        return identity, seed, streams, duration, flux
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise ValidationError(f"回收式 WE 的来源、权重或事件表无效：{path.name}（{exc}）") from exc
+
+
+def estimate_we_flux(_method, inputs, params, folder, _gmx, command):
+    import numpy as np
+
+    runs, top_seeds, streams = [], set(), set()
+    protocol = None
+    for label, path in inputs.items():
+        command.runner.raise_if_cancelled()
+        identity, seed, assigned, duration, flux = _read_recycling_run(path)
+        if protocol is not None and identity != protocol:
+            raise ValidationError("合并 WE 重复时需使用相同源构象、后端、目标、分箱和传播协议。")
+        if seed in top_seeds or streams & assigned:
+            raise ValidationError("WE 重复使用了相同运行种子或 GROMACS 随机流。请使用独立采样。")
+        protocol = identity
+        top_seeds.add(seed)
+        streams.update(assigned)
+        runs.append((label, path, seed, flux))
+
+    common = min(len(rows) for _, _, _, rows in runs)
+    first, last = params["first_iteration"], params["last_iteration"] or common
+    if not 1 <= first < last <= common:
+        raise ValidationError("通量分析需至少两轮，且所有独立重复都须覆盖该区间。")
+    n_rounds = last - first + 1
+    summary = folder / "replicate-flux.csv"
+    profile = folder / "iteration-flux.csv"
+    means = []
+    with (summary.open("w", newline="", encoding="ascii") as run_file,
+          profile.open("w", newline="", encoding="ascii") as profile_file):
+        by_run, by_round = csv.writer(run_file), csv.writer(profile_file)
+        by_run.writerow(["replicate", "seed", "input_sha256", "target_events", "arrival_weight", "mean_flux_per_ps",
+                         "first_half_flux_per_ps", "second_half_flux_per_ps"])
+        by_round.writerow(["replicate", "iteration", "end_ps", "target_events", "arrival_weight", "flux_per_ps",
+                           "running_flux_per_ps"])
+        for label, path, seed, rows in runs:
+            weight, events = 0.0, 0
+            for i, (count, value) in enumerate(rows[first - 1:last], first):
+                weight = math.fsum((weight, value))
+                events += count
+                by_round.writerow((label, i, i * duration, count, value, value / duration,
+                                   weight / ((i - first + 1) * duration)))
+            mean = weight / (n_rounds * duration)
+            middle = first - 1 + n_rounds // 2
+            before = math.fsum(value for _, value in rows[first - 1:middle]) / ((n_rounds // 2) * duration)
+            after = math.fsum(value for _, value in rows[middle:last]) / ((last - middle) * duration)
+            by_run.writerow((label, seed, hash_file_sha256(path), events, weight, mean, before, after))
+            means.append(mean)
+
+    average = math.fsum(means) / len(means)
+    interval = None
+    if len(means) > 1 and average > 0:
+        rng = np.random.default_rng(params["bootstrap_seed"])
+        weights = rng.dirichlet(np.ones(len(means)), size=params["bootstrap_draws"])
+        interval = [float(value) for value in np.quantile(np.sum(weights * means, axis=1), [.025, .975])]
+    rate = average if params["stationarity_reviewed"] and average > 0 else None
+    return {"run_flux": summary, "iteration_flux": profile}, {
+        "quantity": "endpoint_recycling_probability_flux",
+        "first_iteration": first, "last_iteration": last, "target_observation_interval_ps": duration,
+        "independent_runs": len(runs), "mean_flux_per_ps": average, "flux_interval_95_per_ps": interval,
+        "interval_method": "bayesian_bootstrap_over_independent_runs" if interval is not None else None,
+        "source_protocol": "fixed_coordinates_fresh_maxwell_velocities",
+        "stationarity_reviewed": params["stationarity_reviewed"],
+        "rate_estimate_per_ps": rate, "mfpt_estimate_ps": 1 / rate if rate is not None else None,
+        "mfpt_interval_95_ps": [1 / interval[1], 1 / interval[0]] if rate and interval and interval[0] > 0 else None,
+    }

@@ -81,6 +81,8 @@ class DataType(str, Enum):
     TPS_RUN = "fixed_duration_transition_path_chain"
     WE_RUN = "transient_absorbing_weighted_ensemble"
     WE_ARRIVALS = "weighted_first_passage_distribution"
+    WE_RECYCLE_RUN = "endpoint_recycling_weighted_ensemble"
+    WE_FLUX = "weighted_ensemble_target_flux"
     FES = "metadynamics_fes"
     FES_FIGURE = "fes_visualization"
     AWH_RUN = "gromacs_awh_sampling"
@@ -417,6 +419,13 @@ _POTENTIAL_PATH_PARAMETERS = {
     "threads": _DYNAMICS["threads"],
     "geometry_reviewed": Parameter("已核对原子映射、固定正交盒和连续周期像", bool, default=False),
 }
+
+
+_WE_PARAMETERS = {**_STOCHASTIC_PATH_PARAMETERS,
+    "bin_edges_nm": Parameter("距离分箱的升序内部边界", list, "nm", hint="例如 [0.35,0.45,0.55]。"),
+    "initial_walkers": Parameter("源构象的初始副本数", int, default=8, minimum=1, maximum=256),
+    "walkers_per_bin": Parameter("每个占用箱的目标副本数", int, default=4, minimum=1, maximum=64),
+    "iterations": Parameter("传播与重采样轮数", int, default=20, minimum=1, maximum=2048)}
 
 
 METHODS = MappingProxyType({method.id: method for method in (
@@ -856,12 +865,22 @@ METHODS = MappingProxyType({method.id: method for method in (
            DataType.TPS_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
     Method("weighted_ensemble", "加权系综采样 · Weighted Ensemble", Category.PATH, Execution.SAMPLING,
            "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS,
-           {**_STOCHASTIC_PATH_PARAMETERS,
-            "bin_edges_nm": Parameter("距离分箱的升序内部边界", list, "nm", hint="例如 [0.35,0.45,0.55]。"),
-            "initial_walkers": Parameter("源构象的初始副本数", int, default=8, minimum=1, maximum=256),
-            "walkers_per_bin": Parameter("每个占用箱的目标副本数", int, default=4, minimum=1, maximum=64),
-            "iterations": Parameter("传播与重采样轮数", int, default=20, minimum=1, maximum=2048)},
+           _WE_PARAMETERS,
            DataType.WE_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("weighted_ensemble_recycle", "回收式加权系综采样 · Recycling WE", Category.PATH, Execution.SAMPLING,
+           "GROMACS SD / PLUMED", ("grompp", "mdrun"), _STOCHASTIC_PATH_INPUTS, _WE_PARAMETERS,
+           DataType.WE_RECYCLE_RUN, (Category.SIMULATION,), validation_status="plumed_smoke"),
+    Method("we_flux", "加权系综通量和速率 · WE Flux", Category.STATISTICS, Execution.KINETICS,
+           "Python / NumPy", (),
+           {"sampling": Input("已登记的回收式 WE 采样", DataType.WE_RECYCLE_RUN, (".json",)),
+            **{f"repeat_{i}": Input(f"独立重复 {i}（可选）", DataType.WE_RECYCLE_RUN, (".json",), required=False)
+               for i in range(2, 9)}},
+           {"first_iteration": Parameter("分析起始轮（从 1 开始）", int, default=1, minimum=1, maximum=2048),
+            "last_iteration": Parameter("分析结束轮（0 使用共有末轮）", int, default=0, minimum=0, maximum=2048),
+            "stationarity_reviewed": Parameter("已核对通量平台与烧入区间，计算稳态速率估计", bool, default=False),
+            "bootstrap_draws": Parameter("独立重复的贝叶斯 Bootstrap 次数", int, default=4000, minimum=1000, maximum=100000),
+            "bootstrap_seed": _SEED},
+           DataType.WE_FLUX, validation_status="native_smoke"),
     Method("we_first_passage", "加权首次到达 · WE First Passage", Category.STATISTICS, Execution.KINETICS,
            "Python", (), {"sampling": Input("已登记的吸收式 WE 采样", DataType.WE_RUN, (".json",))}, {},
            DataType.WE_ARRIVALS, validation_status="native_smoke"),

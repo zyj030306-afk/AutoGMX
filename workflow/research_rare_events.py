@@ -1,10 +1,12 @@
-"""Fixed-source stochastic shooting and transient absorbing weighted ensembles."""
+"""Fixed-source stochastic shooting and weighted ensembles."""
 
 import csv
 import math
 from bisect import bisect_right
 from collections import defaultdict
 from random import Random
+
+from analysis.provenance import hash_file_sha256
 
 from .errors import ValidationError
 from .research_methods import DataType
@@ -28,7 +30,8 @@ def resample_weighted_bin(entries, count, random):
             for i in range(count)]
 
 
-def run_weighted_ensemble(_method, inputs, params, folder, gmx, command):
+def run_weighted_ensemble(method, inputs, params, folder, gmx, command):
+    recycle = method == "weighted_ensemble_recycle"
     target = distance_bounds(params["target_bounds_nm"], "WE 目标态")
     edges = params["bin_edges_nm"]
     if (not 1 <= len(edges) <= 63 or any(type(edge) not in (int, float) or not 0 < edge <= 1e6 for edge in edges)
@@ -46,37 +49,47 @@ def run_weighted_ensemble(_method, inputs, params, folder, gmx, command):
     rounds = folder / "iteration-weights.csv"
     events = folder / "weighted-segments.csv"
     assignments = folder / "resampling.csv"
-    survivors = folder / "final-survivors.csv"
+    population = folder / ("final-population.csv" if recycle else "final-survivors.csv")
     absorbed = 0.0
     with (rounds.open("w", newline="", encoding="ascii") as round_log,
           events.open("w", newline="", encoding="ascii") as event_log,
           assignments.open("w", newline="", encoding="ascii") as resample_log):
         history, rows, choices = (csv.writer(handle) for handle in (round_log, event_log, resample_log))
-        history.writerow(["iteration", "incoming_walkers", "absorbed_walkers", "occupied_bins", "surviving_weight",
-                          "absorbed_this_iteration", "cumulative_absorbed", "weight_after_resampling"])
-        rows.writerow(["iteration", "segment", "parent_segment", "weight", "start_ps", "observed_hit_ps", "end_distance_nm"])
+        if recycle:
+            history.writerow(["iteration", "incoming_walkers", "target_walkers", "occupied_bins", "population_weight",
+                              "arriving_weight", "cumulative_arriving_weight", "weight_after_resampling"])
+        else:
+            history.writerow(["iteration", "incoming_walkers", "absorbed_walkers", "occupied_bins", "surviving_weight",
+                              "absorbed_this_iteration", "cumulative_absorbed", "weight_after_resampling"])
+        event_fields = ["iteration", "segment", "parent_segment", "weight", "start_ps", "observed_hit_ps", "end_distance_nm"]
+        rows.writerow([*event_fields, "recycled_from"] if recycle else event_fields)
         choices.writerow(["iteration", "bin", "parent_segment", "parent_weight", "copies", "combined_child_weight"])
         for iteration in range(1, iterations+1):
             command.emit(f"WE 迭代 {iteration}/{iterations} · {len(walkers)} 个轨迹副本")
             bins = defaultdict(list)
             arrivals = []
             for parent, weight in walkers:
-                segment = runner.propagate(parent, absorbing=target)
-                start_step = (iteration-1)*runner.steps
-                hit = segment.first_hit_step
-                if hit is None:
-                    bins[bisect_right(edges, segment.end_distance)].append((segment, weight))
-                elif hit == 0:
+                reinjection = recycle and parent is not None and inside(parent.end_distance, target)
+                lineage = parent.id if reinjection else None
+                segment = runner.propagate(None if reinjection else parent, absorbing=None if recycle else target)
+                start_step = (iteration - 1) * runner.steps
+                hit = (runner.steps if inside(segment.end_distance, target) else None) if recycle else segment.first_hit_step
+                if hit == 0:
                     raise ValidationError("发现已吸收的端点进入下一 WE 迭代。")
-                else:
+                if hit is not None:
                     arrivals.append(weight)
-                rows.writerow((iteration, segment.id, segment.parent, weight, start_step*runner.dt,
-                               (start_step+hit)*runner.dt if hit is not None else None, segment.end_distance))
+                if recycle or hit is None:
+                    bin_distance = runner.source_distance if hit is not None else segment.end_distance
+                    bins[bisect_right(edges, bin_distance)].append((segment, weight))
+                event = (iteration, segment.id, segment.parent, weight, start_step * runner.dt,
+                         (start_step + hit) * runner.dt if hit is not None else None, segment.end_distance)
+                rows.writerow((*event, lineage) if recycle else event)
             incoming = len(walkers)
             live = [(segment, weight) for entries in bins.values() for segment, weight in entries]
             reached, remaining = math.fsum(arrivals), math.fsum(weight for _, weight in live)
             absorbed = math.fsum((absorbed, reached))
-            if not math.isclose(absorbed + remaining, 1, rel_tol=0, abs_tol=1e-12):
+            population_weight = remaining if recycle else absorbed + remaining
+            if not math.isclose(population_weight, 1, rel_tol=0, abs_tol=1e-12):
                 raise ValidationError("WE 传播或吸收后的总概率权重不守恒。")
             walkers = live
             if live and iteration < iterations:
@@ -96,15 +109,26 @@ def run_weighted_ensemble(_method, inputs, params, folder, gmx, command):
             history.writerow((iteration, incoming, len(arrivals), len(bins), remaining, reached, absorbed, after))
             if not walkers:
                 break
-    with survivors.open("w", newline="", encoding="ascii") as handle:
+    with population.open("w", newline="", encoding="ascii") as handle:
         table = csv.writer(handle)
-        table.writerow(["segment", "weight", "distance_nm"])
-        table.writerows((segment.id, weight, segment.end_distance) for segment, weight in walkers)
-    return {**runner.record(), "weights": rounds, "events": events, "resampling": assignments, "survivors": survivors}, {
-        "ensemble": "transient_absorbing_fixed_initial_coordinates", "temperature_K": params["temperature_K"],
-        "target_bounds_nm": list(target), "bin_edges_nm": edges, "segment_duration_ps": runner.steps*runner.dt,
-        "observation_interval_ps": runner.stride*runner.dt, "iterations_run": iteration,
-        "final_absorbed_weight": absorbed, "final_surviving_weight": after, "branches": len(runner.series),
+        table.writerow(["segment", "weight", "distance_nm", "recycle_at_restart"] if recycle else ["segment", "weight", "distance_nm"])
+        for segment, weight in walkers:
+            row = (segment.id, weight, segment.end_distance)
+            table.writerow((*row, int(inside(segment.end_distance, target))) if recycle else row)
+    files = {**runner.record(), "weights": rounds, "events": events, "resampling": assignments}
+    metadata = {"temperature_K": params["temperature_K"], "target_bounds_nm": list(target), "bin_edges_nm": edges,
+                "segment_duration_ps": runner.steps * runner.dt, "observation_interval_ps": runner.stride * runner.dt,
+                "iterations_run": iteration, "branches": len(runner.series)}
+    if recycle:
+        return {**files, "population": population}, {
+            **metadata, "ensemble": "endpoint_recycling_fixed_coordinates_maxwell_velocities",
+            "time_semantics": "target_checked_at_segment_endpoints",
+            "source_distance_nm": runner.source_distance, "cumulative_arriving_weight": absorbed,
+            "plumed_kernel_sha256": hash_file_sha256(runner.kernel[0]) if runner.kernel else None,
+        }
+    return {**files, "survivors": population}, {
+        **metadata, "ensemble": "transient_absorbing_fixed_initial_coordinates",
+        "final_absorbed_weight": absorbed, "final_surviving_weight": after,
         "time_semantics": "weighted_branching_trajectories_until_sampled_first_passage",
     }
 
@@ -173,16 +197,20 @@ def estimate_weighted_arrivals(_method, inputs, _params, folder, _gmx, _command)
     meta = bundle["metadata"]
     if meta.get("ensemble") != "transient_absorbing_fixed_initial_coordinates":
         raise ValidationError("需要已登记的吸收式 WE 采样。")
-    maximum = meta["iterations_run"] * meta["segment_duration_ps"]
-    arrivals = defaultdict(list)
+    duration = meta["segment_duration_ps"]
+    maximum = meta["iterations_run"] * duration
+    arrivals, arrival_rounds = defaultdict(list), defaultdict(list)
     with files["events"].open(newline="", encoding="ascii") as handle:
         for event in csv.DictReader(handle):
             if event["observed_hit_ps"]:
                 time, weight = float(event["observed_hit_ps"]), float(event["weight"])
-                if not (0 < time <= maximum + 1e-9 and 0 < weight <= 1):
+                i = int(event["iteration"])
+                if (not 1 <= i <= meta["iterations_run"] or not (i - 1) * duration < time <= i * duration + 1e-9
+                        or not 0 < weight <= 1):
                     raise ValidationError("WE 首次到达时间或概率权重越界。")
                 arrivals[min(time, maximum)].append(weight)
-    cumulative = 0.0
+                arrival_rounds[i].append(weight)
+    cumulative = restricted_mean = previous_time = 0.0
     table = folder / "first-passage.csv"
     with table.open("w", newline="", encoding="ascii") as handle:
         rows = csv.writer(handle)
@@ -190,12 +218,25 @@ def estimate_weighted_arrivals(_method, inputs, _params, folder, _gmx, _command)
         rows.writerow((0, 0, 0, 1))
         for time, weights in sorted(arrivals.items()):
             absorbed = math.fsum(weights)
+            restricted_mean += (time - previous_time) * max(0., 1 - cumulative)
+            previous_time = time
             cumulative = math.fsum((cumulative, absorbed))
             rows.writerow((time, absorbed, min(1., cumulative), max(0., 1-cumulative)))
         if maximum not in arrivals:
+            restricted_mean += (maximum - previous_time) * max(0., 1 - cumulative)
             rows.writerow((maximum, 0, min(1., cumulative), max(0., 1-cumulative)))
     if not math.isclose(cumulative, meta["final_absorbed_weight"], abs_tol=1e-12, rel_tol=0):
         raise ValidationError("WE 事件表累积权重与采样清单不符。")
-    return {"first_passage": table}, {"duration_ps": maximum, "cumulative_absorbed_weight": min(1., cumulative),
-        "survival_weight": max(0., 1.-cumulative), "observation_interval_ps": meta["observation_interval_ps"],
-        "quantity": "transient_weighted_first_passage_cdf"}
+    flux = folder / "transient-flux.csv"
+    with flux.open("w", newline="", encoding="ascii") as handle:
+        rows = csv.writer(handle)
+        rows.writerow(["iteration", "start_ps", "end_ps", "absorbed_weight", "flux_per_ps"])
+        for i in range(1, meta["iterations_run"] + 1):
+            weight = math.fsum(arrival_rounds[i])
+            rows.writerow((i, (i - 1) * duration, i * duration, weight, weight / duration))
+    return {"first_passage": table, "transient_flux": flux}, {
+        "duration_ps": maximum, "cumulative_absorbed_weight": min(1., cumulative),
+        "survival_weight": max(0., 1.-cumulative), "restricted_mean_passage_ps": restricted_mean,
+        "observation_interval_ps": meta["observation_interval_ps"],
+        "quantity": "transient_weighted_first_passage_cdf",
+    }

@@ -103,6 +103,12 @@ def test_native_we_resamples_and_estimates_first_passage(tmp_path):
     rows = _table(report["first_passage"])
     assert float(rows[0]["survival_weight"]) == 1.
     assert all(float(x["survival_weight"]) >= float(y["survival_weight"]) for x, y in zip(rows, rows[1:]))
+    rmst = sum((float(y["time_ps"]) - float(x["time_ps"])) * float(x["survival_weight"])
+               for x, y in zip(rows, rows[1:]))
+    assert estimate["metadata"]["restricted_mean_passage_ps"] == pytest.approx(rmst)
+    assert sum(float(row["absorbed_weight"]) for row in _table(report["transient_flux"])) == pytest.approx(
+        info["metadata"]["final_absorbed_weight"],
+    )
 
 
 @pytest.mark.integration
@@ -128,3 +134,104 @@ def test_native_tps_keeps_rejected_paths_and_uses_exact_parent_checkpoints(tmp_p
             cut = int(move["shooting_cut"])
             assert prior[:cut] == current[:cut] and prior[cut] != current[cut]
         assert provenance[current[1]]["parent_segment"] == current[0]
+
+
+@pytest.mark.integration
+def test_native_endpoint_recycling_we_and_rate(tmp_path):
+    gmx, inputs, native = _native_inputs(tmp_path)
+    params = {**native, "target_bounds_nm": [.4001, 1.], "bin_edges_nm": [.25],
+              "initial_walkers": 1, "walkers_per_bin": 1, "iterations": 5}
+    tasks = [
+        {"id": task, "method": "weighted_ensemble_recycle", "inputs": inputs,
+         "parameters": {**params, "seed": seed}}
+        for task, seed in (("a", 1729), ("b", 367))
+    ]
+    tasks.append({"id": "flux", "method": "we_flux", "inputs": {"sampling": {"task": "a"}, "repeat_2": {"task": "b"}},
+                  "parameters": {"first_iteration": 2, "stationarity_reviewed": True}})
+    definition = compile_plan({"schema_version": 1, "tasks": tasks}, tmp_path)
+    root = tmp_path / "recycling"
+    sampling = run_plan(definition, ["a", "b"], root, gmx=gmx, emit=lambda _: None)
+    recycled = 0
+    fluxes = []
+    for result in sampling.values():
+        meta, files = read_bundle(result, DataType.WE_RECYCLE_RUN)
+        segments = {row["segment"]: row for row in _table(files["segments"])}
+        rounds = _table(files["weights"])
+        assert len(rounds) == 5
+        assert all(float(row["population_weight"]) == 1. for row in rounds)
+        fluxes.append(sum(float(row["arriving_weight"]) for row in rounds[1:]) / (4 * meta["metadata"]["segment_duration_ps"]))
+        for row in _table(files["events"]):
+            if not row["recycled_from"]:
+                continue
+            recycled += 1
+            source = segments[row["segment"]]
+            assert not source["parent_segment"] and source["gen_seed"]
+            assert float(source["initial_distance_nm"]) == pytest.approx(.4, abs=1e-6)
+            assert float(segments[row["recycled_from"]]["end_distance_nm"]) >= .4001
+    assert recycled > 0
+    outcomes = run_plan(definition, ["flux"], root, gmx="", emit=lambda _: None)
+    report, artifacts = read_bundle(outcomes["flux"], DataType.WE_FLUX)
+    meta = report["metadata"]
+    assert meta["independent_runs"] == 2
+    assert meta["mean_flux_per_ps"] == pytest.approx(np.mean(fluxes))
+    low, high = meta["flux_interval_95_per_ps"]
+    assert 0 <= low <= meta["mean_flux_per_ps"] <= high
+    assert meta["mfpt_estimate_ps"] * meta["rate_estimate_per_ps"] == pytest.approx(1)
+    assert len(_table(artifacts["iteration_flux"])) == 8
+
+
+def test_we_flux_tracks_independent_sources_and_conditions_rate_reporting(tmp_path):
+    from workflow.errors import ValidationError
+    from workflow.research_tasks import write_bundle
+
+    def record(name, hits, run_seed, stream_base):
+        root = tmp_path / name
+        root.mkdir()
+        files = {role: root / f"{role}.csv" for role in ("events", "weights", "segments")}
+        rows = {role: [] for role in files}
+        for i, hit in enumerate(hits, 1):
+            parent = i - 1 if i > 1 and not hits[i - 2] else None
+            recycled = i - 1 if i > 1 and hits[i - 2] else None
+            rows["events"].append((i, i, parent, 1, i - 1, i if hit else None, .45 if hit else .4, recycled))
+            rows["weights"].append((i, 1, hit, 1, hit, sum(hits[:i]), 1))
+            rows["segments"].append((i, parent, stream_base + i, None if parent else stream_base + 10 + i))
+        fields = {
+            "events": ("iteration", "segment", "parent_segment", "weight", "start_ps", "observed_hit_ps",
+                       "end_distance_nm", "recycled_from"),
+            "weights": ("iteration", "incoming_walkers", "target_walkers", "population_weight",
+                        "arriving_weight", "cumulative_arriving_weight", "weight_after_resampling"),
+            "segments": ("segment", "parent_segment", "ld_seed", "gen_seed"),
+        }
+        for role, values in rows.items():
+            with files[role].open("w", newline="", encoding="ascii") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(fields[role])
+                writer.writerows(values)
+        return write_bundle(root / "result.json", DataType.WE_RECYCLE_RUN, files, {
+            "method": "weighted_ensemble_recycle", "iterations_run": len(hits), "branches": len(hits),
+            "ensemble": "endpoint_recycling_fixed_coordinates_maxwell_velocities",
+            "time_semantics": "target_checked_at_segment_endpoints", "segment_duration_ps": 1,
+            "target_bounds_nm": [.41, .6], "source_distance_nm": .4,
+            "parameters": {"seed": run_seed}, "cumulative_arriving_weight": sum(hits),
+            "input_sha256": dict.fromkeys(("structure", "mdp", "topology", "index"), "1" * 64),
+            "backend_sha256": "2" * 64, "plumed_kernel_sha256": "3" * 64,
+        })
+
+    a = record("a", [0, 1, 0, 1], 13, 100)
+    b = record("b", [0, 0, 0, 1], 31, 200)
+    sources = {"sampling": str(a), "repeat_2": str(b)}
+
+    def execute(inputs, **parameters):
+        task = {"id": "flux", "method": "we_flux", "inputs": inputs, "parameters": parameters}
+        plan = compile_plan({"schema_version": 1, "tasks": [task]}, tmp_path)
+        result = run_plan(plan, ["flux"], tmp_path / "analysis", gmx="", emit=lambda _: None)
+        return read_bundle(result["flux"], DataType.WE_FLUX)[0]["metadata"]
+
+    measured = execute(sources)
+    assert measured["mean_flux_per_ps"] == pytest.approx(.375)
+    assert measured["rate_estimate_per_ps"] is None
+    assert measured["flux_interval_95_per_ps"] == pytest.approx([.25625, .49375], abs=.005)
+    reviewed = execute(sources, stationarity_reviewed=True)
+    assert reviewed["mfpt_estimate_ps"] == pytest.approx(1 / .375)
+    with pytest.raises(ValidationError, match="独立采样"):
+        execute({"sampling": str(a), "repeat_2": str(a)})
