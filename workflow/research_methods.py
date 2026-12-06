@@ -778,7 +778,7 @@ METHODS = MappingProxyType({method.id: method for method in (
            "GROMACS / CP2K", ("grompp", "mdrun", "energy"),
            {"prepared": Input("已准备的 QM/MM 反应输入", DataType.REACTION_QMMM_INPUT, (".json",))},
            {"threads": _DYNAMICS["threads"], "checkpoint_minutes": _DYNAMICS["checkpoint_minutes"]},
-           DataType.REACTION_QMMM, validation_status="requires_cp2k"),
+           DataType.REACTION_QMMM, validation_status="qmmm_smoke"),
     Method("reaction_product", "导入并核对反应产物态", Category.PATH, Execution.TRAJECTORY,
            "GROMACS grompp · 产物态交接", ("grompp",),
            {"entry": Input("已达标的底物入袋结果", DataType.SUBSTRATE_ENTRY, (".json",)),

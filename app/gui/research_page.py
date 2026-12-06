@@ -302,7 +302,7 @@ class ResearchPage(QWidget):
             "plumed_smoke": "已在 WSL 使用真实 GROMACS / PLUMED 验证",
             "mapping_smoke": "已在 WSL 实跑验证，需要带 mapping 模块的 PLUMED",
             "requires_plumed": "预览 · 需要 PLUMED 构建，本机未完成实跑",
-            "requires_cp2k": "预览 · 需要已链接 CP2K 的 GROMACS，本机未完成量化实跑",
+            "qmmm_smoke": "已在 WSL 用 GROMACS–CP2K 实跑小体系 · 需已链接 CP2K 的 GROMACS",
             "mmpbsa_smoke": "已在 WSL 实跑验证 gmx_MMPBSA 1.7.1 与 GROMACS 2025.4",
             "existing_backend": "复用独立轨迹分析后端",
         }.get(method.validation_status, "")
