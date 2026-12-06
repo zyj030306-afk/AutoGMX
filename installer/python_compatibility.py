@@ -323,8 +323,14 @@ def run_python_isolation_test(
     temporary = Path(tempfile.mkdtemp(prefix="python-isolation-", dir=isolation_parent))
     steps: list[dict[str, object]] = []
     payload["temporary_environment"] = str(temporary)
+    # pip --version writes its installation path to redirected stdout.
+    # A Windows legacy code page cannot encode every valid workspace path.
+    # Scope UTF-8 to the disposable probe and its descendants (ensurepip).
+    probe_env = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
-        create = runner([inspected.executable, "-m", "venv", str(temporary)], timeout=180)
+        create = runner(
+            [inspected.executable, "-m", "venv", str(temporary)], env=probe_env, timeout=180,
+        )
         steps.append(create.to_dict())
         if not create.ok:
             payload["failure"] = "python -m venv 创建失败；未修改系统 Python。"
@@ -333,7 +339,9 @@ def run_python_isolation_test(
         if not venv_python.is_file():
             payload["failure"] = f"虚拟环境没有生成解释器：{venv_python}"
             return payload
-        pip_probe = runner([str(venv_python), "-m", "pip", "--version"], timeout=60)
+        pip_probe = runner(
+            [str(venv_python), "-m", "pip", "--version"], env=probe_env, timeout=60,
+        )
         steps.append(pip_probe.to_dict())
         imports = runner(
             [
@@ -341,6 +349,7 @@ def run_python_isolation_test(
                 "import asyncio,importlib.resources,json,pathlib,ssl,subprocess,sys;"
                 "print(sys.version);print('AUTOGMX_PYTHON_ISOLATION_OK')",
             ],
+            env=probe_env,
             timeout=60,
         )
         steps.append(imports.to_dict())

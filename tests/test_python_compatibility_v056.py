@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from installer.compatibility import (
     GROMACS_COMMANDS, _software_version, probe_gromacs_capabilities,
     write_compatibility_report,
@@ -95,10 +97,19 @@ def test_current_interpreter_probe_uses_absolute_path_and_python_m_pip() -> None
     assert item.pip_available and item.venv_available and item.ssl_available
 
 
-def test_current_interpreter_passes_disposable_isolation_test(tmp_path) -> None:
-    workspace = tmp_path / "带空格的中文缓存"
+@pytest.mark.parametrize("legacy_encoding", [False, True], ids=["default-encoding", "cp1252"])
+def test_current_interpreter_passes_disposable_isolation_test(
+    tmp_path, monkeypatch, legacy_encoding: bool,
+) -> None:
+    if legacy_encoding:
+        monkeypatch.setenv("PYTHONUTF8", "0")
+        monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    workspace = tmp_path / "带 空格的中文缓存"
     result = run_python_isolation_test(sys.executable, workspace)
-    assert result["passed"] is True
+    assert result["passed"] is True, json.dumps(
+        {key: result.get(key) for key in ("failure", "cleanup_warning", "steps")},
+        ensure_ascii=False, indent=2,
+    )
     assert result["scientific_binary_dependencies_tested"] is False
     assert result["temporary_environment_removed"] is True
     assert not Path(str(result["temporary_environment"])).exists()
