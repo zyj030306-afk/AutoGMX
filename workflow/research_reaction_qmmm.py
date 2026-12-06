@@ -113,6 +113,50 @@ def prepare_reaction_qmmm(_method, inputs, params, folder, _gmx, command):
     return assets, report
 
 
+def _validate_qmmm_sampling(final, energy, start, settings, meta, check_cancel):
+    """Check every published time series against the complete scheduled grid."""
+    try:
+        steps = int(settings["nsteps"])
+        stride = int(settings["nstxout-compressed"])
+        dt = float(settings["dt"])
+        duration = meta["duration_ps"]
+        coordinates = len(meta["distance_schedule"])
+        valid = (steps > 0 and stride > 0 and not steps % stride and coordinates > 0
+                 and math.isfinite(dt) and dt > 0
+                 and math.isclose(steps * dt, duration, rel_tol=1e-7, abs_tol=1e-8))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
+        raise ValidationError("QM/MM 输入包中的步数、输出间隔、引导数或模拟时长不一致。")
+
+    expected_samples = steps // stride + 1
+
+    def same_time(a, b):
+        # XTC stores times in single precision; XVG has decimal rounding.
+        return math.isclose(a, b, abs_tol=1e-5, rel_tol=1e-7)
+
+    times, atoms = read_xtc_timestamps(final["trajectory"], check_cancel)
+    _, initial_atoms, _, _ = _read_coordinates(start)
+    _, final_atoms, _, _ = _read_coordinates(final["structure"])
+    if atoms != len(initial_atoms) or atoms != len(final_atoms):
+        raise ValidationError("QM/MM 轨迹、起点或终点的全体系原子数不一致，不能交接终点。")
+    if (len(times) != expected_samples
+            or any(not same_time(time, i * stride * dt) for i, time in enumerate(times))):
+        raise ValidationError("QM/MM 轨迹时间轴不完整或偏离计划，不能交接终点。")
+
+    counts = {"trajectory_samples": len(times)}
+    for role, path, width in (
+        ("quantum_energy_samples", energy, 2),
+        ("pull_distance_samples", final["pullx"], coordinates + 1),
+        ("pull_force_samples", final["pullf"], coordinates + 1),
+    ):
+        rows = numeric_xvg(path, columns=width)
+        if len(rows) != len(times) or any(not same_time(row[0], time) for row, time in zip(rows, times)):
+            raise ValidationError(f"{path.name} 与 QM/MM 全体系轨迹未逐帧对应，不能交接终点。")
+        counts[role] = len(rows)
+    return counts
+
+
 def run_reaction_qmmm(_method, inputs, params, folder, gmx, command):
     prepared, assets = read_bundle(inputs["prepared"], DataType.REACTION_QMMM_INPUT)
     meta = prepared["metadata"]
@@ -140,17 +184,13 @@ def run_reaction_qmmm(_method, inputs, params, folder, gmx, command):
     energy = folder / "quantum-energy.xvg"
     command([gmx, "energy", "-f", str(final["energy"]), "-o", str(energy), "-xvg", "none"],
             stdin="Quantum\n0\n", required_inputs=[final["energy"]], expected_outputs=[energy])
-    rows = numeric_xvg(energy, columns=2)
-    times, atom_count = read_xtc_timestamps(final["trajectory"], command.runner.raise_if_cancelled)
-    _, end, _, _ = _read_coordinates(final["structure"])
-    if (not math.isclose(rows[-1][0], meta["duration_ps"], abs_tol=1e-5, rel_tol=1e-7)
-            or atom_count != len(end) or len(times) != len(rows)
-            or any(not math.isclose(t, row[0], abs_tol=1e-5, rel_tol=1e-7) for t, row in zip(times, rows))):
-        raise ValidationError("量子能量与全体系轨迹未逐帧对应，或缺少计划末步，不能交接终点。")
+    sample_counts = _validate_qmmm_sampling(
+        final, energy, assets["structure"], settings, meta, command.runner.raise_if_cancelled,
+    )
     final["reaction_start"] = folder / "reaction-start.gro"
     shutil.copyfile(assets["structure"], final["reaction_start"])
     final["quantum_energy"] = energy
     report = {key: meta[key] for key in ("entry_result_sha256", "entry_structure_sha256", "distance_schedule")}
-    report.update(chemistry_status="driven_qmmm_completed", quantum_energy_samples=len(rows),
-                  prepared_sha256=hash_file_sha256(inputs["prepared"]))
+    report.update(chemistry_status="driven_qmmm_completed",
+                  prepared_sha256=hash_file_sha256(inputs["prepared"]), **sample_counts)
     return final, report
