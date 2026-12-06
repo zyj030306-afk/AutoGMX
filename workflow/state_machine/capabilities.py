@@ -32,7 +32,8 @@ def _flag_present(help_text: str, flag: str) -> bool:
 def _enabled_field(value: str | None) -> bool | None:
     if value is None:
         return None
-    normalized = value.strip().lower()
+    # Native builds can report e.g. "enabled (version CP2K version 2026.2)".
+    normalized = value.split("(", 1)[0].strip().lower()
     if normalized in {"enabled", "yes", "on", "true"}:
         return True
     if normalized in {"disabled", "no", "off", "false", "none"}:

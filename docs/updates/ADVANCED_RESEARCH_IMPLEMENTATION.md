@@ -115,7 +115,7 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 1. 用「选择 Vina 对接构象」把选定的 docking pose 映射到完整体系。可改用已准备好的全体系目标 GRO 或 PDB。底物初始结构应位于口袋外，起点和目标需要同一原子顺序及一致的周期镜像。
 2. 运行「底物定向进入对接口袋」。分别指定受体对齐组和底物测量组。软件根据起点与对接姿势的相对几何确定初始拉伸中心，沿受体对齐后的底物 RMSD 施加时变谐和势。RMSD 首次达到阈值时登记原轨迹中保存的全原子帧 `bound-substrate.gro`。首次命中与设定的输出间隔有关。[PLUMED MOVINGRESTRAINT](https://www.plumed.org/doc-v2.10/user-doc/html/_m_o_v_i_n_g_r_e_s_t_r_a_i_n_t.html)
 3. 在「准备入袋后的 QM/MM 反应」绑定入袋结果与原反应物的已展开 `TOP`。提供基础 `MDP` 和 `NDX`，设定 QM 区、净电荷、自旋多重度、泛函和距离引导。例如 `[{"atoms":[1,4],"target_nm":0.18,"force_constant":1000}]`。力常数单位为 kJ/mol/nm²，原子按入袋 GRO 从 1 编号，每对原子都须在 QM 区内。当前入口使用固定周期盒、`integrator=md`、`constraints=none` 和 0.1–2 fs 步长。每项距离用谐和势从实际起始距离引导到指定的参考距离。
-   - 运行「QM/MM 反应距离引导」，选择已链接 CP2K 的 GROMACS，绑定准备结果。软件保存全体系轨迹、原始 CP2K 输入与输出、距离与力、量子能量和终点。量子能量与轨迹核对后才能登记结果。Windows 当前测试环境未链接 CP2K，已验证准备和能力门禁，尚无 CP2K 实跑验证。输入包可在具备该接口的环境中用 `gmx grompp` 和 `gmx mdrun` 运行。[GROMACS–CP2K QM/MM](https://manual.gromacs.org/documentation/2026.3/reference-manual/special/qmmm.html)
+   - 运行「QM/MM 反应距离引导」，选择已链接 CP2K 的 GROMACS，绑定准备结果。软件保存全体系轨迹、原始 CP2K 输入与输出、距离与力、量子能量和终点。量子能量与轨迹核对后才能登记结果。Windows 测试环境仍只验证了输入准备与能力门禁；Linux 的原生联动验证见下文。输入包可在具备该接口的环境中用 `gmx grompp` 和 `gmx mdrun` 运行。[GROMACS–CP2K QM/MM](https://manual.gromacs.org/documentation/2026.3/reference-manual/special/qmmm.html)
    - 使用外部反应后端时，导出实际起点、终点和计算日志。两个端点须为完整 8.3 GRO，保留入袋帧的原子标签和顺序。起点须使用同一周期映像与周期盒。
 4. 运行「导入并核对反应产物态」。绑定同一个入袋任务，再绑定已登记的 QM/MM 结果，或手动导入外部计算的两个端点和原始日志。提供经典产物 `GRO` 模板、已展开 `TOP`、`NDX` 和基础 `MDP`。模板提供产物力场的原子标签和顺序，输出坐标和盒子取自反应终点。产物体系须保留全部原子，包括副产物。若原子换序，提供表头为 `reaction_atom,product_atom` 的完整映射 CSV，行号从 1 开始。
 5. 填入要检查的原子对和距离阈值。例如 `[{"atoms":[1,4],"change":"form","threshold_nm":0.18}]` 比较反应 GRO 第 1 与第 4 个原子的最小镜像距离。`form` 要求超过阈值的距离缩短至阈值内，`break` 要求原本更短的距离增大至阈值或之外。核对质子化、产物身份、反应模型及原子映射后，勾选确认并运行。软件保存原始日志并用真实 `grompp` 预检经典产物体系。距离判据只核查几何，计算方法、成键状态和反应机理由外部计算与研究人员确认。
@@ -237,6 +237,20 @@ H-REMD 使用实际 λ 状态作为 MPI 槽。REUS 将相同距离的两个谐�
 VAMP 从分段特征表生成左右投影、奇异值和去中心特征上的训练 VAMP-2 分数。时间序列须等步长且连续，跨段不会构造样本对。TPT 读取已登记的平稳 MSM，允许输入互不重叠的起点和终点状态集合，输出正向、反向承诺概率、反应概率及净通量。适用性取决于 MSM 的状态定义与时滞。TPT 汇报的每 ps 通量是该平稳模型下的概率通量。
 
 线性组合 CV 可配置 2–8 个同单位非周期分量，每项填写非零系数。支持距离、质心距离、键角和平滑配位数。MetaD 用合成坐标计算偏置并输出 COLVAR，TMD 可用合成坐标作为状态判据。[PLUMED COMBINE](https://www.plumed.org/doc-v2.10/user-doc/html/_c_o_m_b_i_n_e.html)
+
+
+## QM/MM 原生联动回归
+
+Linux 实测使用 GROMACS v2026.3 源码标签（提交 `121090014570a53a17ea391bcddae45e5ea05eb4`，双精度、CPU 单线程）和 CP2K 2026.2。测试夹具只有八个水分子（QM 3 原子、MM 21 原子），在 0.5 fs 步长下执行 4 步。AutoGMX 跑通输入准备、原生 `grompp`/`mdrun`、量子能量提取和结果登记；5 个 XTC 帧（包括初始帧）与量子能量、距离和力逐帧对应，覆盖 0–0.002 ps。
+
+在可访问 CP2K 数据文件的环境中，指定已链接 CP2K 的 GROMACS 可复跑：
+
+```bash
+AUTOGMX_RESEARCH_TEST_CP2K_GMX=/path/to/gmx \
+  python -m pytest -q tests/test_research_qmmm_cp2k_native.py
+```
+
+这个回归使用合成的上游入袋结果清单，只验证 QM/MM 链路，不运行对接，不验证真实化学反应、反应能垒、Windows 上的 CP2K 实跑或多进程性能。
 
 ## 尚未完成
 
