@@ -30,6 +30,7 @@ class ConformationEntry:
     energy_unit: str = ""
     source_manifest: Path | None = None
     source_role: str = ""
+    energy_kind: str = ""
 
 
 def _value(payload, key):
@@ -150,15 +151,19 @@ def scan_conformations(roots, suffixes, cancelled=lambda: False):
                 method = METHODS.get(metadata.get("method"))
                 energy = _value(metadata, "relative_energy")
                 unit = metadata.get("energy_unit") if energy is not None else ""
-                for field, fallback_unit in (("relative_energy_kj_mol", "kJ/mol"), ("affinity_kcal_mol", "kcal/mol")):
+                energy_kind = "relative" if energy is not None else ""
+                for field, fallback_unit, kind in (("relative_energy_kj_mol", "kJ/mol", "relative"),
+                                                   ("affinity_kcal_mol", "kcal/mol", "affinity"),
+                                                   ("quantum_energy_kj_mol", "kJ/mol", "quantum")):
                     if energy is None and (candidate := _value(metadata, field)) is not None:
-                        energy, unit = candidate, fallback_unit
+                        energy, unit, energy_kind = candidate, fallback_unit, kind
                 entries[manifest] = ConformationEntry(
                     str(manifest), str(root), label,
                     method.label if method else str(metadata.get("method", "")), coordinate.suffix.casefold(),
                     frame=_integer(metadata, "frame_number"), time=_value(metadata, "time_ps"),
                     cluster=_integer(metadata, "cluster_id"), state=_integer(metadata, "state_id"), rank=_integer(metadata, "pose_rank"),
                     energy=energy, energy_unit=unit if isinstance(unit, str) else "",
+                    energy_kind=energy_kind,
                 )
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError, OverflowError):
                 continue

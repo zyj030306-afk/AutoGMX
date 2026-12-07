@@ -1,11 +1,13 @@
 """Resolve a registered sampling trajectory and extract an exact full-system frame."""
 
 from bisect import bisect_left, bisect_right
+import math
 import re
 
 from .errors import ValidationError
 from .research_conformation import extract_trajectory_gro
 from .research_methods import EXCHANGE_SOURCES, SAMPLING_CONFORMATION_SOURCES
+from .research_pulling import numeric_xvg
 from .research_tasks import read_bundle
 
 
@@ -31,7 +33,7 @@ def sampling_prefixes(source_key, files):
             prefix = f"{match[1]}/"
             if f"{prefix}tpr" in files:
                 sources[int(match[2]) + offset] = prefix
-    if source_key in {"smd", "awh", "biased", "substrate_entry"} and {"tpr", "trajectory"} <= files.keys():
+    if source_key in {"smd", "awh", "biased", "substrate_entry", "reaction_qmmm"} and {"tpr", "trajectory"} <= files.keys():
         sources[1] = ""
     return sources
 
@@ -113,6 +115,18 @@ def run_sampling_conformation(_method, inputs, params, folder, gmx, command):
         frame = params["frame_number"] if selection == "frame" else len(times)
     if frame > len(times):
         raise ValidationError(f"源轨迹只有 {len(times)} 帧。")
+    label, fields = sampling_description(source_key, prefix, metadata)
+    if source_key == "reaction_qmmm":
+        energy_file = files.get("quantum_energy")
+        if energy_file is None or metadata.get("chemistry_status") != "driven_qmmm_completed":
+            raise ValidationError("QM/MM 结果缺少已核对的量子能量序列。")
+        energy_rows = numeric_xvg(energy_file, columns=2)
+        if len(energy_rows) != len(times) or any(
+            not math.isclose(x, row[0], abs_tol=1e-5, rel_tol=1e-7) for x, row in zip(times, energy_rows)
+        ):
+            raise ValidationError("QM/MM 量子能量与轨迹时间不一致。")
+        fields["quantum_energy_kj_mol"] = energy_rows[frame - 1][1]
+        fields["source_quantum_energy_sha256"] = manifest["files"]["quantum_energy"]["sha256"]
     path = folder / "structure.gro"
     time, atoms = extract_trajectory_gro(
         gmx, command, path, tpr, trajectory, frame_number=frame,
@@ -120,11 +134,11 @@ def run_sampling_conformation(_method, inputs, params, folder, gmx, command):
     )
     if len(atoms) != atom_count:
         raise ValidationError("提取构象的原子数与完整 XTC 不符。")
-    label, fields = sampling_description(source_key, prefix, metadata)
     return {"structure": path}, {
         "source_method": metadata.get("method"), "source_label": label,
         "source_index": next(number for number, item in sources.items() if item == prefix),
         "source_trajectory_role": role, "source_trajectory_sha256": manifest["files"][role]["sha256"],
         "frame_number": frame, "time_ps": time, "atom_count": atom_count,
-        "time_semantics": metadata.get("time_semantics"), **fields,
+        "time_semantics": metadata.get("time_semantics", "driven_nonequilibrium" if source_key == "reaction_qmmm" else None),
+        **fields,
     }

@@ -59,7 +59,8 @@ class ResearchCatalogDialog(QDialog):
         self.filter_metric = QComboBox()
         for label, metric in (("全部", ""), ("时间（ps）", "time"), ("帧号", "frame"),
                               ("簇编号", "cluster"), ("状态编号", "state"), ("对接排名", "rank"),
-                              ("FEL/FES 能量（kJ/mol）", "energy"), ("对接得分（kcal/mol）", "affinity")):
+                              ("FEL/FES 能量（kJ/mol）", "energy"), ("对接得分（kcal/mol）", "affinity"),
+                              ("QM/MM 量子能量（kJ/mol）", "quantum_energy")):
             self.filter_metric.addItem(label, metric)
         self.low, self.high = QLineEdit(), QLineEdit()
         for field, hint in ((self.low, "下限"), (self.high, "上限")):
@@ -172,8 +173,10 @@ class ResearchCatalogDialog(QDialog):
         for row in all_entries.values():
             if query and query not in f"{row.project} {row.name} {row.method} {row.binding}".casefold():
                 continue
-            if metric in {"energy", "affinity"}:
-                value = row.energy if row.energy_unit == ("kJ/mol" if metric == "energy" else "kcal/mol") else None
+            if metric in {"energy", "affinity", "quantum_energy"}:
+                kind, unit = {"energy": ("relative", "kJ/mol"), "affinity": ("affinity", "kcal/mol"),
+                              "quantum_energy": ("quantum", "kJ/mol")}[metric]
+                value = row.energy if (row.energy_kind, row.energy_unit) == (kind, unit) else None
             else:
                 value = getattr(row, metric, None)
             if metric and (value is None or (low is not None and value < low) or (high is not None and value > high)):
@@ -182,6 +185,8 @@ class ResearchCatalogDialog(QDialog):
         self.table.setRowCount(len(self.entries))
         for index, row in enumerate(self.entries):
             energy = "" if row.energy is None else f"{row.energy:g} {row.energy_unit}".strip()
+            if row.energy_kind == "quantum" and energy:
+                energy = f"QM {energy}"
             for column, value in enumerate((row.project, row.name, row.method, row.frame, row.time, row.cluster, row.state, row.rank, energy)):
                 item = QTableWidgetItem("" if value is None else f"{value:g}" if isinstance(value, float) else str(value))
                 item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)

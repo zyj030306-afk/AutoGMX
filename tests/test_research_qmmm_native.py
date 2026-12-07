@@ -6,6 +6,7 @@ import pytest
 
 from analysis.provenance import hash_file_sha256
 from analysis.research_exchange_trajectories import read_xtc_timestamps
+from workflow.research_catalog import scan_conformations, verify_sampling_entry
 from workflow.research_methods import DataType
 from workflow.research_pulling import numeric_xvg
 from workflow.research_tasks import compile_plan, read_bundle, run_plan, write_bundle
@@ -86,8 +87,11 @@ gen-temp = 50
                           "qm_region_reviewed": True, "steps": 8, "stride": 2,
                           "reaction_restraints": [{"atoms": [1, 2], "target_nm": .077, "force_constant": 2000}]}},
         {"id": "calculate", "method": "reaction_qmmm", "inputs": {"prepared": {"task": "prepare"}}},
+        {"id": "frame", "method": "sampling_conformation", "inputs": {"reaction_qmmm": {"task": "calculate"}},
+         "parameters": {"selection": "frame", "frame_number": 3}},
     ]}, tmp_path)
-    results = run_plan(plan, ["prepare", "calculate"], tmp_path / "workflow", gmx=gmx, emit=lambda _: None)
+    root = tmp_path / "workflow"
+    results = run_plan(plan, ["prepare", "calculate", "frame"], root, gmx=gmx, emit=lambda _: None)
     report, files = read_bundle(results["calculate"], DataType.REACTION_QMMM)
     assert report["metadata"]["chemistry_status"] == "driven_qmmm_completed"
     assert report["metadata"]["quantum_energy_samples"] == 5
@@ -99,3 +103,13 @@ gen-temp = 50
     assert [t for t, _ in energy] == pytest.approx([0, .0005, .001, .0015, .002])
     assert max(value for _, value in energy) - min(value for _, value in energy) > 1e-8
     assert "SCF run converged" in files["reaction_log"].read_text(encoding="utf-8", errors="replace")
+    selected, selected_files = read_bundle(results["frame"], DataType.STRUCTURE)
+    assert selected_files["structure"].is_file()
+    assert selected["metadata"]["frame_number"] == 3
+    assert selected["metadata"]["time_ps"] == pytest.approx(.001)
+    assert selected["metadata"]["quantum_energy_kj_mol"] == energy[2][1]
+    catalog = scan_conformations([root], (".gro",))
+    endpoint = next(row for row in catalog if row.source_manifest == results["calculate"])
+    verify_sampling_entry(endpoint, (".gro",))
+    frame = next(row for row in catalog if row.binding == str(results["frame"]))
+    assert frame.energy == energy[2][1] and frame.energy_unit == "kJ/mol" and frame.energy_kind == "quantum"

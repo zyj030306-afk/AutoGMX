@@ -411,6 +411,7 @@ SAMPLING_CONFORMATION_SOURCES = MappingProxyType({
     "path_windows": (DataType.PATH_WINDOWS, "path_umbrella", "路径伞形采样"),
     "smd": (DataType.SMD, ("smd", "product_release"), "SMD / 产物释放"),
     "substrate_entry": (DataType.SUBSTRATE_ENTRY, "substrate_entry", "底物入袋"),
+    "reaction_qmmm": (DataType.REACTION_QMMM, "reaction_qmmm", "QM/MM 反应轨迹"),
     "biased": (DataType.BIASED, None, "TMD / MetaD"),
     "awh": (DataType.AWH_RUN, "awh", "AWH"),
 })

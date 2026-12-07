@@ -152,5 +152,6 @@ def run_reaction_qmmm(_method, inputs, params, folder, gmx, command):
     final["quantum_energy"] = energy
     report = {key: meta[key] for key in ("entry_result_sha256", "entry_structure_sha256", "distance_schedule")}
     report.update(chemistry_status="driven_qmmm_completed", quantum_energy_samples=len(rows),
+                  time_semantics="driven_nonequilibrium",
                   prepared_sha256=hash_file_sha256(inputs["prepared"]))
     return final, report
