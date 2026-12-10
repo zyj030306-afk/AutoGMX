@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .config import nsteps, time_to_ps
+from .config import nsteps
 from .mdp import restraint_schedule
 
 
@@ -22,9 +22,9 @@ def build_md_execution_plan(
     seed = int(sim.get("random_seed", -1))
     dt = float(sim.get("timestep_fs", 2.0))
     atom_count = sum(int(item.get("atom_count", 0)) for item in selected_components)
-    production_ps = time_to_ps(sim.get("production_time_ns", 100), default_unit="ns")
-    trajectory_interval = float(sim.get("trajectory_interval_ps", 10))
-    frames_per_replica = int(production_ps // trajectory_interval) + 1
+    production_steps = nsteps(sim.get("production_time_ns", 100), dt, default_unit="ns")
+    interval_steps = nsteps(sim.get("trajectory_interval_ps", 10), dt, default_unit="ps")
+    frames_per_replica = production_steps // max(1, interval_steps) + 1
     # Compressed XTC size depends on precision and motion.  12 bytes/atom/frame
     # is explicitly a planning estimate, not a promised allocation.
     estimated_xtc_gib = atom_count * frames_per_replica * replicas * 12 / (1024 ** 3)

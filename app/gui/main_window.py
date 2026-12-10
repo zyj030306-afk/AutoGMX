@@ -141,7 +141,7 @@ from workflow.md_restart import (
     assert_restart_ready,
     recover_restart_transaction,
 )
-from workflow.errors import WorkflowCancelled
+from workflow.errors import ConfigurationError, WorkflowCancelled
 from workflow.heme import HEME_RESIDUES, embedded_heme_components, inspect_heme_centers
 from workflow.heme_plan import MCPB_REQUIRED_COMMANDS, heme_route_capabilities
 from workflow.progress import (
@@ -1054,11 +1054,13 @@ class ProjectPage(QWidget):
         self.npt_time.setValue(2000)
         self.npt_time.setSuffix(" ps")
         self.trajectory_interval = WheelSafeDoubleSpinBox()
-        self.trajectory_interval.setRange(0.01, 100_000)
+        self.trajectory_interval.setDecimals(3)
+        self.trajectory_interval.setRange(0.001, 100_000)
         self.trajectory_interval.setValue(10)
         self.trajectory_interval.setSuffix(" ps")
         self.energy_interval = WheelSafeDoubleSpinBox()
-        self.energy_interval.setRange(0.01, 100_000)
+        self.energy_interval.setDecimals(3)
+        self.energy_interval.setRange(0.001, 100_000)
         self.energy_interval.setValue(2)
         self.energy_interval.setSuffix(" ps")
         self._md_multimer_user_override = False
@@ -1260,6 +1262,13 @@ class ProjectPage(QWidget):
         duration_row.addWidget(self.duration_preset, 2)
         self.duration_summary = QLabel()
         self.duration_summary.setWordWrap(True)
+        self.duration_summary.setToolTip("此处预览表单设置。专家状态机可在生产 MD 节点单独设置时长和采样参数。")
+        self.estimate_trajectory_interval = QPushButton("使用建议间隔")
+        self.estimate_trajectory_interval.clicked.connect(self._apply_suggested_trajectory_interval)
+        self.trajectory_interval.valueChanged.connect(self._update_duration_summary)
+        self.energy_interval.valueChanged.connect(self._update_duration_summary)
+        self.nvt_time.valueChanged.connect(self._update_duration_summary)
+        self.npt_time.valueChanged.connect(self._update_duration_summary)
         self.duration_preset.currentIndexChanged.connect(self._apply_duration_preset)
         self.duration_value.valueChanged.connect(self._duration_edited)
         self.duration_unit.currentIndexChanged.connect(self._duration_edited)
@@ -1535,6 +1544,10 @@ class ProjectPage(QWidget):
         production_heading = self._section("生产模拟")
         essential_form.addRow(production_heading)
         essential_form.addRow("生产期时长", duration_row)
+        sampling_row = QHBoxLayout()
+        sampling_row.addWidget(self.trajectory_interval, 1)
+        sampling_row.addWidget(self.estimate_trajectory_interval)
+        essential_form.addRow("轨迹输出间隔", sampling_row)
         essential_form.addRow(self.duration_summary)
         essential_form.addRow("独立重复数", self.replicas)
         essential_form.addRow(self.gpu)
@@ -1648,7 +1661,6 @@ class ProjectPage(QWidget):
         advanced_form.addRow("EM 最大力阈值", self.em_force_tolerance)
         advanced_form.addRow("NVT 时长", self.nvt_time)
         advanced_form.addRow("NPT 时长", self.npt_time)
-        advanced_form.addRow("轨迹输出间隔", self.trajectory_interval)
         advanced_form.addRow("能量/日志间隔", self.energy_interval)
         advanced_form.addRow("平衡期位置限制", self.equilibration_restraints)
         advanced_form.addRow("生产期位置限制", self.production_restraints)
@@ -1997,22 +2009,7 @@ class ProjectPage(QWidget):
             self._selected_workflow_template_id(),
             mode=selected_mode,
         )
-        config["simulation"].update({
-            "temperature_K": self.temperature.value(),
-            "pressure_bar": self.pressure.value(),
-            "timestep_fs": float(self.timestep.currentData() or 2.0),
-            "minimization_steps": self.em_steps.value(),
-            "em_force_tolerance_kj_mol_nm": self.em_force_tolerance.value(),
-            "nvt_time_ps": self.nvt_time.value(),
-            "npt_time_ps": self.npt_time.value(),
-            "production_time_ns": time_to_ps(
-                self._duration_text(), default_unit="ns",
-            ) / 1000.0,
-            "trajectory_interval_ps": self.trajectory_interval.value(),
-            "energy_interval_ps": self.energy_interval.value(),
-            "replicas": self.replicas.value(),
-            "random_seed": self.random_seed.value(),
-        })
+        config["simulation"].update(self._simulation_form_settings())
         config["box"].update({
             "type": str(self.box_type.currentData() or "auto"),
             "distance_nm": self.box_distance.value(),
@@ -4272,19 +4269,84 @@ class ProjectPage(QWidget):
         self._update_md_multimer_status()
 
     def _duration_text(self) -> str:
-        return f"{self.duration_value.value():g} {self.duration_unit.currentData()}"
+        value = f"{self.duration_value.value():.{self.duration_value.decimals()}f}"
+        return f"{value.rstrip('0').rstrip('.')} {self.duration_unit.currentData()}"
 
-    def _update_duration_summary(self) -> None:
-        duration = self._duration_text()
-        duration_ps = time_to_ps(duration, default_unit="ns")
+    def _simulation_form_settings(self) -> dict[str, Any]:
         timestep = float(self.timestep.currentData() or 2.0)
+        production_restraints = self.production_restraints.isChecked()
+        return {
+            "temperature_K": self.temperature.value(),
+            "pressure_bar": self.pressure.value(),
+            "timestep_fs": timestep,
+            "mass_repartition_factor": 3.0 if timestep > 2.5 and self.hmr.isChecked() else 1.0,
+            "minimization_steps": self.em_steps.value(),
+            "em_force_tolerance_kj_mol_nm": self.em_force_tolerance.value(),
+            "nvt_time_ps": self.nvt_time.value(),
+            "npt_time_ps": self.npt_time.value(),
+            "production_time_ns": self._duration_text(),
+            "trajectory_interval_ps": self.trajectory_interval.value(),
+            "energy_interval_ps": self.energy_interval.value(),
+            "position_restraints": self.equilibration_restraints.isChecked(),
+            "production_position_restraints": production_restraints,
+            "allow_production_restraints": production_restraints,
+            "production_restraint_reason": self.production_restraint_reason.text().strip(),
+            "replicas": self.replicas.value(),
+            "random_seed": self.random_seed.value(),
+        }
+
+    @staticmethod
+    def _form_step_counts(simulation: Mapping[str, Any]) -> dict[str, int]:
+        timestep = simulation["timestep_fs"]
+        counts = {}
+        for key, label, unit in (
+            ("production_time_ns", "生产期时长", "ns"),
+            ("trajectory_interval_ps", "轨迹输出间隔", "ps"),
+            ("energy_interval_ps", "能量/日志间隔", "ps"),
+            ("nvt_time_ps", "NVT 时长", "ps"),
+            ("npt_time_ps", "NPT 时长", "ps"),
+        ):
+            try:
+                counts[key] = nsteps(simulation[key], timestep, default_unit=unit)
+            except ConfigurationError as exc:
+                raise ConfigurationError(f"{label}必须是 {timestep:g} fs 的整数倍。") from exc
+        return counts
+
+    def _suggested_trajectory_interval_ps(self) -> float:
+        timestep = float(self.timestep.currentData() or 2.0)
+        production_steps = nsteps(self._duration_text(), timestep, default_unit="ns")
+        interval_steps = max(1, min(5000, production_steps // 200))
+        return interval_steps * timestep / 1000.0
+
+    def _apply_suggested_trajectory_interval(self) -> None:
+        self.trajectory_interval.setValue(self._suggested_trajectory_interval_ps())
+
+    def _update_duration_summary(self, _value=None) -> None:
+        simulation = self._simulation_form_settings()
+        timestep = simulation["timestep_fs"]
         try:
-            steps = nsteps(duration, timestep, default_unit="ns")
-        except Exception:
-            self.duration_summary.setText(f"该时长不能被 {timestep:g} fs 步长整除，请调整数值。")
+            suggested_interval = self._suggested_trajectory_interval_ps()
+        except ConfigurationError:
+            suggested_interval = None
+        self.estimate_trajectory_interval.setEnabled(suggested_interval is not None)
+        self.estimate_trajectory_interval.setToolTip(
+            f"设置为 {suggested_interval:g} ps。该间隔用于模板工作流的动力学各阶段。"
+            if suggested_interval is not None else "请先调整生产期时长。"
+        )
+        try:
+            counts = self._form_step_counts(simulation)
+        except ConfigurationError as exc:
+            self.duration_summary.setText(str(exc))
             return
+        steps = counts["production_time_ns"]
+        interval_steps = counts["trajectory_interval_ps"]
+        frames = steps // interval_steps + 1
+        duration_ps = time_to_ps(simulation["production_time_ns"], default_unit="ns")
         self.duration_summary.setText(
-            f"{format_physical_time(duration_ps)}；按 {timestep:g} fs 步长共 {steps:,} 步。"
+            f"生产 {format_physical_time(duration_ps)} · {timestep:g} fs · {steps:,} 步\n"
+            f"XTC 每 {interval_steps:,} 步输出，每个重复约 {frames:,} 帧；"
+            f"能量和日志每 {counts['energy_interval_ps']:,} 步输出。\n"
+            f"NVT {counts['nvt_time_ps']:,} 步 · NPT {counts['npt_time_ps']:,} 步（初始计划）"
         )
 
     def _duration_edited(self, _value=None) -> None:
@@ -4529,12 +4591,9 @@ class ProjectPage(QWidget):
                 self._selected_workflow_template_id(),
                 mode=workflow_mode,
             )
-            duration = self._duration_text()
-            time_to_ps(duration, default_unit="ns")
-            timestep_fs = float(self.timestep.currentData() or 2.0)
-            simulation_steps = nsteps(
-                duration, timestep_fs, default_unit="ns",
-            )
+            simulation_settings = self._simulation_form_settings()
+            duration = simulation_settings["production_time_ns"]
+            simulation_steps = self._form_step_counts(simulation_settings)["production_time_ns"]
             selected = self._selected()
             non_polymers = [component for component in selected if component.kind not in POLYMER_TYPES]
             has_ligand_role = bool(ligand_ids)
@@ -4894,25 +4953,7 @@ class ProjectPage(QWidget):
                     multiplicity=self.qm_gaussian_multiplicity.value(),
                     gaussian=self.qm_gaussian.values(),
                 )
-            config["simulation"].update({
-                "temperature_K": self.temperature.value(),
-                "pressure_bar": self.pressure.value(),
-                "timestep_fs": timestep_fs,
-                "mass_repartition_factor": 3.0 if timestep_fs > 2.5 and self.hmr.isChecked() else 1.0,
-                "minimization_steps": self.em_steps.value(),
-                "em_force_tolerance_kj_mol_nm": self.em_force_tolerance.value(),
-                "nvt_time_ps": self.nvt_time.value(),
-                "npt_time_ps": self.npt_time.value(),
-                "production_time_ns": duration,
-                "trajectory_interval_ps": self.trajectory_interval.value(),
-                "energy_interval_ps": self.energy_interval.value(),
-                "position_restraints": self.equilibration_restraints.isChecked(),
-                "production_position_restraints": self.production_restraints.isChecked(),
-                "allow_production_restraints": self.production_restraints.isChecked(),
-                "production_restraint_reason": self.production_restraint_reason.text().strip(),
-                "replicas": self.replicas.value(),
-                "random_seed": self.random_seed.value(),
-            })
+            config["simulation"].update(simulation_settings)
             config["equilibration"] = {
                 "require_stable_before_production": self.require_stable_npt.isChecked(),
             }
@@ -6146,7 +6187,10 @@ class ProjectPage(QWidget):
         input_types = (QPushButton, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLineEdit, QTreeWidget)
         self._restart_widget_states = [(control, control.isEnabled()) for control in controls if isinstance(control, input_types)]
         editable = {getattr(self, name) for name in RESTART_FIELDS}
-        editable.update((self.duration_value, self.duration_unit, self.duration_preset, self.advanced_toggle))
+        editable.update((
+            self.duration_value, self.duration_unit, self.duration_preset, self.advanced_toggle,
+            self.estimate_trajectory_interval,
+        ))
         for control, _enabled in self._restart_widget_states:
             # Composite inputs own child editors (e.g. qt_spinbox_lineedit).
             # Disabling those children leaves an enabled field unable to accept text.
@@ -6157,6 +6201,7 @@ class ProjectPage(QWidget):
                 control.setEnabled(False)
             elif control in editable:
                 control.setEnabled(True)
+        self._update_duration_summary()
         self.workflow_tabs.setCurrentIndex(0)
         self.preflight_button.setEnabled(False)
         self.parameterize_button.setEnabled(False)
@@ -6173,7 +6218,9 @@ class ProjectPage(QWidget):
     def _collect_restart_config(self) -> dict:
         if self._restart_old_config is None:
             raise ValueError("尚未读取原始项目配置")
-        return restart_proposal(self, self._restart_old_config, self._restart_displayed)
+        config = restart_proposal(self, self._restart_old_config, self._restart_displayed)
+        self._form_step_counts(config["simulation"])
+        return config
 
     def _preview_md_restart(self) -> None:
         if not self._restart_id or self._restart_thread:

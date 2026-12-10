@@ -236,13 +236,14 @@ def write_protocol_preview(
     sim = _mapping(config.get("simulation"))
     box = _mapping(config.get("box"))
     environment = _mapping(config.get("environment"))
+    production_ns = time_to_ps(sim.get("production_time_ns", 100), default_unit="ns") / 1000
     lines = [
         "# AutoGMX MD 协议预览",
         "",
         f"- 模板：{definition.metadata.get('template_title')} (`{definition.template_id}` v{definition.template_version})",
         f"- 模式：{definition.metadata.get('mode')}",
         f"- 独立重复：{definition.metadata.get('replicas')}；种子：{definition.metadata.get('replica_seeds')}",
-        f"- 生产期：每重复 {sim.get('production_time_ns')} ns",
+        f"- 生产期：每重复 {str(production_ns).removesuffix('.0')} ns",
         f"- NVT/NPT：{sim.get('nvt_time_ps')} / {sim.get('npt_time_ps')} ps",
         f"- 盒：{box.get('semantic_type') or box.get('type')}；边距 {box.get('distance_nm')} nm",
         f"- 盐：{_mapping(environment.get('salt'))}",
