@@ -66,3 +66,28 @@ def test_command_verify_never_bootstraps_or_installs(tmp_path):
     assert analysis_probe.call_args.kwargs["repair"] is False
     manager.bootstrap_micromamba.assert_not_called()
     manager.create_environment.assert_not_called()
+
+
+def test_install_smoke_test_preserves_previous_attempt(tmp_path):
+    from pathlib import Path
+    from workflow.config import load_yaml
+
+    manager = mock.Mock()
+    seen = []
+
+    def run(arguments, *, timeout):
+        path = Path(arguments[arguments.index("--config") + 1])
+        config = load_yaml(path)
+        project = Path(config["project"]["output_directory"])
+        assert path.parent.parent == tmp_path / "self-test"
+        assert project == path.parent / "project"
+        project.mkdir()
+        (project / "existing.md").write_text("result", encoding="utf-8")
+        seen.append(project)
+        return SimpleNamespace(ok=True)
+
+    manager.run_in_environment.side_effect = run
+    assert install._smoke_test(manager, tmp_path, str(tmp_path / "gmx.exe")).ok
+    assert install._smoke_test(manager, tmp_path, str(tmp_path / "gmx.exe")).ok
+    assert seen[0] != seen[1]
+    assert all((project / "existing.md").read_text(encoding="utf-8") == "result" for project in seen)

@@ -15,6 +15,7 @@ import platform
 import shlex
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -509,9 +510,10 @@ def _wsl_install(plan: InstallPlan, args: argparse.Namespace) -> int:
 
 def _smoke_test(manager: EnvironmentManager, prefix: Path, gmx: str) -> CheckResult:
     config = (ROOT / "examples" / "minimal.yaml").read_text(encoding="utf-8")
-    output = prefix / "self-test" / "project"
-    test_dir = prefix / "self-test"
-    test_dir.mkdir(parents=True, exist_ok=True)
+    test_root = prefix / "self-test"
+    test_root.mkdir(parents=True, exist_ok=True)
+    test_dir = Path(tempfile.mkdtemp(prefix="run-", dir=test_root))
+    output = test_dir / "project"
     config = config.replace("input_structure: two_peptide_complex.pdb", f"input_structure: {(ROOT / 'examples' / 'two_peptide_complex.pdb').as_posix()}")
     config = config.replace("output_directory: demo_project", f"output_directory: {output.as_posix()}")
     config = config.replace("hardware:\n", f"hardware:\n  gmx_executable: {Path(gmx).as_posix()}\n", 1)
