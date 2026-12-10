@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -28,7 +29,13 @@ def test_conda_cache_follows_selected_runtime_not_extracted_source(tmp_path: Pat
     runtime = manager.prefix.resolve()
     cache = manager.package_cache.resolve()
 
-    assert cache == windows_package_cache_path(runtime)
+    legacy = windows_package_cache_path(runtime)
+    if os.name != "nt":
+        assert cache == runtime / "mamba-root" / "pkgs"
+    elif runtime.drive.casefold() == legacy.drive.casefold() and str(legacy).isascii():
+        assert cache == legacy
+    else:
+        assert cache == runtime / "p"
     assert manager.project_root not in cache.parents
     assert cache != manager.project_root / "pkgs"
     assert manager._command_env()["CONDA_PKGS_DIRS"] == str(cache)

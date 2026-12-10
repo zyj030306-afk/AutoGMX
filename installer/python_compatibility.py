@@ -94,7 +94,7 @@ def _compatibility(version_info: tuple[int, int, int] | None) -> tuple[bool, str
         warnings.append("可用于零依赖安装器；正式科学环境仍推荐隔离的 Python 3.12。")
         return True, "compatible-with-isolated-runtime", warnings
     if major_minor >= FUTURE_TEST_REQUIRED:
-        warnings.append("新版本解释器需要依赖导入/ABI 隔离测试；默认回退到私有 Python 3.12。")
+        warnings.append("新版本解释器需要依赖导入/ABI 隔离测试；默认回退到私有科学 Python。")
         return True, "future-version-isolation-required", warnings
     return False, "unsupported-major-version", ["仅支持 Python 3.x。"]
 
@@ -286,7 +286,7 @@ def run_python_isolation_test(
 
     This deliberately tests only the interpreter, ``venv``, ``pip`` and core
     standard-library imports. Binary scientific dependencies remain pinned to
-    the private Python 3.12 Micromamba environment and are not installed into a
+    the private scientific Python Micromamba environment and are not installed into a
     user interpreter.
     """
     inspected = inspect_python_interpreter(executable, "isolation-test", runner=runner)
@@ -298,7 +298,7 @@ def run_python_isolation_test(
         "steps": [],
     }
     if not inspected.valid or not inspected.supported_bootstrap or not inspected.venv_available:
-        payload["failure"] = "解释器无效、不受支持或缺少 venv；应回退到私有 Python 3.12。"
+        payload["failure"] = "解释器无效、不受支持或缺少 venv；应回退到私有科学 Python。"
         return payload
 
     workspace = Path(workspace).expanduser().resolve()

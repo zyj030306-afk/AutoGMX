@@ -164,11 +164,30 @@ class InstallerTests(unittest.TestCase):
     def test_windows_uses_selected_application_root_package_cache(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            foreign_drive = "X:" if root.drive.upper() != "X:" else "Y:"
+            legacy_cache = Path(foreign_drive + "/Users/profile/.agx/p/1234567890")
+            with mock.patch("installer.environment_manager.windows_package_cache_path", return_value=legacy_cache):
+                manager = EnvironmentManager(root / "runtime", root)
+                self.assertEqual(manager.package_cache, (root / "runtime" / "p").resolve())
+                self.assertEqual(manager._command_env()["CONDA_PKGS_DIRS"], str(manager.package_cache))
+                self.assertEqual(manager._command_env()["TMP"], str((root / "runtime" / "tmp").resolve()))
+                command = manager._create_environment_command(Path("micromamba.exe"), Path("runtime.yml"))
+                self.assertIn("--no-rc", command)
+                self.assertIn("--retry-clean-cache", command)
+                self.assertIn("https://conda.anaconda.org/conda-forge", command)
+
+    def test_solver_reports_disk_and_index_failures_independently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
             manager = EnvironmentManager(root / "runtime", root)
-            self.assertIn(".agx", manager.package_cache.parts)
-            self.assertEqual(len(manager.package_cache.name), 10)
-            self.assertNotEqual(manager.package_cache, (root / "pkgs").resolve())
-            self.assertEqual(manager._command_env()["CONDA_PKGS_DIRS"], str(manager.package_cache))
+            for native_error, description in (
+                ("Could not write rdkit.conda: No space left on device", "安装卷空间不足"),
+                ("Failed to fetch shard index for conda-forge/noarch", "无法取得完整的 conda-forge"),
+            ):
+                with self.subTest(error=native_error), mock.patch(
+                    "installer.environment_manager.run_command", side_effect=InstallerError(native_error)
+                ), self.assertRaisesRegex(InstallerError, description):
+                    manager._run_environment_solver(["micromamba", "create"])
 
     def test_corrupt_package_cache_is_cleaned_and_retried_once(self):
         with tempfile.TemporaryDirectory() as folder:

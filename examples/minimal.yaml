@@ -4,9 +4,13 @@ project:
   output_directory: demo_project
 components:
   selected: [component_1, component_2]
+  proteins: [component_1, component_2]
+  ligands: []
+  mode: protein-only
   component_1: component_1
   component_2: component_2
 environment:
+  system_type: protein-only
   ph: 7.4
   solution:
     category: ion
@@ -24,9 +28,9 @@ simulation:
   pressure_bar: 1.0
   timestep_fs: 2
   minimization_steps: 1000
-  nvt_time_ps: 2 ps
-  npt_time_ps: 2 ps
-  production_time_ns: 10 ps
+  nvt_time_ps: 2
+  npt_time_ps: 2
+  production_time_ns: 0.01
   trajectory_interval_ps: 0.2
   energy_interval_ps: 0.2
   replicas: 1

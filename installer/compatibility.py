@@ -191,11 +191,11 @@ def build_compatibility_report(
     gmx = gromacs or (profile.gromacs_command if profile else None)
     risks: list[str] = []
     recommendations = [
-        "正式 AutoGMX 科学环境使用私有 Python 3.12，不向系统 Python 安装依赖。",
+        "正式 AutoGMX 科学环境使用私有科学 Python，不向系统 Python 安装依赖。",
         f"仅复用通过 --version、help commands 和所需子命令能力测试的 GROMACS {MIN_GROMACS_YEAR}+。",
     ]
     if selected is None:
-        risks.append("没有可运行的 Python 3.10+；Windows 默认入口应使用内置 Micromamba 创建私有 Python 3.12。")
+        risks.append("没有可运行的 Python 3.10+；Windows 默认入口应使用内置 Micromamba 创建私有 Python 环境。")
     elif selected.compatibility_status == "future-version-isolation-required":
         risks.extend(selected.warnings)
     gromacs_report = probe_gromacs_capabilities(gmx, runner=runner)
@@ -213,7 +213,7 @@ def build_compatibility_report(
             "minimum_bootstrap_python": "3.10",
             "recommended_bootstrap_python": ["3.12", "3.11"],
             "private_scientific_python": "3.12",
-            "future_python_policy": "probe installer, then use isolated Python 3.12 unless dependency ABI tests pass",
+            "future_python_policy": "probe installer, then use isolated platform Python unless dependency ABI tests pass",
             "minimum_gromacs_year": MIN_GROMACS_YEAR,
         },
         "system": profile.to_dict() if profile else {
@@ -237,7 +237,7 @@ def build_compatibility_report(
         "recommendations": recommendations,
         "fallbacks": [
             "复用已通过的私有 AutoGMX 环境",
-            "用内置 Micromamba 创建新的 Python 3.12 环境",
+            "用内置 Micromamba 创建新的私有 Python 环境",
             "复用合格原生 GROMACS，并在 WSL2 中隔离配体工具",
             "仅生成修复计划，不删除用户 Python、Conda、GROMACS、CUDA 或 WSL",
         ],

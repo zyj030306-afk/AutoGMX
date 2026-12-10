@@ -6,11 +6,12 @@ import re
 from dataclasses import dataclass
 
 from config.version_policy import MIN_GROMACS_YEAR
+from .manifest import load_manifest
 from .models import SystemProfile
 
 
 VALID_ACCELERATIONS = {"auto", "cpu", "cuda"}
-RECOMMENDED_GROMACS_VERSIONS = ("auto", "2026.3", "2026.0", "2025.4", "2025.3", "2025.2", "2024.5")
+RECOMMENDED_GROMACS_VERSIONS = ("latest", "auto", "2026.4", "2026.3", "2026.0", "2025.4", "2025.3", "2025.2", "2024.5")
 
 
 @dataclass(frozen=True)
@@ -80,11 +81,13 @@ def decide_gromacs_acceleration(
 def normalize_gromacs_version_request(value: str | None) -> str:
     """Validate a user-selected GROMACS 2020+ or future version."""
     text = str(value or "auto").strip().lower()
-    if text in {"", "auto", "latest", "最新版", "自动"}:
+    if text in {"", "auto", "自动"}:
         return "auto"
+    if text in {"latest", "最新版"}:
+        text = str(load_manifest()["artifacts"]["gromacs_source"]["version"])
     match = re.fullmatch(r"(\d{4})(?:\.(\d+|\*))?", text)
     if not match:
-        raise ValueError("GROMACS 版本必须为 auto、年份（如 2025）或完整版本（如 2025.4）。")
+        raise ValueError("GROMACS 版本必须为 latest、auto、年份（如 2025）或完整版本（如 2025.4）。")
     year = int(match.group(1))
     if year < MIN_GROMACS_YEAR:
         raise ValueError(f"GROMACS 版本不得低于 {MIN_GROMACS_YEAR}。")

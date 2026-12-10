@@ -21,7 +21,7 @@ from typing import Any
 
 if sys.version_info < (3, 10):
     version = ".".join(map(str, sys.version_info[:3]))
-    raise SystemExit(f"AutoGMX 安装器需要 Python 3.10 或更高版本；当前解释器为 {version}。Windows 用户可直接双击 AutoGMX.bat 创建私有 Python 3.12。")
+    raise SystemExit(f"AutoGMX 安装器需要 Python 3.10 或更高版本；当前解释器为 {version}。Windows 用户可直接双击 AutoGMX.bat 创建私有 Python 环境。")
 
 from config.version_policy import MIN_GROMACS_YEAR
 from installer.analysis_environment import ensure_analysis_environment
@@ -1214,7 +1214,7 @@ def command_python_scan(args: argparse.Namespace) -> int:
         "read_only": True,
         "candidates": [item.to_dict() for item in candidates],
         "selected_bootstrap": selected.to_dict() if selected else None,
-        "scientific_runtime": "private Python 3.12",
+        "scientific_runtime": "private scientific Python",
     }
     output = prefix / "logs" / "python_scan.json"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1275,7 +1275,7 @@ def command_python_test(args: argparse.Namespace) -> int:
 
 
 def command_python_repair(args: argparse.Namespace) -> int:
-    """Repair only AutoGMX's private Python 3.12 environment, never user Python."""
+    """Repair only AutoGMX's private scientific Python environment, never user Python."""
     prefix = Path(args.prefix).expanduser().resolve()
     configure_logging(prefix, args.verbose)
     if not args.yes:
@@ -1396,7 +1396,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan.add_argument(
         "--gromacs-version", default="auto",
-        help="要安装的 GROMACS 版本：auto、年份（如 2025）或完整版本（如 2025.4）",
+        help="要安装的 GROMACS 版本：latest、auto、年份（如 2025）或完整版本（如 2025.4）",
     )
     plan.add_argument("--with-ligand-environment", action="store_true",
                       help="把 WSL2 AmberTools/ACPYPE/Open Babel 环境纳入完整安装计划")
@@ -1409,7 +1409,7 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--prefix", default=str(DEFAULT_PREFIX)); install.add_argument("--proxy"); install.add_argument("--offline")
     install.add_argument("--mode", default="auto", choices=["auto", "existing", "micromamba", "system", "source", "docker", "wsl"])
     install.add_argument("--existing-gmx", help="直接复用指定且验证通过的 gmx/gmx_mpi 可执行文件")
-    install.add_argument("--python-path", help="只用于兼容性扫描；科学依赖仍安装到私有 Python 3.12")
+    install.add_argument("--python-path", help="只用于兼容性扫描；科学依赖仍安装到 AutoGMX 私有环境")
     install.add_argument("--gromacs-prefix", help="指定新安装的 GROMACS 目录；支持 Micromamba、源码及 WSL 模式")
     install.add_argument(
         "--gromacs-acceleration", default="auto", choices=["auto", "cuda", "cpu"],
@@ -1417,7 +1417,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install.add_argument(
         "--gromacs-version", default="auto",
-        help="要安装的 GROMACS 版本：auto、年份（如 2025）或完整版本（如 2025.4）",
+        help="要安装的 GROMACS 版本：latest、auto、年份（如 2025）或完整版本（如 2025.4）",
     )
     install.add_argument("--yes", action="store_true"); install.add_argument("--allow-admin", action="store_true"); install.add_argument("--run-smoke-test", action="store_true")
     install.add_argument("--with-ligand-environment", action="store_true",
@@ -1480,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
     python_plan.add_argument("--prefix", default=str(DEFAULT_PREFIX)); python_plan.add_argument("--python-path")
     python_test = sub.add_parser("python-test", help="在临时 venv 中测试指定或当前 Python，完成后清理")
     python_test.add_argument("--prefix", default=str(DEFAULT_PREFIX)); python_test.add_argument("--python-path")
-    python_repair = sub.add_parser("python-repair", help="只修复 AutoGMX 私有 Python 3.12 环境")
+    python_repair = sub.add_parser("python-repair", help="只修复 AutoGMX 私有科学 Python 环境")
     python_repair.add_argument("--prefix", default=str(DEFAULT_PREFIX)); python_repair.add_argument("--proxy")
     python_repair.add_argument("--offline"); python_repair.add_argument("--yes", action="store_true")
     remove_old = sub.add_parser(

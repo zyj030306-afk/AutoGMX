@@ -2,7 +2,8 @@ name: autogmx-python-win
 channels:
   - conda-forge
 dependencies:
-  - python=3.12
+  - python=3.14
+  - tk
   - cmake>=3.28
   - pyyaml>=6
   - numpy>=1.23

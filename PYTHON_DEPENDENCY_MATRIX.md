@@ -25,6 +25,6 @@
 | 配体参数化 | AmberTools、ACPYPE、Open Babel | WSL2 私有 Miniforge | Windows 原生包缺失、Linux 工具链 | 已验证 WSL2 环境 |
 | 分子动力学 | GROMACS 2020+ | 已有原生程序或私有 Conda/源码 | 命令差异、GPU/MPI 后端 | 子命令与 MDP/卸载能力测试后选择；2024+ 专项功能不向旧版本下发 |
 
-`environment-python-win.yml`、`environment-python.yml` 和 `environment.yml` 都固定 `python=3.12`，由 Conda 求解平台匹配的构建。`requirements.txt` 是开发/现有 Python 环境的辅助清单，不是默认向系统 Python 安装的路径。
+`environment-python-win.yml`、`environment-python.yml` 和 `environment.yml` 分别在 Windows 固定 `python=3.14`、在 Linux/macOS 固定 `python=3.12`，由 Conda 求解平台匹配的构建。`requirements.txt` 是开发/现有 Python 环境的辅助清单，不是默认向系统 Python 安装的路径。
 
 机器可读明细位于 `compatibility/dependency_matrix.json`、`python_matrix.json`、`gromacs_matrix.json`、`cuda_matrix.json`、`software_matrix.json` 和 `os_matrix.json`。

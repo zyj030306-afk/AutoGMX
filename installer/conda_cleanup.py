@@ -102,7 +102,10 @@ def _private_runtime_residuals(runtime: Path) -> list[Path]:
         runtime / "self-test",
     ]
     if os.name == "nt":
-        bases.append(windows_package_cache_path(runtime))
+        cache = windows_package_cache_path(runtime)
+        bases.append(cache)
+        if runtime.anchor.casefold() != cache.anchor.casefold() or not str(cache).isascii():
+            bases.append(runtime / "p")
 
     rows: list[Path] = []
     for path in bases:

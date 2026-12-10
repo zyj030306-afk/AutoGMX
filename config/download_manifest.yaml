@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "generated": "2026-07-17",
+  "generated": "2026-12-10",
   "artifacts": {
     "gromacs_source": {
-      "version": "2026.3",
-      "url": "https://ftp.gromacs.org/gromacs/gromacs-2026.3.tar.gz",
-      "filename": "gromacs-2026.3.tar.gz",
-      "sha256": "1094b7bbc6a3960223827114626657110b40096cdf9598a727935fc84ebf8aa0",
-      "official_md5": "7987af0c6ab939ab6e639f32d0dd260f"
+      "version": "2026.4",
+      "url": "https://ftp.gromacs.org/gromacs/gromacs-2026.4.tar.gz",
+      "filename": "gromacs-2026.4.tar.gz",
+      "sha256": "58eda60979b124fcf9dff8b1b63cedfbc72fdb36d99e921dc1bdc310571098b6",
+      "official_md5": "fbe7d5071dee17e3f448502b1fd30d55"
     },
     "micromamba": {
-      "version": "2.8.1-0",
-      "release_api": "https://api.github.com/repos/mamba-org/micromamba-releases/releases/tags/2.8.1-0",
+      "version": "2.10.0-0",
+      "release_api": "https://api.github.com/repos/mamba-org/micromamba-releases/releases/tags/2.10.0-0",
       "assets": {
         "linux-64": "micromamba-linux-64",
         "linux-aarch64": "micromamba-linux-aarch64",
@@ -20,13 +20,13 @@
         "win-64": "micromamba-win-64"
       },
       "sha256": {
-        "micromamba-linux-64": "9689782d863c05a1bf5d2d371ba527104e7a4eb4310c1637d8653b751aed9c82",
-        "micromamba-linux-aarch64": "e5ba23b5945aa49dfd11022e592a510d2686a8feee810e00140b73c9fdf0ba2a",
-        "micromamba-osx-64": "b2bd613791c0a524883d7cb66505d630bf15badd1f492bc93ba78550a3a1a94b",
-        "micromamba-osx-arm64": "de71a646b73af92dd663e6ddc78993a6a4d47ea28b5d8908c3cc2b9c3077e528",
-        "micromamba-win-64": "8a51f88ec02600488ea20c3acd93fbd4da6c0f03fc499aa53fd234c6749b94b0"
+        "micromamba-linux-64": "701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd",
+        "micromamba-linux-aarch64": "3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c",
+        "micromamba-osx-64": "8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172",
+        "micromamba-osx-arm64": "c547639f5caf742236641c362746abb4a3505774753ecd08fe341643670c4c01",
+        "micromamba-win-64": "f8b4284bd4eb1134122eaf93b3ea6c7be567e596de5829e1a6f478e34e41974a"
       },
-      "checksum_policy": "Pinned SHA256 values were cross-checked against the digest fields of the pinned GitHub release API."
+      "checksum_policy": "Pinned SHA256 values match the official GitHub release assets."
     },
     "miniforge": {
       "version": "26.3.2-3",

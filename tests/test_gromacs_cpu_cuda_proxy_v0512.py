@@ -83,7 +83,8 @@ def test_conda_specs_pin_cpu_and_cuda_build_families() -> None:
 
 
 def test_version_selection_accepts_2020_plus_and_pins_matchspec() -> None:
-    assert normalize_gromacs_version_request("latest") == "auto"
+    assert normalize_gromacs_version_request("latest") == "2026.4"
+    assert not gromacs_version_matches("2026.3", "latest")
     assert normalize_gromacs_version_request("2025") == "2025.*"
     assert normalize_gromacs_version_request("2025.*") == "2025.*"
     assert normalize_gromacs_version_request("2025.4") == "2025.4"
@@ -130,7 +131,8 @@ def test_windows_proxy_supports_version_and_path_translation(tmp_path: Path) -> 
 def test_visual_installer_configures_path_and_exposes_build_choice() -> None:
     text = (ROOT / "visual_installer.py").read_text(encoding="utf-8")
     assert 'values=("auto", "cuda", "cpu")' in text
-    assert 'values=("auto", "2026.3", "2026.0", "2025.4", "2025.3", "2025.2", "2024.5")' in text
+    assert "values=RECOMMENDED_GROMACS_VERSIONS" in text
+    assert '"latest" if os.name == "nt" else "auto"' in text
     assert '"--yes", "--configure-path"' in text
     install = (ROOT / "install.py").read_text(encoding="utf-8")
     assert install.count('"--gromacs-acceleration"') >= 2

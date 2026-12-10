@@ -10,6 +10,7 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,13 +19,17 @@ from .common import (
     AnalysisEnvironmentCancelled, LOG, InstallerError, ensure_private_directory,
     replace_with_windows_retry, run_command,
 )
-from .downloader import Downloader, verify_sha256
+from .downloader import Downloader, sha256_file, verify_sha256
 from .gromacs_acceleration import gromacs_conda_match_spec
 from .manifest import load_manifest
 from .models import CommandResult
 
 
 WINDOWS_MAX_PATH = 260
+CONDA_FORGE_URL = "https://conda.anaconda.org/conda-forge"
+ONLINE_SOLVER_ARGS = (
+    "--override-channels", "-c", CONDA_FORGE_URL, "--retry-clean-cache",
+)
 ENVIRONMENT_STATES = {
     "absent",
     "reusable",
@@ -35,6 +40,7 @@ ENVIRONMENT_STATES = {
 _CAPABILITY_PROBE = (
     "import sys, tkinter, yaml, numpy, scipy, pandas, matplotlib, seaborn, plotly, "
     "PIL, jinja2, markdown, MDAnalysis, imageio, imageio_ffmpeg, PySide6; "
+    "from PySide6.QtWidgets import QApplication; "
     "tkinter.Tcl(); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
 )
 
@@ -238,7 +244,10 @@ class EnvironmentManager:
 
     def _short_windows_cache(self) -> Path:
         """Return a short user-owned cache keyed to the selected runtime."""
-        return windows_package_cache_path(self.prefix)
+        user_cache = windows_package_cache_path(self.prefix)
+        if self.prefix.anchor.casefold() != user_cache.anchor.casefold() or not str(user_cache).isascii():
+            return self.prefix / "p"
+        return user_cache
 
     def _assert_package_cache_private(self) -> None:
         """Fail closed unless cache cleanup is confined to this runtime prefix."""
@@ -265,6 +274,11 @@ class EnvironmentManager:
             "PYTHONIOENCODING": "utf-8",
             "PYTHONNOUSERSITE": "1",
         }
+        if os.name == "nt":
+            temp = ensure_private_directory(self.prefix / "tmp")
+            environment.update(TEMP=str(temp), TMP=str(temp))
+            if not self.offline:
+                environment.update(MAMBA_OFFLINE="false", CONDA_SUBDIR="win-64")
         if self.proxy:
             environment.update({"HTTP_PROXY": self.proxy, "HTTPS_PROXY": self.proxy, "http_proxy": self.proxy, "https_proxy": self.proxy})
         return environment
@@ -290,20 +304,17 @@ class EnvironmentManager:
         raise InstallerError(f"离线包中不存在资产：{asset_name}")
 
     def bootstrap_micromamba(self) -> Path:
-        existing = shutil.which("micromamba")
-        if existing and self._micromamba_usable(Path(existing)):
-            return Path(existing).resolve()
         target = self.micromamba_path
-        if target.is_file():
-            if self._micromamba_usable(target):
-                return target
-            target.unlink()
         manifest = load_manifest()
         spec = manifest["artifacts"]["micromamba"]
         asset_name = spec["assets"].get(micromamba_platform_tag())
         if not asset_name:
             raise InstallerError(f"下载清单没有当前平台资产：{micromamba_platform_tag()}")
         expected = spec.get("sha256", {}).get(asset_name)
+        if not isinstance(expected, str) or len(expected) != 64:
+            raise InstallerError(f"Micromamba 缺少有效 SHA-256：{asset_name}")
+        if target.is_file() and sha256_file(target) == expected and self._micromamba_usable(target):
+            return target
         bundled = bundled_micromamba_asset(self.project_root, asset_name, expected)
         if bundled:
             LOG.info("使用安装包内置且已通过 SHA256 校验的 Micromamba：%s", bundled)
@@ -314,16 +325,21 @@ class EnvironmentManager:
             url = f"https://github.com/mamba-org/micromamba-releases/releases/download/{spec['version']}/{asset_name}"
             source = self.downloader.download(url, asset_name, expected)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        if os.name != "nt":
-            target.chmod(target.stat().st_mode | 0o755)
-        result = run_command([target, "--version"], env=self._command_env(), timeout=20, check=True)
-        if not result.stdout.strip() and not result.stderr.strip():
-            raise InstallerError("Micromamba 引导后没有返回版本信息")
+        staged = target.with_name(f"micromamba-new-{uuid.uuid4().hex[:12]}{target.suffix}")
+        try:
+            shutil.copy2(source, staged)
+            if os.name != "nt":
+                staged.chmod(staged.stat().st_mode | 0o755)
+            result = run_command([staged, "--no-rc", "--version"], env=self._command_env(), timeout=20, check=True)
+            if not result.stdout.strip() and not result.stderr.strip():
+                raise InstallerError("Micromamba 引导后没有返回版本信息")
+            replace_with_windows_retry(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
         return target
 
     def _micromamba_usable(self, executable: Path) -> bool:
-        result = run_command([executable, "--version"], env=self._command_env(), timeout=20)
+        result = run_command([executable, "--no-rc", "--version"], env=self._command_env(), timeout=20)
         match = re.search(r"(\d+)\.(\d+)", result.stdout + result.stderr)
         return bool(result.ok and match and int(match.group(1)) >= 2)
 
@@ -497,6 +513,9 @@ class EnvironmentManager:
             return CommandResult(
                 command, 127, "", f"找不到私有环境 Python：{python}",
             )
+        return run_command(command, env=self._environment_python_env(python), timeout=timeout)
+
+    def _environment_python_env(self, python: Path) -> dict[str, str]:
         directories = [python.parent]
         if os.name == "nt":
             directories.extend(self.env_prefix / name for name in (
@@ -506,7 +525,7 @@ class EnvironmentManager:
         environment["PATH"] = os.pathsep.join(
             [str(path) for path in directories if path.is_dir()] + [os.environ.get("PATH", "")]
         )
-        return run_command(command, env=environment, timeout=timeout)
+        return environment
 
     def inspect_environment(self, fingerprint: str) -> dict[str, object]:
         """Classify the selected prefix without mutating it."""
@@ -827,6 +846,30 @@ class EnvironmentManager:
             path.write_text(resolved, encoding="utf-8")
         return path
 
+    def _online_solver_args(self) -> tuple[str, ...]:
+        return ("--no-rc", *ONLINE_SOLVER_ARGS) if os.name == "nt" else ONLINE_SOLVER_ARGS
+
+    def _run_environment_solver(self, command: list[str], *, timeout: int = 3600) -> None:
+        try:
+            run_command(command, env=self._command_env(), timeout=timeout, check=True)
+        except InstallerError as exc:
+            detail = str(exc).lower()
+            if any(word in detail for word in ("no space left on device", "disk full", "winerror 112")):
+                raise InstallerError(
+                    f"安装卷空间不足。环境目录：{self.env_prefix}；包缓存：{self.package_cache}。"
+                    "请选择有足够剩余空间的短安装路径后重试。\n" + str(exc)
+                ) from exc
+            if "failed to fetch shard index" in detail or (
+                "does not exist (perhaps a typo or a missing channel)" in detail
+                and "pip" in detail and "python" in detail
+            ):
+                raise InstallerError(
+                    f"无法取得完整的 conda-forge 软件包索引。安装器已尝试重新获取索引，"
+                    f"请检查网络或在安装界面填写代理。软件源：{CONDA_FORGE_URL}；"
+                    f"包缓存：{self.package_cache}。\n" + str(exc)
+                ) from exc
+            raise
+
     def _create_environment_command(self, micromamba: Path, env_file: Path) -> list[str]:
         if self.offline:
             return [
@@ -838,7 +881,7 @@ class EnvironmentManager:
             str(micromamba), "create", "-y",
             "-r", str(self.mamba_root), "-p", str(self.env_prefix),
             "-f", str(env_file),
-            "--override-channels", "-c", "conda-forge",
+            *self._online_solver_args(),
         ]
 
     def _repair_environment_command(self, micromamba: Path, env_file: Path) -> list[str]:
@@ -850,7 +893,7 @@ class EnvironmentManager:
         if self.offline:
             command.insert(3, "--offline")
         else:
-            command += ["--override-channels", "-c", "conda-forge"]
+            command += self._online_solver_args()
         return command
 
     def _install_project_and_verify(self, *, action: str) -> None:
@@ -867,8 +910,8 @@ class EnvironmentManager:
         )
         try:
             result = run_command(
-                [python, "-c", code, *install_args[3:]],
-                env=self._command_env(),
+                [python, "-I", "-c", code, *install_args[3:]],
+                env=self._environment_python_env(python),
                 timeout=600,
                 check=True,
             )
@@ -907,13 +950,13 @@ class EnvironmentManager:
         command = self._repair_environment_command(micromamba, env_file)
         try:
             with _operation_heartbeat("Micromamba 正在修复 Python/分析环境"):
-                run_command(command, env=self._command_env(), timeout=3600, check=True)
+                self._run_environment_solver(command)
         except InstallerError as exc:
             if not self._is_package_cache_error(exc):
                 raise
             self._repair_package_cache_only()
             with _operation_heartbeat("Micromamba 清理缓存后正在重试环境修复"):
-                run_command(command, env=self._command_env(), timeout=3600, check=True)
+                self._run_environment_solver(command)
         self._install_project_and_verify(action="repair-in-place")
         self.export_lock(micromamba)
 
@@ -939,7 +982,7 @@ class EnvironmentManager:
         command = self._create_environment_command(micromamba, env_file)
         try:
             with _operation_heartbeat("Micromamba 正在创建 Python/分析环境"):
-                run_command(command, env=self._command_env(), timeout=3600, check=True)
+                self._run_environment_solver(command)
         except InstallerError as first_error:
             recover_non_conda = self._is_non_conda_prefix_error(first_error)
             recover_cache = self._is_package_cache_error(first_error) and not self.offline
@@ -973,7 +1016,7 @@ class EnvironmentManager:
                 detail=f"{reason}；完成分类与隔离后仅重试一次。",
             )
             with _operation_heartbeat("Micromamba 完成安全恢复后正在重试创建环境"):
-                run_command(command, env=self._command_env(), timeout=3600, check=True)
+                self._run_environment_solver(command)
         self._install_project_and_verify(action=self.last_action)
         self.export_lock(micromamba)
 
@@ -1022,10 +1065,20 @@ class EnvironmentManager:
             LOG.info("复用已记录且环境定义未变化的私有 Python 环境：%s", self.env_prefix)
             return self.env_prefix
 
+        if os.name == "nt" and not str(self.package_cache).isascii():
+            raise InstallerError(
+                f"Micromamba 无法可靠读取含非 ASCII 字符的包缓存路径：{self.package_cache}。"
+                "请在安装界面将 AutoGMX 位置设为短英文路径，例如 D:\\AutoGMX。"
+            )
         ok, _projected, message = windows_path_budget(self.prefix, self.package_cache)
         if not ok:
             raise InstallerError(message)
         ensure_private_directory(self.package_cache)
+        if os.name == "nt":
+            free_gib = shutil.disk_usage(self.package_cache).free / 1024 ** 3
+            LOG.info("Micromamba 包缓存：%s；可用空间 %.1f GiB", self.package_cache, free_gib)
+            if free_gib < 5:
+                LOG.warning("首次安装可能需要数 GiB 空间。可在安装界面选择另一块盘的短路径。")
         if (
             state["classification"] == "incomplete-or-foreign"
             and not bool(state.get("owned"))
@@ -1214,8 +1267,7 @@ class EnvironmentManager:
         command = [
             str(executable), "install", "-y", "-r", str(self.mamba_root),
             "-p", str(self.env_prefix), "--freeze-installed",
-            "--override-channels", "-c", "conda-forge",
-            *requested,
+            *self._online_solver_args(), *requested,
         ]
         try:
             with _operation_heartbeat("Micromamba 正在安装缺失的分析依赖"):

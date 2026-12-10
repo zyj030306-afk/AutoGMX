@@ -21,7 +21,7 @@ VMD 是可选外部查看器，不属于 AutoGMX 私有 Python/分析环境。�
 
 ```mermaid
 flowchart TD
-    A["Windows 双击 AutoGMX.bat"] --> A1["校验内置 Micromamba；创建/复用私有 Python 3.12"]
+    A["Windows 双击 AutoGMX.bat"] --> A1["校验内置 Micromamba；创建/复用私有 Python"]
     A1 --> B["检测 OS、WSL、CPU、内存、磁盘、GPU、网络和已有工具"]
     B --> C{"已有并通过能力检查的 GROMACS 2020+？"}
     C -- 是 --> D["默认复用原生 GROMACS；可选安装 WSL2 配体环境"]
@@ -58,7 +58,7 @@ flowchart TD
 
 1. 解压 `AutoGMX-Source-v0.6.00.zip`，不要在压缩包预览窗口内运行。
 2. 双击 `AutoGMX.bat`。不要求预装 Python，也不会调用 `winget` 修改系统 Python。
-3. 启动器校验包内固定 SHA256 的 Micromamba，在所选/稳定运行目录中创建私有 Python 3.12 和 Tcl/Tk/Qt 环境。
+3. 启动器校验包内固定 SHA256 的 Micromamba，在所选运行目录中创建 Windows 私有 Python 3.14 和 Tcl/Tk/Qt 环境。包缓存和临时文件使用安装盘。若 C 盘空间不足或默认路径含中文，可用短英文目录启动，例如 `AutoGMX.bat -RuntimePrefix D:\AutoGMX`。
 4. 找到通过实际命令/MDP 能力检查的原生 GROMACS 2020+ 时默认执行核心安装：直接复用，不安装 WSL，不要求管理员权限或重启；推荐使用当前仍受上游维护的版本。
 5. 只有主动勾选“安装 WSL2 自动配体环境”时，才补齐 Miniforge、AmberTools、ACPYPE 与 Open Babel。若电脑尚未启用 WSL，界面会先确认并通过 UAC 重新启动安装器；完成系统步骤或重启后，再次双击同一个 `AutoGMX.bat` 可续做。
 6. 核心路线只要求 Python、GUI 与 GROMACS 通过；可选配体路线还要求 WSL 配体工具通过。相应必需项全部通过后才写入成功报告并自动打开模拟界面。
@@ -171,7 +171,7 @@ Linux/macOS/WSL 中默认 `auto` 的优先级是：已有且通过能力检查�
 ./install.sh install --mode source
 ```
 
-源码模式使用官方 GROMACS 2026.3 压缩包、固定 SHA256、CMake 3.28+ 和 `GMX_BUILD_OWN_FFTW=ON`，安装到 `runtime/gromacs`，不调用 `sudo`。Linux/macOS 会提前检查可识别的 GCC 11+/Clang 14+；CUDA 构建会执行 `nvcc --version` 并要求 Toolkit 12.1+。GPU 架构与完整工具链仍以 CMake 配置和最终 `gmx --version` 为准。
+源码模式使用官方 GROMACS 2026.4 压缩包、固定 SHA256、CMake 3.28+ 和 `GMX_BUILD_OWN_FFTW=ON`，安装到 `runtime/gromacs`，不调用 `sudo`。Linux/macOS 会提前检查可识别的 GCC 11+/Clang 14+；CUDA 构建会执行 `nvcc --version` 并要求 Toolkit 12.1+。GPU 架构与完整工具链仍以 CMake 配置和最终 `gmx --version` 为准。
 
 ### 使用代理
 
@@ -205,7 +205,7 @@ python install.py python-test --python-path "/path/to/python"
 python install.py python-report
 ```
 
-`python-test` 只在 `runtime/cache/python-tests` 创建临时 venv，测试后清理，不向系统解释器安装依赖。需要修复环境时，`python install.py python-repair --yes` 也只处理 AutoGMX 私有 Python 3.12 环境。
+`python-test` 只在 `runtime/cache/python-tests` 创建临时 venv，测试后清理，不向系统解释器安装依赖。需要修复环境时，`python install.py python-repair --yes` 也只处理 AutoGMX 私有科学环境。
 
 ### 扫描已经安装的软件
 

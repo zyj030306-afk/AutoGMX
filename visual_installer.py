@@ -22,8 +22,11 @@ from typing import Callable
 
 if sys.version_info < (3, 10):
     version = ".".join(map(str, sys.version_info[:3]))
-    raise SystemExit(f"AutoGMX 可视化安装器需要 Python 3.10 或更高版本；当前解释器为 {version}。请运行 Start-AutoGMX-Installer.bat 创建私有 Python 3.12。")
+    raise SystemExit(f"AutoGMX 可视化安装器需要 Python 3.10 或更高版本；当前解释器为 {version}。请运行 Start-AutoGMX-Installer.bat 创建私有 Python 环境。")
 
+from installer.gromacs_acceleration import (
+    RECOMMENDED_GROMACS_VERSIONS, gromacs_version_matches, normalize_gromacs_version_request,
+)
 from installer.common import InstallerError, redact, validate_private_directory
 from installer.install_progress import parse_progress_line
 
@@ -101,7 +104,10 @@ class VisualInstaller(tk.Tk):
             )
         )
         self.gromacs_version = tk.StringVar(
-            value=os.environ.get("AUTOGMX_VISUAL_GROMACS_VERSION", "auto")
+            value=os.environ.get(
+                "AUTOGMX_VISUAL_GROMACS_VERSION",
+                "latest" if os.name == "nt" else "auto",
+            )
         )
         self.gromacs_acceleration = tk.StringVar(
             value=os.environ.get("AUTOGMX_VISUAL_GROMACS_ACCELERATION", "auto")
@@ -334,7 +340,7 @@ class VisualInstaller(tk.Tk):
         version_combo = ttk.Combobox(
             profile_tab,
             textvariable=self.gromacs_version,
-            values=("auto", "2026.3", "2026.0", "2025.4", "2025.3", "2025.2", "2024.5"),
+            values=RECOMMENDED_GROMACS_VERSIONS,
             state="normal",
         )
         self._form_row(profile_tab, "GROMACS 版本", version_combo)
@@ -1179,17 +1185,27 @@ class VisualInstaller(tk.Tk):
         for item in self.candidates.get_children(): self.candidates.delete(item)
         self.candidate_by_item.clear()
         reusable: dict | None = None
+        requested = self.gromacs_version.get()
+        try:
+            requested = normalize_gromacs_version_request(requested)
+        except ValueError:
+            requested = None
         for candidate in candidates:
             status = "可复用" if candidate.get("valid") and candidate.get("supported", True) else ("版本过旧" if candidate.get("valid") else "验证失败")
             item = self.candidates.insert("", "end", values=(candidate.get("kind"), candidate.get("version") or "-", status, candidate.get("path")))
             self.candidate_by_item[item] = candidate
-            if reusable is None and candidate.get("kind") == "gromacs" and candidate.get("valid") and candidate.get("supported", True):
+            if (
+                reusable is None and requested is not None
+                and candidate.get("kind") == "gromacs" and candidate.get("valid")
+                and candidate.get("supported", True)
+                and gromacs_version_matches(candidate.get("version"), requested)
+            ):
                 reusable = candidate
         if reusable:
             self._select_existing_gromacs(reusable)
         else:
             self.existing_gmx_path = None
-            self.selected_gmx.set("没有发现可复用的 GROMACS 2020+；auto 将安装到所选宿主机本地目录。")
+            self.selected_gmx.set("没有发现符合所选版本的 GROMACS；自动模式会安装对应版本。")
             self.install_button.configure(text="开始安装")
             self._mode_changed()
 
@@ -1199,6 +1215,7 @@ class VisualInstaller(tk.Tk):
             return
         candidate = self.candidate_by_item.get(selection[0], {})
         if candidate.get("kind") == "gromacs" and candidate.get("valid") and candidate.get("supported", True):
+            self.gromacs_version.set("auto")
             self._select_existing_gromacs(candidate)
 
     def _select_existing_gromacs(self, candidate: dict) -> None:
@@ -1217,8 +1234,10 @@ class VisualInstaller(tk.Tk):
         self._mode_changed()
 
     def _mode_changed(self, _event=None) -> None:
+        if self.mode.get() == "docker" and self.gromacs_version.get() == "latest":
+            self.gromacs_version.set("auto")
         descriptions = {
-            "auto": "自动：优先复用宿主机已有 GROMACS；没有时安装到本地目录，不自动进入虚拟机。",
+            "auto": "自动：优先复用符合所选版本的宿主机 GROMACS；否则安装到本地目录。",
             "existing": "复用：使用已验证的 GROMACS，只建立 AutoGMX 图形与分析环境。",
             "source": "本机源码：从校验过的官方源码构建到所选宿主机目录；Windows 需要 Visual Studio C++ Build Tools。",
             "micromamba": "隔离环境：Linux/macOS 在本地环境安装；Windows 自动转为本机源码构建 GROMACS。",

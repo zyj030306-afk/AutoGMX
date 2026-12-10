@@ -194,9 +194,11 @@ def test_compatibility_reports_are_utf8_json_markdown_and_text(tmp_path) -> None
     assert "| Python |" in paths[1].read_text(encoding="utf-8")
 
 
-def test_cli_and_environment_policy_are_single_sourced_to_private_312() -> None:
+def test_cli_and_environment_policy_select_platform_private_python() -> None:
     root = Path(__file__).resolve().parents[1]
-    for name in ("environment-python-win.yml", "environment-python.yml", "environment.yml"):
+    assert "python=3.14" in (root / "environment-python-win.yml").read_text(encoding="utf-8")
+    assert '"python=3.14", "tk"' in (root / "Start-AutoGMX.ps1").read_text(encoding="ascii")
+    for name in ("environment-python.yml", "environment.yml"):
         assert "python=3.12" in (root / name).read_text(encoding="utf-8")
     visual_wrapper = (root / "visual-install.ps1").read_text(encoding="ascii")
     assert "Start-AutoGMX.ps1" in visual_wrapper

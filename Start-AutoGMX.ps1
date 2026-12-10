@@ -5,7 +5,8 @@ param(
     [switch]$InstallOnly,
     [switch]$LigandEnvironmentOnly,
     [switch]$ForceRepair,
-    [switch]$Elevated
+    [switch]$Elevated,
+    [Alias("RuntimePrefix")][string]$InstallRoot
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,13 +55,40 @@ function Invoke-AutoGMXNative {
     $oldPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $Executable @Arguments 2>&1 | Out-Host
+        $failureDetails = [System.Collections.Generic.Queue[string]]::new()
+        & $Executable @Arguments 2>&1 | ForEach-Object {
+            $failureDetails.Enqueue([string]$_)
+            if ($failureDetails.Count -gt 32) { [void]$failureDetails.Dequeue() }
+            Write-Host ([string]$_)
+        }
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $oldPreference
     }
     if ($exitCode -ne 0) {
+        $detail = $failureDetails -join [Environment]::NewLine
+        if ($detail -match "No space left on device|disk full") {
+            throw "Insufficient space for private Python. Use AutoGMX.bat -RuntimePrefix D:\AutoGMX or another drive with space."
+        }
+        if ($detail -match "Failed to fetch shard index|does not exist \(perhaps a typo or a missing channel") {
+            throw "Conda-forge's index is unavailable after retry. Check the connection or HTTPS proxy and re-run AutoGMX.bat."
+        }
         throw "Command failed with exit code $exitCode`: $Executable"
+    }
+}
+
+function Invoke-AutoGMXPythonProbe([string]$Python, [string]$Code) {
+    $previousPath = $env:Path
+    try {
+        Add-AutoGMXPythonDllPath $Python
+        return (Invoke-AutoGMXNativeProbe -Executable $Python -Arguments @("-I", "-c", $Code))
+    } finally { $env:Path = $previousPath }
+}
+
+function Add-AutoGMXPythonDllPath([string]$Python) {
+    $library = Join-Path (Split-Path -Parent $Python) "Library\bin"
+    if (Test-Path -LiteralPath $library -PathType Container) {
+        $env:Path = "$library;$env:Path"
     }
 }
 
@@ -71,13 +99,13 @@ function Test-AutoGMXPython([string]$Candidate, [bool]$RequireTk = $true) {
     } else {
         "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
     }
-    return ((Invoke-AutoGMXNativeProbe -Executable $Candidate -Arguments @("-c", $code)).ExitCode -eq 0)
+    return ((Invoke-AutoGMXPythonProbe $Candidate $code).ExitCode -eq 0)
 }
 
 function Test-AutoGMXScientificPython([string]$Candidate) {
     if (-not (Test-AutoGMXPython $Candidate $true)) { return $false }
-    $code = "import yaml,numpy,scipy,pandas,matplotlib,seaborn,plotly,PIL,jinja2,markdown,MDAnalysis,imageio,imageio_ffmpeg,PySide6; raise SystemExit(0)"
-    return ((Invoke-AutoGMXNativeProbe -Executable $Candidate -Arguments @("-c", $code)).ExitCode -eq 0)
+    $code = "import yaml,numpy,scipy,pandas,matplotlib,seaborn,plotly,PIL,jinja2,markdown,MDAnalysis,imageio,imageio_ffmpeg; from PySide6.QtWidgets import QApplication"
+    return ((Invoke-AutoGMXPythonProbe $Candidate $code).ExitCode -eq 0)
 }
 
 function Write-AutoGMXJson([string]$Path, [object]$Payload) {
@@ -188,6 +216,7 @@ function Test-AutoGMXInstallComplete([string]$Prefix) {
 }
 
 function Get-AutoGMXRuntimePrefix {
+    if ($InstallRoot) { return [IO.Path]::GetFullPath($InstallRoot) }
     if ($env:AUTOGMX_RUNTIME_PREFIX) {
         return [IO.Path]::GetFullPath($env:AUTOGMX_RUNTIME_PREFIX)
     }
@@ -200,6 +229,26 @@ function Get-AutoGMXRuntimePrefix {
             $recorded = [string]((Get-Content -Raw -Encoding UTF8 -LiteralPath $pointer | ConvertFrom-Json).runtime_prefix)
             if ($recorded -and (Test-AutoGMXInstallRecorded $recorded)) { return $recorded }
         } catch { }
+    }
+    if (-not (Test-AutoGMXInstallRecorded $localRuntime)) {
+        try {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($localRuntime))
+            $lowSpace = $drive.AvailableFreeSpace -lt 5GB
+        } catch { $lowSpace = $false }
+        $needsAscii = $localRuntime -match '[^\x00-\x7F]'
+        if ($lowSpace -or $needsAscii) {
+            if ($lowSpace) {
+                Write-Host "The default install drive has less than 5 GiB free." -ForegroundColor Yellow
+            }
+            if ($needsAscii) {
+                Write-Host "Micromamba requires an ASCII package-cache path on Windows." -ForegroundColor Yellow
+            }
+            $choice = Read-Host "Enter a short installation path using English letters (for example D:\AutoGMX)"
+            if ($choice.Trim()) { return [IO.Path]::GetFullPath($choice.Trim().Trim('"')) }
+            if ($needsAscii) {
+                throw "Select a short ASCII path, for example: AutoGMX.bat -RuntimePrefix D:\AutoGMX"
+            }
+        }
     }
     return $localRuntime
 }
@@ -217,16 +266,22 @@ function Get-AutoGMXInstalledPython([string]$Prefix) {
     return $null
 }
 
-function Get-AutoGMXBootstrapPython {
-    $bootstrapRoot = Join-Path (Get-AutoGMXLocalRoot) "bootstrap"
-    $environmentRoot = Join-Path $bootstrapRoot "python"
+function Get-AutoGMXBootstrapPython([string]$Prefix) {
+    $bootstrapRoot = Join-Path $Prefix "bootstrap"
+    $environmentRoot = Join-Path $bootstrapRoot "python-3.14"
     $python = Join-Path $environmentRoot "python.exe"
     $record = Join-Path $bootstrapRoot "bootstrap-installation.json"
-    if (Test-AutoGMXPython $python $true) {
-        Write-Host "Reusing private bootstrap Python: $python" -ForegroundColor DarkGray
-        return $python
+    $legacy = Join-Path (Get-AutoGMXLocalRoot) "bootstrap\python\python.exe"
+    foreach ($candidate in @($python, $legacy)) {
+        if (Test-AutoGMXPython $candidate $true) {
+            Write-Host "Reusing private bootstrap Python: $candidate" -ForegroundColor DarkGray
+            return $candidate
+        }
     }
 
+    if ($bootstrapRoot -match '[^\x00-\x7F]') {
+        throw "The private Conda cache path contains non-ASCII characters. Run AutoGMX.bat -RuntimePrefix D:\AutoGMX, or select another short ASCII path."
+    }
     Write-Host "A private Python environment is required for the installer." -ForegroundColor Yellow
     Write-Host "Setup may download Micromamba from GitHub and Python/Tcl/Tk from conda-forge."
     Write-Host "Installation directory: $environmentRoot"
@@ -285,22 +340,28 @@ function Get-AutoGMXBootstrapPython {
         if (-not (Test-AutoGMXFileHash $mamba $expected)) { throw "Private Micromamba checksum verification failed." }
 
         $mambaRoot = Join-Path $bootstrapRoot "mamba-root"
-        $packageCache = Join-Path $bootstrapRoot "pkgs"
-        New-Item -ItemType Directory -Force -Path $mambaRoot, $packageCache | Out-Null
+        $packageCache = Join-Path $bootstrapRoot "p"
+        $temp = Join-Path $Prefix "tmp"
+        New-Item -ItemType Directory -Force -Path $mambaRoot, $packageCache, $temp | Out-Null
         $env:MAMBA_ROOT_PREFIX = $mambaRoot
         $env:CONDA_PKGS_DIRS = $packageCache
-        Write-Host "Installing private Python 3.12 and Tcl/Tk..." -ForegroundColor Cyan
+        $env:MAMBA_OFFLINE = "false"
+        $env:CONDA_SUBDIR = "win-64"
+        $env:TEMP = $temp
+        $env:TMP = $temp
+        Write-Host "Installing private Python 3.14 and Tcl/Tk..." -ForegroundColor Cyan
         # Send Micromamba progress to the host only.  If native stdout is left
         # on the success pipeline, PowerShell also returns it from this
         # function and $Python becomes "<all progress text> <python.exe>".
         Invoke-AutoGMXNative $mamba @(
             "create", "-y", "-r", $mambaRoot, "-p", $environmentRoot,
-            "--override-channels", "-c", "conda-forge", "python=3.12", "tk"
+            "--no-rc", "--override-channels", "-c", "https://conda.anaconda.org/conda-forge",
+            "--retry-clean-cache", "python=3.14", "tk"
         ) | Out-Host
         if (-not (Test-AutoGMXPython $python $true)) { throw "Private Python was created but its Tcl/Tk probe failed." }
         Write-AutoGMXJson $record ([ordered]@{
             schema_version = 1; status = "PASS"; checked_utc = [DateTime]::UtcNow.ToString("o")
-            detail = "Private Python 3.12 and Tcl/Tk are ready."; environment_prefix = $environmentRoot
+            detail = "Private Python 3.14 and Tcl/Tk are ready."; environment_prefix = $environmentRoot
             python = $python; micromamba = $mamba; micromamba_sha256 = $expected
         })
         return $python
@@ -328,6 +389,7 @@ function Restart-AutoGMXElevated {
     if ($InstallOnly) { $arguments += "-InstallOnly" }
     if ($LigandEnvironmentOnly) { $arguments += "-LigandEnvironmentOnly" }
     if ($ForceRepair) { $arguments += "-ForceRepair" }
+    if ($RuntimePrefix) { $arguments += @("-RuntimePrefix", ('"{0}"' -f $RuntimePrefix)) }
     $process = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
         -ArgumentList ($arguments -join " ") -Verb RunAs -Wait -PassThru -WorkingDirectory $Root
     exit $process.ExitCode
@@ -337,7 +399,7 @@ function Get-AutoGMXInstallPlan([string]$Python, [string]$RuntimePrefix) {
     $installer = Join-Path $Root "install.py"
     $arguments = @(
         "-u", $installer, "plan", "--mode", "auto", "--prefix", $RuntimePrefix,
-        "--with-ligand-environment"
+        "--gromacs-version", "latest", "--with-ligand-environment"
     )
     $oldPreference = $ErrorActionPreference
     $oldAsciiJson = $env:AUTOGMX_ASCII_JSON
@@ -413,12 +475,12 @@ try {
     if ($Wizard) {
         # MaintenanceWizardUsesBootstrap: the maintenance UI must remain
         # outside the private environment that it may be asked to delete.
-        $bootstrapResults = @(Get-AutoGMXBootstrapPython)
+        $bootstrapResults = @(Get-AutoGMXBootstrapPython $RuntimePrefix)
         $Python = [string]($bootstrapResults | Select-Object -Last 1)
     } else {
         $Python = Get-AutoGMXInstalledPython $RuntimePrefix
         if (-not $Python) {
-            $bootstrapResults = @(Get-AutoGMXBootstrapPython)
+            $bootstrapResults = @(Get-AutoGMXBootstrapPython $RuntimePrefix)
             $Python = [string]($bootstrapResults | Select-Object -Last 1)
         }
     }
@@ -430,6 +492,7 @@ try {
         throw "The selected private bootstrap Python path is invalid: $Python"
     }
     $env:AUTOGMX_BOOTSTRAP_PYTHON = $Python
+    Add-AutoGMXPythonDllPath $Python
     Write-Host "Using private bootstrap Python: $Python" -ForegroundColor DarkGray
 
     if ($Wizard) {
@@ -472,7 +535,7 @@ try {
         }
         $installArgs = @(
             "install", "--mode", "auto", "--prefix", $RuntimePrefix, "--yes",
-            "--allow-admin", "--configure-path", "--with-ligand-environment"
+            "--allow-admin", "--configure-path", "--gromacs-version", "latest", "--with-ligand-environment"
         )
         if ($ForceRepair) { $installArgs += "--force-ligand-environment" }
         $exitCode = Invoke-AutoGMXInstaller $Python $installArgs
@@ -534,6 +597,7 @@ try {
         throw "The AutoGMX scientific Python environment is still not runnable after repair. Review runtime\install\install-progress.json and installation-report.html."
     }
     $Python = $InstalledPython
+    Add-AutoGMXPythonDllPath $Python
 
     if ($InstallOnly) {
         Write-Host "AutoGMX and all required environments are installed and verified." -ForegroundColor Green
