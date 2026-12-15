@@ -286,6 +286,7 @@ def test_scientific_tool_argv_is_identical_to_each_output_provenance_argv(
     assert modern_hbond[modern_hbond.index("-cutoff") + 1] == "0.35"
     assert modern_hbond[modern_hbond.index("-hbr") + 1] == "0.35"
     assert modern_hbond[modern_hbond.index("-hba") + 1] == "30"
-    assert modern_hbond[modern_hbond.index("-de") + 1] == "N O"
-    assert modern_hbond[modern_hbond.index("-ae") + 1] == "N O"
+    for flag in ("-de", "-ae"):
+        start = modern_hbond.index(flag) + 1
+        assert list(modern_hbond[start:start + 2]) == ["N", "O"]
     assert "-nom" in modern_hbond

@@ -3,10 +3,11 @@
 import json
 
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
+    QDialog, QDialogButtonBox, QHeaderView, QHBoxLayout, QLabel, QLineEdit,
     QInputDialog, QPushButton, QTableWidget, QVBoxLayout,
 )
 
+from .safe_inputs import WheelSafeComboBox
 from workflow.errors import ValidationError
 from workflow.research_plumed import GROUP_CV_TYPES, METAD_CV_TYPES, validate_metad_cvs
 from workflow.research_target_state import validate_target_conditions
@@ -84,7 +85,7 @@ class ResearchCvEditor(QDialog):
         if row >= self.maximum:
             return
         self.table.insertRow(row)
-        kinds = QComboBox()
+        kinds = WheelSafeComboBox()
         if self.target:
             kinds.addItem("TMD 参考 RMSD", "rmsd")
         for key, label in _TITLES.items():

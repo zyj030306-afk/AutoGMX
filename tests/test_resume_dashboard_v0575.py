@@ -96,6 +96,8 @@ def test_runtime_dashboard_formats_cpu_memory_gpu_and_vram(tmp_path, monkeypatch
     )
 
     page._update_resource_usage()
+    page._resource_future.result(timeout=5)
+    page._update_resource_usage()
 
     label = page.resource_usage_label.text()
     assert "CPU 68%" in label
@@ -489,4 +491,28 @@ def test_failed_resume_process_start_restores_gui_and_close_guard(tmp_path, monk
     assert not window.resume_stop_button.isEnabled()
     assert messages
     window.deleteLater()
+    app.processEvents()
+
+
+def test_telemetry_is_single_flight_and_discards_previous_run(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    app = _app()
+    page = gui.ProjectPage()
+    page.active_config = _config(tmp_path)
+    previous, current = Future(), Future()
+    submit = Mock(side_effect=[previous, current])
+    monkeypatch.setattr(gui._RESOURCE_POOL, "submit", submit)
+    page._update_resource_usage()
+    page._update_resource_usage()
+    assert submit.call_count == 1
+    page.started_at += 1
+    previous.set_result(ResourceSnapshot(73, None, None, None, None, None, None, None))
+    page._update_resource_usage()
+    assert submit.call_count == 2 and "73%" not in page.resource_usage_label.text()
+    current.set_result(ResourceSnapshot(51, None, None, None, None, None, None, None))
+    page._update_resource_usage()
+    assert "51%" in page.resource_usage_label.text()
+    page.deleteLater()
     app.processEvents()

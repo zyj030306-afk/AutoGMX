@@ -8,9 +8,10 @@ import math
 import re
 import shutil
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -352,7 +353,6 @@ class DockingPage(QWidget):
                       widget.currentIndexChanged if isinstance(widget, WheelSafeComboBox) else widget.valueChanged)
             signal.connect(self._refresh_readiness)
         self.workspaces.currentChanged.connect(self._refresh_readiness)
-        self._refresh_readiness()
 
     def _update_engine(self) -> None:
         key = self.engine.currentData()
@@ -640,10 +640,14 @@ class DockingPage(QWidget):
     def _show_box(self, box: DockingBox) -> None:
         if any(not field.minimum() <= value <= field.maximum() for field, value in zip(self.size, box.size)):
             raise ValueError("对接盒边长超出可编辑范围（0.001–1000 Å）。")
-        for field, value in zip(self.center, box.center):
-            field.setText(f"{value:.9g}")
-        for field, value in zip(self.size, box.size):
-            field.setValue(value)
+        with ExitStack() as signals:
+            for field in (*self.center, *self.size):
+                signals.enter_context(QSignalBlocker(field))
+            for field, value in zip(self.center, box.center):
+                field.setText(f"{value:.9g}")
+            for field, value in zip(self.size, box.size):
+                field.setValue(value)
+        self._refresh_readiness()
         self.status.setText("对接盒已填入。可继续修改中心及边长。")
 
     def _fit_box(self, source: Path) -> None:

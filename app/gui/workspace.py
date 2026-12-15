@@ -3,8 +3,9 @@
 from enum import Enum
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QShortcut
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QGridLayout, QLabel, QPushButton, QScrollArea,
+    QButtonGroup, QDialog, QFrame, QGridLayout, QLabel, QLineEdit, QListWidget, QPushButton, QScrollArea,
     QHBoxLayout, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -135,11 +136,75 @@ class WorkspaceTabs(QTabWidget):
         if key in self._indices:
             self.setCurrentIndex(self._indices[key])
 
+    def available_views(self):
+        for key, index in self._indices.items():
+            if self.isTabEnabled(index) and self.isTabVisible(index):
+                yield key, self.tabText(index)
+
     def scroll_for(self, key: str) -> QScrollArea:
         return self.widget(self._indices[key])
 
     def current_key(self) -> str:
         return next((key for key, index in self._indices.items() if index == self.currentIndex()), "")
+
+
+class WorkspaceFinder(QDialog):
+    """Search visible destinations without executing workflow actions."""
+
+    def __init__(self, parent, destinations) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("查找功能")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.resize(500, 410)
+        layout = QVBoxLayout(self)
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("搜索功能，例如 NVT、对接盒、RMSD")
+        self.query.setClearButtonEnabled(True)
+        self.results = QListWidget()
+        self.results.setObjectName("WorkspaceMatches")
+        self.results.setAccessibleName("匹配的功能")
+        self.empty = QLabel("没有匹配的功能，请换个关键词。")
+        layout.addWidget(self.query)
+        layout.addWidget(self.empty)
+        layout.addWidget(self.results, 1)
+        hint = QLabel("↑ ↓ 选择    Enter 打开    Esc 关闭")
+        hint.setObjectName("Hint")
+        layout.addWidget(hint)
+        self._destinations = list(destinations)
+        self._matches = []
+        self.query.textChanged.connect(self._filter)
+        self.query.returnPressed.connect(self._choose)
+        self.results.itemActivated.connect(self._choose)
+        self.results.itemClicked.connect(self._choose)
+        for key, direction in (("Down", 1), ("Up", -1)):
+            shortcut = QShortcut(key, self.query)
+            shortcut.setContext(Qt.WidgetShortcut)
+            shortcut.activated.connect(lambda delta=direction: self._move(delta))
+        self._filter("")
+
+    def _filter(self, text: str) -> None:
+        terms = text.casefold().split()
+        self.results.clear()
+        self._matches.clear()
+        for title, keywords, navigate in self._destinations:
+            searchable = f"{title} {keywords}".casefold()
+            if all(term in searchable for term in terms):
+                self.results.addItem(title)
+                self._matches.append(navigate)
+        self.empty.setVisible(not self._matches)
+        if self._matches:
+            self.results.setCurrentRow(0)
+
+    def _move(self, delta: int) -> None:
+        if self._matches:
+            self.results.setCurrentRow((self.results.currentRow() + delta) % len(self._matches))
+
+    def _choose(self, *_args) -> None:
+        row = self.results.currentRow()
+        if row >= 0 and self.isVisible():
+            navigate = self._matches[row]
+            self.accept()
+            navigate()
 
 
 class WorkspaceNavigation(QFrame):

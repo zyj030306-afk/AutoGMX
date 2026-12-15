@@ -12,6 +12,7 @@ import stat
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timedelta
@@ -20,7 +21,7 @@ from types import MappingProxyType, SimpleNamespace
 from collections.abc import Mapping
 
 from PySide6.QtCore import QByteArray, QObject, QProcess, QSettings, QSignalBlocker, QThread, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtGui import QDesktopServices, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLayout, QLineEdit, QMainWindow, QMenu, QMessageBox,
@@ -33,7 +34,7 @@ from .safe_inputs import StructurePathEdit, WheelSafeComboBox, WheelSafeDoubleSp
 from .docking_page import DockingPage
 from .research_page import ResearchPage
 from .workspace import (
-    ActionGrid, PageHeader, StepState, WorkflowNavigation, WorkspaceNavigation, WorkspaceTabs, scrollable,
+    ActionGrid, PageHeader, StepState, WorkflowNavigation, WorkspaceFinder, WorkspaceNavigation, WorkspaceTabs, scrollable,
 )
 from .restart_support import (
     RESTART_FIELDS, OwnedWorkflowProcess, RestartWorker,
@@ -150,7 +151,7 @@ from workflow.progress import (
     collect_simulation_progress,
     estimate_remaining_from_throughput,
     format_live_progress_diagnostic, format_physical_time, format_wall_time,
-    reconcile_simulation_progress,
+    read_log_tail, reconcile_simulation_progress,
 )
 from installer.common import AnalysisEnvironmentCancelled
 from installer.install_progress import parse_progress_line
@@ -182,6 +183,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_PREFIX = Path(os.environ.get("AUTOGMX_RUNTIME_PREFIX", ROOT / "runtime")).expanduser().resolve()
 POLYMER_TYPES = {"protein", "nucleic acid"}
 LOG = logging.getLogger("autogmx.gui")
+_RESOURCE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autogmx-telemetry")
 
 
 def _analysis_request_json(value):
@@ -410,31 +412,34 @@ def project_output_has_blocking_content(
     return not is_legacy_box_preview_only_project(path)
 
 
+def _installation_record(filename: str) -> dict:
+    try:
+        data = json.loads((RUNTIME_PREFIX / "install" / filename).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _installed_gromacs_summary() -> str:
     """Compact, persistent runtime identity for the home page."""
-    config_path = RUNTIME_PREFIX / "install" / "installation.json"
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
+    config = _installation_record("installation.json")
+    if not config:
         return "GROMACS 环境：尚无可读取的安装记录。"
     version = str(config.get("gromacs_version") or "").strip()
     acceleration = str(config.get("gromacs_acceleration") or "unknown").upper()
     if not version:
-        report_path = RUNTIME_PREFIX / "install" / "installation-report.json"
-        try:
-            report = json.loads(report_path.read_text(encoding="utf-8"))
+        checks = _installation_record("installation-report.json").get("checks")
+        if isinstance(checks, list):
             version = next(
-                (str(item.get("detail")) for item in report.get("checks", [])
-                 if item.get("name") == "GROMACS version" and item.get("ok")),
-                "",
+                (str(item.get("detail") or "") for item in checks if isinstance(item, dict)
+                 and item.get("name") == "GROMACS version" and item.get("ok")), "",
             )
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
     command = str(config.get("gromacs_command") or "未记录")
     proxy = config.get("windows_gmx_proxy") or {}
     proxy_text = ""
-    if proxy:
-        path_applied = bool((proxy.get("user_path") or {}).get("applied"))
+    if isinstance(proxy, dict) and proxy:
+        user_path = proxy.get("user_path")
+        path_applied = isinstance(user_path, dict) and bool(user_path.get("applied"))
         proxy_text = (
             "；Windows PowerShell 命令：gmx（已配置，重新打开 PowerShell 生效）"
             if path_applied else f"；Windows 转接命令：{proxy.get('command') or '已生成但 PATH 未更新'}"
@@ -447,11 +452,7 @@ def _installed_gromacs_summary() -> str:
 
 def _installed_gromacs_has_cuda() -> bool:
     """Use the verified installation record to choose the GUI GPU default."""
-    config_path = RUNTIME_PREFIX / "install" / "installation.json"
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
+    config = _installation_record("installation.json")
     acceleration = str(config.get("gromacs_acceleration") or "").strip().lower()
     if acceleration == "cuda":
         return True
@@ -459,7 +460,7 @@ def _installed_gromacs_has_cuda() -> bool:
     if re.search(r"(?im)^\s*GPU support\s*:\s*CUDA\b", raw):
         return True
     selection = config.get("hardware_selection") or {}
-    return str(selection.get("selected") or "").strip().lower() == "cuda"
+    return isinstance(selection, dict) and str(selection.get("selected") or "").strip().lower() == "cuda"
 
 
 def _tune_console(widget) -> None:
@@ -702,6 +703,8 @@ class ProjectPage(QWidget):
         self._live_eta_tracker = LiveEtaTracker()
         self._last_progress_snapshot: SimulationProgress | None = None
         self._diagnosed_causes: set[str] = set()
+        self._resource_future = None
+        self._resource_request = None
         self._last_resource_snapshot = None
         self._last_resource_sample_at = 0.0
         self._workflow_stop_requested = False
@@ -1305,6 +1308,7 @@ class ProjectPage(QWidget):
         )
         self.rmsd_reference_mode.setCurrentIndex(0)
         self.replicas.valueChanged.connect(self._replica_analysis_controls_changed)
+        self.replicas.valueChanged.connect(self._update_duration_summary)
         self._replica_analysis_controls_changed(self.replicas.value())
         cuda_default = _installed_gromacs_has_cuda()
         self.gpu = QCheckBox("启用 GPU 加速")
@@ -4342,11 +4346,18 @@ class ProjectPage(QWidget):
         interval_steps = counts["trajectory_interval_ps"]
         frames = steps // interval_steps + 1
         duration_ps = time_to_ps(simulation["production_time_ns"], default_unit="ns")
+        replicas = simulation["replicas"]
+        total = (
+            f"\n{replicas} 个独立重复合计采样 {format_physical_time(duration_ps * replicas)}，约 {frames * replicas:,} 帧。"
+            if replicas > 1 else ""
+        )
+        if interval_steps > steps:
+            total += "\n轨迹间隔超过生产时长，可能只有初始帧。可使用建议间隔。"
         self.duration_summary.setText(
-            f"生产 {format_physical_time(duration_ps)} · {timestep:g} fs · {steps:,} 步\n"
+            f"每个重复生产 {format_physical_time(duration_ps)} · {timestep:g} fs · {steps:,} 步\n"
             f"XTC 每 {interval_steps:,} 步输出，每个重复约 {frames:,} 帧；"
             f"能量和日志每 {counts['energy_interval_ps']:,} 步输出。\n"
-            f"NVT {counts['nvt_time_ps']:,} 步 · NPT {counts['npt_time_ps']:,} 步（初始计划）"
+            f"NVT {counts['nvt_time_ps']:,} 步 · NPT {counts['npt_time_ps']:,} 步（初始计划）{total}"
         )
 
     def _duration_edited(self, _value=None) -> None:
@@ -5644,16 +5655,22 @@ class ProjectPage(QWidget):
             try:
                 pending_config = load_config(self.config_path) if self.config_path else {}
             except Exception as exc:
+                self._restore_project_actions()
                 self.stage_label.setText(f"无法确认任务依赖：{exc}")
                 return
             if not self.can_start_project_task(run_mode, pending_config):
+                self._restore_project_actions()
                 self.stage_label.setText("PROJECT_EXECUTION_WAITING_FOR_RUNTIME：配置可保存，请先完成环境预检。")
                 return
             try:
                 requested_path = Path(args[args.index("--config") + 1]).resolve()
+                saved_path = Path(self.config_path).resolve() if self.config_path else None
             except (ValueError, IndexError, OSError):
+                self._restore_project_actions()
+                self.stage_label.setText("无法启动任务，请检查项目配置文件路径。")
                 return
-            if self.config_path is None or requested_path != Path(self.config_path).resolve():
+            if requested_path != saved_path:
+                self._restore_project_actions()
                 self.stage_label.setText("启动请求与当前已保存项目不一致。")
                 return
         if self.project_root is not None and not self._ensure_restart_recovered(self.project_root):
@@ -6452,14 +6469,34 @@ class ProjectPage(QWidget):
         if not self.active_config:
             return
         now = time.monotonic()
-        if self._last_resource_snapshot is None or now - self._last_resource_sample_at >= 3.0:
-            hardware = self.active_config.get("hardware", {})
-            self._last_resource_snapshot = collect_resource_snapshot(
-                hardware.get("gpu_id", 0),
-            )
-            self._last_resource_sample_at = now
-        snapshot = self._last_resource_snapshot
         hardware = self.active_config.get("hardware", {})
+        gpu_id = hardware.get("gpu_id", 0)
+        request = (self.project_root, self.started_at, gpu_id)
+        # Only the GUI thread renders samples. Never queue additional device
+        # queries while the previous one is waiting on a driver.
+        if self._resource_future is not None and self._resource_future.done():
+            try:
+                sample = self._resource_future.result()
+                if request == self._resource_request:
+                    self._last_resource_snapshot = sample
+            except Exception:
+                LOG.warning("Resource telemetry failed", exc_info=True)
+                self._last_resource_snapshot = None
+            self._resource_future = None
+        if self._resource_request != request:
+            self._last_resource_snapshot = None
+        if self._resource_future is None and (
+            self._resource_request != request or now - self._last_resource_sample_at >= 3.0
+        ):
+            self._resource_request = request
+            self._last_resource_sample_at = now
+            self._resource_future = _RESOURCE_POOL.submit(collect_resource_snapshot, gpu_id)
+        snapshot = self._last_resource_snapshot
+        if snapshot is None:
+            self.resource_usage_label.setText(
+                "实时资源：正在读取 CPU、内存和 GPU…" if self._resource_future else "实时资源：暂时无法读取"
+            )
+            return
         cpu_target = hardware.get("cpu_target_percent")
         cpu_actual = (
             f"{snapshot.cpu_percent:.0f}%" if snapshot.cpu_percent is not None else "不可用"
@@ -6827,9 +6864,9 @@ class ProjectPage(QWidget):
             replica = f"，重复 {snapshot.replica}/{snapshot.replicas}" if snapshot.replicas > 1 else ""
             if snapshot.gpu_requested:
                 gpu_text = (
-                    "CUDA GPU offload 已由 mdrun 日志确认" if snapshot.gpu_confirmed is True else
-                    "CUDA GPU offload 未成功确认" if snapshot.gpu_confirmed is False else
-                    "已请求 CUDA GPU，等待 mdrun 日志确认"
+                    "GPU 加速已由 mdrun 日志确认" if snapshot.gpu_confirmed is True else
+                    "mdrun 日志显示 GPU 未启用" if snapshot.gpu_confirmed is False else
+                    "已请求 GPU，等待 mdrun 日志确认"
                 )
                 if snapshot.gpu_summary:
                     gpu_text += f"（{snapshot.gpu_summary}）"
@@ -10515,8 +10552,9 @@ class AnalysisPage(QWidget):
         )
         if selected_directory is not None:
             return selected_directory / "analysis_standalone"
-        if self._inputs is not None and self._inputs.topology is not None:
-            return Path(self._inputs.topology).resolve().parent / "analysis_standalone"
+        topology = getattr(self._inputs, "topology", None)
+        if topology is not None:
+            return Path(topology).resolve().parent / "analysis_standalone"
         if self._paths:
             return Path(self._paths[0]).resolve().parent / "analysis_standalone"
         raise ValueError("请先选择包含 TPR 和轨迹的输入文件或项目目录。")
@@ -10592,7 +10630,10 @@ class AnalysisPage(QWidget):
                 output = str(self._resolved_analysis_output_dir())
             except (OSError, ValueError):
                 output = ""
-        checks.append((usable_output_parent(output), "请选择可写的分析输出目录。"))
+        if self._dataset_discovery is not None and not output:
+            checks.append((False, "请选择批量分析的总输出目录。"))
+        else:
+            checks.append((usable_output_parent(output), "请选择可写的分析输出目录。"))
         return TaskReadiness.evaluate(*checks)
 
     def _queue_analysis_start_refresh(self, *_):
@@ -10615,9 +10656,11 @@ class AnalysisPage(QWidget):
         self.run_button.setToolTip(note)
         source = self._inputs
         selected = self.dataset_panel.checked_dataset_ids()
+        topology = getattr(source, "topology", None)
+        trajectory = getattr(source, "trajectory", None) or getattr(source, "coordinates", None)
         have_inputs = bool(selected if self._dataset_discovery is not None else (
             source is not None and source.runnable()[0]
-            and file_stamp(source.topology) and file_stamp(source.trajectory or source.coordinates)
+            and topology and file_stamp(topology) and trajectory and file_stamp(trajectory)
         ))
         self.analysis_steps.set_step_state("inputs", StepState.IN_PROGRESS if self._input_read_pending()
                                            else StepState.COMPLETED if have_inputs else StepState.BLOCKED, "数据导入")
@@ -11530,7 +11573,7 @@ class AnalysisPage(QWidget):
         ]
         if command_log.is_file():
             try:
-                tail = command_log.read_text(encoding="utf-8", errors="replace")[-128_000:]
+                tail = read_log_tail(command_log, 128_000)
                 lines.extend(["", "最近的 GROMACS 命令记录：", tail])
             except OSError as exc:
                 lines.extend(["", f"无法读取命令日志：{exc}"])
@@ -16257,7 +16300,7 @@ class EnvironmentPage(QWidget):
         log_toggle.toggled.connect(lambda expanded: log_toggle.setText(
             "收起诊断日志" if expanded else "展开诊断日志"
         ))
-        self.log.textChanged.connect(lambda: log_toggle.setChecked(True) if self.log.toPlainText() else None)
+        self.log.textChanged.connect(lambda: log_toggle.setChecked(True) if not self.log.document().isEmpty() else None)
         operations_layout.addWidget(log_toggle, alignment=Qt.AlignLeft)
         operations_layout.addWidget(self.log, 1)
         self.environment_splitter = QSplitter(Qt.Vertical)
@@ -16792,6 +16835,13 @@ class MainWindow(QMainWindow):
         self.workspace_environment = QLabel()
         self.workspace_environment.setObjectName("WorkspaceContext")
         header_row.addWidget(self.workspace_environment)
+        self.find_workspace = QToolButton()
+        self.find_workspace.setText("查找功能")
+        self.find_workspace.setToolTip("查找功能 (Ctrl+K)")
+        self.find_shortcut = QShortcut("Ctrl+K", self)
+        self.find_shortcut.activated.connect(self._open_workspace_finder)
+        self.find_workspace.clicked.connect(self._open_workspace_finder)
+        header_row.addWidget(self.find_workspace)
         self.workspace_task_button = QToolButton()
         self.workspace_task_button.setText("返回运行任务")
         self.workspace_task_button.setPopupMode(QToolButton.InstantPopup)
@@ -16863,7 +16913,7 @@ class MainWindow(QMainWindow):
         environment_overview.setWordWrap(True)
         environment_layout = self.environment_page.layout()
         environment_layout.insertWidget(1, environment_overview)
-        gromacs_summary = _installed_gromacs_summary()
+        environment_overview.setTextFormat(Qt.PlainText)
         environment_layout.insertLayout(2, ActionGrid(
             action("分析环境与诊断", lambda: self._show_analysis_workspace("environment")),
             action("VMD 检测与设置", lambda: self._show_analysis_workspace("vmd")),
@@ -16964,7 +17014,7 @@ class MainWindow(QMainWindow):
                 f"配体工具链：{sum(row.get('status') == 'ok' for row in rows)}/{len(rows)} 项正常"
                 if rows else "配体工具链待检测"
             )
-            environment_overview.setText(f"{gromacs_summary}\n{env} · {tooling}\n{analysis.vmd_status.text()}")
+            environment_overview.setText(f"{self.runtime_status.text()}\n{env} · {tooling}\n{analysis.vmd_status.text()}")
 
         self._workspace_timer.timeout.connect(update_status)
         self._workspace_timer.start()
@@ -16974,6 +17024,60 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_navigation"):
             self._navigation.set_compact(event.size().width() < 1040)
+
+    def _open_workspace_finder(self) -> None:
+        finder = WorkspaceFinder(self, self._workspace_destinations())
+        finder.open()
+        finder.query.setFocus()
+
+    def _workspace_destinations(self):
+        for index in range(self.main_tabs.count()):
+            if self.main_tabs.isTabEnabled(index) and self.main_tabs.isTabVisible(index):
+                yield self.main_tabs.tabText(index), "", lambda i=index: self._activate_workspace(i)
+        page = self.project_page
+        yield "MD 模拟 · 运行进度与日志", "监控 停止 ETA", self._show_md_monitor
+        if page.can_edit_project():
+            basic = {
+                "结构": "PDB GRO 输入", "体系": "pH 盐浓度 力场 水模型 温度 压力",
+                "配体": "参数化 电荷 ITP", "生产": "时长 重复数 XTC 轨迹输出间隔 采样",
+            }
+            for name, button in page.md_section_buttons.items():
+                yield f"MD 模拟 · {name}", basic.get(name, ""), lambda b=button: self._locate_md_setting(b)
+            aliases = {
+                "stages": "NVT NPT 平衡 步长 能量间隔 能量最小化",
+                "resources": "CPU GPU CUDA 线程 内存 测速",
+                "heme": "P450 MCPB", "qm": "Gaussian 高斯", "buffer": "缓冲液",
+            }
+            for _, key, section in page._advanced_sections:
+                yield (f"MD 模拟 · {section.text()}", aliases.get(key, ""),
+                       lambda s=section: self._locate_md_setting(s, advanced=True))
+        for owner, views, keywords in (
+            (self.docking_page, self.docking_page.workspaces,
+             {"box": "Vina box 中心 边长", "search": "Vina 精度 构象数 评分函数"}),
+            (self.analysis_page, self.analysis_page.analysis_workspaces,
+             {"metrics": "RMSD RMSF SASA PCA 氢键", "vmd": "VMD 动画"}),
+            (self.research_page, self.research_page.workspaces,
+             {"configure": "增强采样 自由能 MetaD TMD REST2 MM/PBSA MM/GBSA"}),
+        ):
+            group = self.main_tabs.tabText(self.main_tabs.indexOf(owner))
+            for key, name in views.available_views():
+                yield (f"{group} · {name}", keywords.get(key, ""),
+                       lambda p=owner, tabs=views, k=key: self._locate_view(p, tabs, k))
+
+    def _locate_view(self, owner, views, key) -> None:
+        self.main_tabs.setCurrentWidget(owner)
+        views.open_workspace(key)
+
+    def _locate_md_setting(self, button, *, advanced=False) -> None:
+        page = self.project_page
+        if not page.can_edit_project():
+            self._show_md_monitor()
+            return
+        self._open_md_structure_route()
+        if advanced:
+            page._show_md_section(button, advanced=True, expand=True)
+        else:
+            button.click()
 
     def _open_md_structure_route(self):
         self.main_tabs.setCurrentWidget(self.project_page)
@@ -17163,14 +17267,17 @@ class MainWindow(QMainWindow):
         subtitle = QLabel("从分子结构、已有轨迹或检查点开始。")
         subtitle.setObjectName("Subtitle")
         subtitle.setWordWrap(True)
-        runtime_status = QLabel(_installed_gromacs_summary())
+        runtime_status = self.runtime_status = QLabel(_installed_gromacs_summary())
+        runtime_status.setTextFormat(Qt.PlainText)
         runtime_status.setWordWrap(True)
         runtime_status.setObjectName("Subtitle")
 
         install = QPushButton("打开安装向导")
-        install.clicked.connect(
-            lambda: InstallWizard(self, runtime_prefix=RUNTIME_PREFIX).exec()
-        )
+        def open_installer():
+            InstallWizard(self, runtime_prefix=RUNTIME_PREFIX).exec()
+            runtime_status.setText(_installed_gromacs_summary())
+
+        install.clicked.connect(open_installer)
 
         self.resume_button = QPushButton("继续已有项目…")
         self.resume_button.setToolTip(
@@ -17250,7 +17357,7 @@ class MainWindow(QMainWindow):
         log_toggle.toggled.connect(lambda expanded: log_toggle.setText(
             "收起扫描与安装日志" if expanded else "展开扫描与安装日志"
         ))
-        self.home_log.textChanged.connect(lambda: log_toggle.setChecked(True) if self.home_log.toPlainText() else None)
+        self.home_log.textChanged.connect(lambda: log_toggle.setChecked(True) if not self.home_log.document().isEmpty() else None)
         layout.addWidget(log_toggle, alignment=Qt.AlignLeft)
         layout.addWidget(self.home_log, 1)
         layout.addStretch(1)
@@ -17519,6 +17626,8 @@ class MainWindow(QMainWindow):
         gpu = (
             "GPU 加速已由 mdrun 日志确认"
             if snapshot.gpu_confirmed is True else
+            "mdrun 日志显示 GPU 未启用" if snapshot.gpu_confirmed is False else
+            "已完成，末次生产日志未确认 GPU 加速" if snapshot.gpu_requested and snapshot.simulation_complete else
             "已请求 GPU，等待 mdrun 日志确认"
             if snapshot.gpu_requested else "CPU 运行"
         )

@@ -39,12 +39,18 @@ def test_preflight_checks_child_before_writing_configuration(page, monkeypatch):
     assert page.stop_button.isEnabled()
 
 
-def test_blocked_start_restores_buttons_when_no_process_alive(page, monkeypatch):
+@pytest.mark.parametrize("config_arg", ["missing", "mismatch", "valid"])
+def test_blocked_start_restores_buttons_when_no_process_alive(page, monkeypatch, config_arg):
     monkeypatch.setattr(page, '_ensure_restart_recovered', lambda root: False)
     page.preflight_button.setEnabled(False)
-    page._start_workflow_process([], 'validate', 'start', 'start')
+    args = []
+    if config_arg != "missing":
+        path = page.config_path if config_arg == "valid" else page.config_path.with_name("other.yaml")
+        args = ["--config", str(path)]
+    page._start_workflow_process(args, 'validate', 'start', 'start')
     assert page.preflight_button.isEnabled()
     assert '启动' in page.stage_label.text()
+    assert not page.has_active_workflow()
 
 
 def test_safe_timeout_never_terminates_parent_automatically(page, monkeypatch):

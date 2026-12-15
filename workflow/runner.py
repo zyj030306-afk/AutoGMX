@@ -869,7 +869,9 @@ class CommandRunner:
         return self.bounded_fingerprint_registry.fingerprints(paths)
 
     @staticmethod
-    def _effective_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
+    def _effective_environment(
+        environment: Mapping[str, str] | None, command: Sequence[str] = (),
+    ) -> dict[str, str]:
         """Return the exact environment passed to the child process.
 
         Windows environment names are case-insensitive at the process-launch
@@ -877,6 +879,12 @@ class CommandRunner:
         POSIX retains its normal case-sensitive mapping semantics.
         """
         effective = {str(key): str(value) for key, value in os.environ.items()}
+        # Windows GROMACS builds may load OpenBLAS even for help and trjconv.
+        # Apply this before explicit overrides and checkpoint fingerprinting.
+        if os.name == "nt" and command and Path(command[0]).stem.lower() in {
+            "gmx", "gmx_mpi", "gmx_d", "gmx_mpi_d",
+        }:
+            effective.setdefault("OPENBLAS_NUM_THREADS", "1")
         if environment is None:
             return effective
         if os.name == "nt":
@@ -912,7 +920,7 @@ class CommandRunner:
         environment_identity: Mapping[str, object] | None = None,
     ) -> tuple[Path, dict[str, object]]:
         if effective_environment is None:
-            effective_environment = self._effective_environment(None)
+            effective_environment = self._effective_environment(None, argv)
         if environment_identity is None:
             environment_identity = self._environment_identity(effective_environment)
         identity: dict[str, object] = {
@@ -1142,7 +1150,7 @@ class CommandRunner:
         """Inspect resume evidence without acquiring a lease or writing markers."""
         required = [Path(path) for path in required_inputs]
         expected = [Path(path) for path in expected_outputs]
-        effective_environment = self._effective_environment(env)
+        effective_environment = self._effective_environment(env, command)
         environment_identity = self._environment_identity(effective_environment)
         if any(not path.is_file() for path in required):
             return CheckpointInspection(
@@ -1170,7 +1178,7 @@ class CommandRunner:
             return False
         required = [Path(path) for path in required_inputs]
         expected = [Path(path) for path in expected_outputs]
-        effective_environment = self._effective_environment(env)
+        effective_environment = self._effective_environment(env, command)
         environment_identity = self._environment_identity(effective_environment)
         if any(not path.is_file() for path in required):
             return False
@@ -1459,7 +1467,7 @@ class CommandRunner:
         display = self._display(argv)
         stamp = datetime.now(timezone.utc).isoformat()
         environment_overrides = self._audited_environment_overrides(env)
-        process_env = self._effective_environment(env)
+        process_env = self._effective_environment(env, argv)
         environment_identity = self._environment_identity(process_env)
         self.logger.info("RUN cwd=%s command=%s", cwd, display)
         self.raise_if_cancelled()

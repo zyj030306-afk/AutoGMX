@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
+
+from analysis.artifact_manifest import atomic_write_json
 
 
 class RecoveryReport:
@@ -46,14 +47,5 @@ class RecoveryReport:
             "updated_at_utc": events[-1]["timestamp_utc"],
             "events": events[-1000:],
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            with temporary.open("w", encoding="utf-8", newline="") as handle:
-                handle.write(json.dumps(payload, indent=2, ensure_ascii=False))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_write_json(self.path, payload)
         return self.path

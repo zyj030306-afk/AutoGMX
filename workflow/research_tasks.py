@@ -332,6 +332,23 @@ def sampling_attempt(parent: Path, identity: dict) -> Path:
     return attempt
 
 
+def _probe_command(command, binary: str, executable: str) -> None:
+    # Help probes do not perform numerical work. Some Windows builds load
+    # OpenBLAS at startup and otherwise allocate a thread pool per probe.
+    result = command(
+        [binary, executable, "-h"], allow_failure=True, timeout=30, echo_output=False,
+        env={"OPENBLAS_NUM_THREADS": "1"},
+    )
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip() or "无错误输出")[-600:]
+        raise WorkflowBlocked(
+            f"GROMACS {executable} 检测失败（退出码 {result.returncode}）：{detail}",
+            "请检查运行环境和 logs/commands.log 中的原始错误。",
+        )
+    if not re.search(rf"\bgmx(?:_[a-z0-9]+)*\s+{re.escape(executable)}\b", result.stdout + "\n" + result.stderr, re.I):
+        raise WorkflowBlocked(f"GROMACS 帮助信息未确认 {executable} 方法能力。", "请核对 GROMACS 版本和命令路径。")
+
+
 def run_plan(
     definition: WorkflowDefinition, selected: Collection[str], root: Path, *, gmx: str,
     emit: Callable[[str], None] = print,
@@ -543,6 +560,10 @@ def run_plan(
                 cwd = kwargs.pop("cwd", attempt)
                 echo = kwargs.pop("echo_output", True)
                 callback = (lambda _channel, line: emit(line.rstrip())) if echo else None
+                # Prevent each concurrent Windows GROMACS process from also
+                # provisioning a machine-wide BLAS pool. Respect explicit tuning.
+                if os.name == "nt" and str(args[0]) == binary and "OPENBLAS_NUM_THREADS" not in os.environ:
+                    kwargs["env"] = {"OPENBLAS_NUM_THREADS": "1", **(kwargs.get("env") or {})}
                 result = runner.run(args, cwd=cwd, on_output=callback, **kwargs)
                 if not result.output_complete:
                     raise ValidationError("后端输出未完整收集。")
@@ -552,11 +573,7 @@ def run_plan(
             command.emit = emit
             for executable in method.commands:
                 if executable not in probed:
-                    result = command([binary, executable, "-h"], allow_failure=True, timeout=30, echo_output=False)
-                    if result.returncode != 0 or not re.search(
-                        rf"\bgmx(?:_[a-z0-9]+)* {re.escape(executable)}\b", result.stdout + result.stderr, re.I,
-                    ):
-                        raise WorkflowBlocked(f"GROMACS 缺少 {executable} 方法能力。", "选择支持此方法的本机 GROMACS。")
+                    _probe_command(command, binary, executable)
                     probed[executable] = True
             emit(f"运行 {node.id} · {method.label}")
             files, metadata = router[node.kind](method.id, sources, node.params["parameters"], attempt, binary, command)

@@ -23,8 +23,10 @@ def test_solution_composition_has_one_selector_for_each_scientific_role() -> Non
         assert "NH4Cl" not in [page.salt_component.itemText(index) for index in range(page.salt_component.count())]
 
         labels = [label.text() for label in page.findChildren(QLabel)]
-        for text in ("水模型", "单原子体相盐", "体相盐浓度", "附加组分类型", "附加组分", "附加组分含量"):
+        for text in ("力场 / 水模型", "体相盐 / 浓度", "附加组分类型", "附加组分", "附加组分含量"):
             assert labels.count(text) == 1
+        for control in (page.water, page.salt_component, page.salt_amount):
+            assert page.findChildren(type(control)).count(control) == 1
     finally:
         page.deleteLater()
 

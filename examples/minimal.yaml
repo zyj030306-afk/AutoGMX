@@ -44,5 +44,6 @@ analysis:
   clustering: false
   pca: false
   free_energy_landscape: false
+  free_energy_basins: false
 free_energy:
   enabled: false

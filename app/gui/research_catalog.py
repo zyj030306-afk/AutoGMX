@@ -4,10 +4,11 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog,
+    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
+from .safe_inputs import WheelSafeComboBox
 from workflow.errors import WorkflowError
 from workflow.research_catalog import ConformationEntry, scan_conformations, verify_sampling_entry
 from workflow.research_tasks import read_conformation
@@ -56,7 +57,7 @@ class ResearchCatalogDialog(QDialog):
         filters = QHBoxLayout()
         self.query = QLineEdit()
         self.query.setPlaceholderText("搜索项目、任务、方法或路径")
-        self.filter_metric = QComboBox()
+        self.filter_metric = WheelSafeComboBox()
         for label, metric in (("全部", ""), ("时间（ps）", "time"), ("帧号", "frame"),
                               ("簇编号", "cluster"), ("状态编号", "state"), ("对接排名", "rank"),
                               ("FEL/FES 能量（kJ/mol）", "energy"), ("对接得分（kcal/mol）", "affinity"),

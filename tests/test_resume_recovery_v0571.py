@@ -64,6 +64,28 @@ def test_recovery_report_is_atomic_and_preserves_events(tmp_path: Path) -> None:
     assert not (tmp_path / "reports" / "resume_recovery.json.tmp").exists()
 
 
+def test_recovery_report_retries_brief_file_lock(tmp_path, monkeypatch):
+    from analysis import artifact_manifest
+
+    report = RecoveryReport(tmp_path)
+    report.record("prepare", "started", "first event")
+    replace = artifact_manifest.os.replace
+    attempts = []
+
+    def locked_once(source, target):
+        attempts.append(target)
+        if len(attempts) == 1:
+            raise PermissionError("brief file lock")
+        return replace(source, target)
+
+    monkeypatch.setattr(artifact_manifest.os, "replace", locked_once)
+    report.record("prepare", "continued", "second event")
+    events = json.loads(report.path.read_text(encoding="utf-8"))["events"]
+    assert [event["action"] for event in events] == ["started", "continued"]
+    assert len(attempts) == 2
+    assert not list(report.path.parent.glob("*.tmp"))
+
+
 def test_existing_converted_input_is_adopted_only_after_identical_regeneration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

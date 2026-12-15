@@ -212,6 +212,19 @@ _PREPARATION_COMMANDS = (
 _WORKFLOW_TIMESTAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})")
 
 
+def read_log_tail(path: Path, characters: int) -> str:
+    """Return the last characters with universal newlines and bounded memory."""
+    if characters <= 0:
+        return ""
+    # A UTF-8 code point needs at most four bytes, including for split reads.
+    limit = 4 * characters
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - limit))
+        text = stream.read(limit).decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")[-characters:]
+
+
 def _read_bounded_text(path: Path, limit: int, *, tail: bool = False) -> str | None:
     """Read a bounded UTF-8 fragment, tolerating a transient Windows file lock."""
     path = Path(path)
@@ -436,8 +449,10 @@ def collect_historical_throughput(project_root: Path) -> float | None:
 def parse_gpu_offload_text(text: str) -> bool | None:
     """Return whether an mdrun log confirms GPU task assignment."""
     value = str(text or "")
+    if re.search(r"\b0\s+GPUs? selected for this run\b", value, re.I):
+        return False
     if re.search(
-        r"(?:\d+\s+GPU(?:s)? selected for this run|Mapping of GPU IDs|"
+        r"(?:\b[1-9]\d*\s+GPU(?:s)? selected for this run|Mapping of GPU IDs|"
         r"GPU tasks on host|nonbonded interactions[^\n]*on the GPU)",
         value, re.I,
     ):
@@ -524,7 +539,7 @@ def _mdrun_tail_state(text: str) -> tuple[MdrunPoint | None, bool]:
 def read_mdrun_progress(
     path: Path,
     *,
-    tail_bytes: int = 2 * 1024 * 1024,
+    tail_bytes: int = 64 * 1024,
     max_tail_bytes: int = 8 * 1024 * 1024,
     retry_delays: Sequence[float] = (0.0, 0.02, 0.05),
 ) -> MdrunProgressRead:
@@ -547,9 +562,9 @@ def read_mdrun_progress(
                 payload = handle.read(window)
 
                 while True:
-                    point, partial = _mdrun_tail_state(
-                        payload.decode("utf-8", errors="replace"),
-                    )
+                    # A fragment at the left boundary can look like a valid Step header.
+                    fragment = payload.partition(b"\n")[2] if start else payload
+                    point, partial = _mdrun_tail_state(fragment.decode("utf-8", errors="replace"))
                     if point is not None:
                         status: LogReadStatus = (
                             "no_complete_record" if partial else "ok"
@@ -587,7 +602,7 @@ def read_mdrun_progress(
 
 
 def parse_mdrun_progress(
-    path: Path, *, tail_bytes: int = 2 * 1024 * 1024,
+    path: Path, *, tail_bytes: int = 64 * 1024,
 ) -> MdrunPoint | None:
     """Compatibility wrapper returning only the latest trustworthy point."""
     return read_mdrun_progress(path, tail_bytes=tail_bytes).point
@@ -823,19 +838,26 @@ def collect_simulation_progress(project_root: Path, config: Mapping[str, Any]) -
     active = next((segment for segment in incomplete if segment["log_exists"]), incomplete[0] if incomplete else None)
     has_log = any(segment["log_exists"] for segment in segments)
     gpu_requested = bool(config.get("hardware", {}).get("use_gpu", False))
+    # Read the same header once for both indicators. After MD, cite the last
+    # production log instead of inferring offload from the requested settings.
+    gpu_confirmed = gpu_summary = None
+    if gpu_requested:
+        log = (active or segments[-1])["log"]
+        header = _read_bounded_text(log, 512 * 1024)
+        if header:
+            gpu_confirmed = parse_gpu_offload_text(header)
+            gpu_summary = parse_gpu_task_summary_text(header)
     if active is None:
         return SimulationProgress(
             "analysis", None, "轨迹分析与报告", replicas, replicas, 0, 0, 0.0, 0.0,
             aggregate_total_ps, aggregate_total_ps, 100.0, has_log, True,
-            gpu_requested, True if gpu_requested and has_log else None, None,
+            gpu_requested, gpu_confirmed, gpu_summary,
         )
     stage_ps = (
         0.0 if active["stage"].startswith("em")
         else min(active["step"] * dt_ps, active["total_ps"])
     )
     phase = "simulation" if has_log else "preparing"
-    gpu_confirmed = parse_gpu_offload(active["log"]) if gpu_requested else None
-    gpu_summary = parse_gpu_task_summary(active["log"]) if gpu_requested else None
     return SimulationProgress(
         phase, active["stage"], active["label"], active["replica"], replicas,
         active["step"], active["total_steps"], stage_ps, active["total_ps"],

@@ -296,8 +296,11 @@ def build_bound_report_evidence(*, standard: Mapping, outcomes: Sequence[Mapping
             )
             continue
         try:
-            copied_source = _json_safe({key: source.get(key) for key in _SOURCE_FIELDS
-                                        if key in source})
+            fields = {key: source[key] for key in _SOURCE_FIELDS if key in source}
+            for key in ("trajectory_path", "derived_source"):
+                if isinstance(fields.get(key), Path):
+                    fields[key] = str(fields[key])
+            copied_source = _json_safe(fields)
             copied_capability = _json_safe(capability) if capability is not None else None
         except ValueError:
             result[oid] = _unavailable(

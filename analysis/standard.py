@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import math
@@ -126,10 +127,20 @@ def _run_optional(
     if not isinstance(command, ResolvedAnalysisCommand):
         raise TypeError("_run_optional requires a pre-resolved command")
     resolved = command
-    result = runner.run(
-        resolved.argv, cwd=cwd, stdin=stdin, required_inputs=inputs,
-        expected_outputs=outputs, allow_failure=True, env=env,
-    )
+    # Some Windows builds of mdmat sporadically crash at group selection.
+    # Retry once only before any output exists, with identical scientific inputs.
+    access_violation = (0xC0000005, -1073741819)
+    for attempt in range(2):
+        result = runner.run(
+            resolved.argv, cwd=cwd, stdin=stdin, required_inputs=inputs,
+            expected_outputs=outputs, allow_failure=True, env=env,
+        )
+        if result.returncode not in access_violation:
+            break
+        if attempt or resolved.subcommand != "mdmat" or not outputs or any(p.exists() for p in outputs):
+            break
+        runner.raise_if_cancelled()
+        logging.getLogger(__name__).warning("mdmat exited with 0xC0000005 before writing output, retrying once")
     if diagnostics is not None:
         diagnostics["stdout"] = str(getattr(result, "stdout", "") or "")
         diagnostics["stderr"] = str(getattr(result, "stderr", "") or "")
@@ -139,6 +150,8 @@ def _run_optional(
         diagnostics["resolved_command"] = json.dumps(
             resolved.to_dict(), ensure_ascii=False, sort_keys=True,
         )
+    if result.returncode in access_violation:
+        return False, f"{resolved.subcommand} exited with Windows access violation 0xC0000005"
     if result.returncode != 0:
         return False, (result.stdout + "\n" + result.stderr)[-1000:].strip()
     absent = [str(path) for path in outputs if not path.is_file() or path.stat().st_size == 0]

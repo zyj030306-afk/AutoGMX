@@ -163,6 +163,8 @@ def test_single_replica_publishes_real_trusted_report_and_numerical_results(tmp_
         '@    xaxis  label "Time (ps)"\n0 0.10\n10 0.20\n20 0.25\n')
     reused = pipeline.analyze_project(tmp_path, config, runner, "gmx", store)
     assert reused["trust_snapshot"] == result["trust_snapshot"]
+    progress = json.loads((root / "ensemble_progress.json").read_text())
+    assert progress["status"] == "complete" and progress["replicas_completed"] == 1
 
 
 @pytest.mark.parametrize("validated_preprocess", [True, False])
@@ -297,11 +299,19 @@ def test_backend_fingerprint_is_probed_before_resume_and_changes_force_reanalysi
     first = pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
     assert events[:2] == ["probe", "resume"]
 
+    root = tmp_path / "analysis"
+    original_outputs = {Path(p): Path(p).read_bytes() for p in first["standard"]["produced"]}
     events.clear()
     backend_version[0] = "2026.3"
     second = pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
     assert events[:2] == ["probe", "resume"]
     assert second["trust_snapshot"]["execution_id"] != first["trust_snapshot"]["execution_id"]
+    assert original_outputs and original_outputs.keys().isdisjoint(map(Path, second["standard"]["produced"]))
+    assert all(p.read_bytes() == data for p, data in original_outputs.items())
+    assert pipeline._replica_scalar_metrics(second, root) == pipeline._replica_scalar_metrics(first, root)
+    assert load_snapshot_or_legacy(root).status.value == "SUCCESS"
+    reused = pipeline.analyze_project(tmp_path, config, _TrustRunner(), "gmx", store)
+    assert reused["trust_snapshot"] == second["trust_snapshot"]
 
 
 def test_relocated_schema2_project_rejects_adoption_and_preserves_identity(

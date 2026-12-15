@@ -204,7 +204,7 @@ def resolve_sasa_assembly_policy(
     request = str(requested or "auto").strip().casefold()
     system = str(system_type or "protein-ligand").strip().casefold()
     supported_systems = {
-        "protein", "protein-ligand", "protein-protein", "dna", "rna",
+        "protein", "protein-only", "protein-ligand", "protein-protein", "dna", "rna",
         "enzyme-substrate", "metalloenzyme",
     }
     if request != "auto" and request not in SASA_ASSEMBLY_POLICIES:

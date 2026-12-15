@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from workflow.checkpoint import output_fingerprints
 from workflow.box_preview import BoxPreviewState, matrix_volume_nm3
 from workflow.components import AMINO_ACIDS, IONS, NUCLEIC_ACIDS, WATERS
+from workflow.progress import read_log_tail
 from workflow.runner import CommandRunner
 from workflow.system_builder import parse_gro, read_index_atom_groups
 
@@ -788,7 +789,7 @@ def launch_vmd_box_preview(
         returncode = poll()
         if returncode not in (None, 0):
             try:
-                tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                tail = read_log_tail(log_path, 2000)
             except OSError:
                 tail = ""
             raise VmdIntegrationError(
@@ -1829,7 +1830,7 @@ def launch_vmd_script(
         returncode = poll()
         if returncode not in (None, 0):
             try:
-                tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                tail = read_log_tail(log_path, 2000)
             except OSError:
                 tail = ""
             raise VmdIntegrationError(

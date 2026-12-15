@@ -147,39 +147,43 @@ def _structure_file(path: Path, suffixes: tuple[str, ...], label: str) -> Path:
     return source.absolute()
 
 
-def _require_single_structure(path: Path) -> None:
+def _check_structure(path: Path, *, ligand: bool, prepared: bool) -> None:
     suffix = path.suffix.lower()
     delimiter = {".sdf": "$$$$", ".mol2": "@<TRIPOS>MOLECULE"}.get(suffix)
+    has_atoms = torsion_tree = has_torsdof = False
     with path.open(encoding="utf-8", errors="replace") as handle:
         count = 0
         for line in handle:
+            if prepared:
+                has_atoms |= line.startswith(("ATOM  ", "HETATM"))
+                torsion_tree |= line.startswith("ROOT")
+                has_torsdof |= line.startswith("TORSDOF ")
             starts_structure = line.strip() == delimiter if delimiter else line.startswith("MODEL ")
             if starts_structure:
                 count += 1
                 if count > 1:
                     raise ValueError(f"一次只能对接一个结构。请先拆分文件：{path.name}")
+    if not prepared:
+        return
+    if not has_atoms:
+        raise ValueError(f"{path.name} 没有原子坐标。")
+    if ligand and (not torsion_tree or not has_torsdof):
+        raise ValueError("配体 PDBQT 缺少 Vina 所需的扭转树。")
+    if not ligand and torsion_tree:
+        raise ValueError("受体 PDBQT 含扭转树。请提供刚性受体。")
 
 
 def validate_prepared_input(path: Path, *, ligand: bool) -> None:
     if not path.is_file():
         raise ValueError(f"程序没有生成 {path.name}。")
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    if not any(line.startswith(("ATOM  ", "HETATM")) for line in lines):
-        raise ValueError(f"{path.name} 没有原子坐标。")
-    torsion_tree = any(line.startswith("ROOT") for line in lines)
-    if ligand and (not torsion_tree or not any(line.startswith("TORSDOF ") for line in lines)):
-        raise ValueError("配体 PDBQT 缺少 Vina 所需的扭转树。")
-    if not ligand and torsion_tree:
-        raise ValueError("受体 PDBQT 含扭转树。请提供刚性受体。")
+    _check_structure(path, ligand=ligand, prepared=True)
 
 
 def validate_vina_inputs(receptor: Path, ligand: Path) -> tuple[Path, Path]:
     receptor = _structure_file(receptor, RECEPTOR_SUFFIXES, "受体")
     ligand = _structure_file(ligand, LIGAND_SUFFIXES, "配体")
     for structure, is_ligand in ((receptor, False), (ligand, True)):
-        _require_single_structure(structure)
-        if structure.suffix.lower() == ".pdbqt":
-            validate_prepared_input(structure, ligand=is_ligand)
+        _check_structure(structure, ligand=is_ligand, prepared=structure.suffix.lower() == ".pdbqt")
     return receptor, ligand
 
 

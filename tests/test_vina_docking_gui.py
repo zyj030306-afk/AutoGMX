@@ -162,3 +162,14 @@ def test_gui_publishes_only_real_pose_blocks(
     assert (directory / "vina.log").is_file()
     assert (directory / "scores.csv").exists() == bool(count)
     assert (directory / "best_pose.pdbqt").exists() == bool(count)
+
+
+def test_box_import_checks_the_final_geometry_once(keep_qapplication_alive, monkeypatch):
+    page = docking_page.DockingPage()
+    checks = []
+    original = page._readiness
+    monkeypatch.setattr(page, "_readiness", lambda: checks.append(page._vina_geometry()) or original())
+    box = docking.DockingBox((1.0, 2.0, 3.0), (12.0, 14.0, 16.0))
+    page._show_box(box)
+    assert checks == [box]
+    page.deleteLater()

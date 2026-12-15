@@ -218,6 +218,9 @@ def test_half_box_mapping_tie_fails_closed(tmp_path: Path) -> None:
 
 def test_sasa_policy_supports_bound_complexes_and_blocks_ambiguous_systems() -> None:
     assert resolve_sasa_assembly_policy(
+        system_type="protein-only", component_count=1,
+    )["policy"] == "single_bound_complex"
+    assert resolve_sasa_assembly_policy(
         system_type="protein-ligand", component_count=2,
     )["policy"] == "single_bound_complex"
     assert resolve_sasa_assembly_policy(
@@ -225,6 +228,7 @@ def test_sasa_policy_supports_bound_complexes_and_blocks_ambiguous_systems() -> 
     )["policy"] == "multi_component_bound_complex"
     for system_type, requested in (
         ("membrane-protein", None), ("protein-ligand", "independent_solutes"),
+        ("protein-only", "independent_solutes"),
     ):
         result = resolve_sasa_assembly_policy(
             system_type=system_type, component_count=2, requested=requested,

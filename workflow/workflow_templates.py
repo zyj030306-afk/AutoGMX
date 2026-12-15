@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -38,6 +39,12 @@ def available_workflow_templates() -> list[dict[str, Any]]:
     return result
 
 
+@lru_cache(maxsize=len(TEMPLATE_FILES))
+def _parse_template(source: str) -> dict[str, Any]:
+    # Key by contents so edits are visible even with coarse filesystem timestamps.
+    return yaml.safe_load(source)
+
+
 def load_workflow_template(template_id: str) -> dict[str, Any]:
     key = str(template_id or "").strip().lower()
     if key not in TEMPLATE_FILES:
@@ -46,7 +53,7 @@ def load_workflow_template(template_id: str) -> dict[str, Any]:
         )
     path = _config_directory() / TEMPLATE_FILES[key]
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = _parse_template(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise WorkflowTemplateError(f"Cannot read workflow template {path}: {exc}") from exc
     if not isinstance(raw, dict) or int(raw.get("schema_version", 0)) != 1:
@@ -56,7 +63,7 @@ def load_workflow_template(template_id: str) -> dict[str, Any]:
     for required in ("title", "defaults", "protocol", "evidence"):
         if required not in raw:
             raise WorkflowTemplateError(f"Workflow template {key} is missing {required}")
-    return raw
+    return copy.deepcopy(raw)
 
 
 def _merge(target: dict[str, Any], source: Mapping[str, Any]) -> None:

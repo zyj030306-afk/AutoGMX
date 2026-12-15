@@ -105,3 +105,60 @@ def test_active_md_can_be_located_from_another_page(window, monkeypatch):
         active_entries[0].trigger()
         assert window.main_tabs.currentWidget() is project
         assert project.workflow_tabs.currentIndex() == 1
+
+
+def test_find_function_navigates_without_changing_parameters(window, keep_qapplication_alive):
+    from PySide6.QtTest import QTest
+
+    project = window.project_page
+    project.nvt_time.setValue(222)
+    window.activateWindow()
+    assert QTest.qWaitForWindowActive(window, 2000)
+    QTest.keyClick(window, Qt.Key_K, Qt.ControlModifier)
+    keep_qapplication_alive.processEvents()
+    finder = keep_qapplication_alive.activeModalWidget()
+    assert finder and finder.isVisible()
+    finder.query.setText("zz_nonexistent")
+    assert finder.empty.isVisible() and finder.results.count() == 0
+    finder.query.setText("MD nvt")
+    assert finder.results.count() == 1
+    QTest.keyClick(finder.query, Qt.Key_Return)
+    keep_qapplication_alive.processEvents()
+    assert window.main_tabs.currentWidget() is project
+    assert project.nvt_time.value() == 222 and project.nvt_time.isVisible()
+    assert project.workflow_tabs.currentIndex() == 0
+    window.find_workspace.click()
+    keep_qapplication_alive.processEvents()
+    finder = keep_qapplication_alive.activeModalWidget()
+    finder.query.setText("RMSD")
+    QTest.keyClick(finder.query, Qt.Key_Return)
+    assert window.main_tabs.currentWidget() is window.analysis_page
+    assert window.analysis_page.analysis_workspaces.current_key() == "metrics"
+
+
+def test_sampling_summary_updates_for_replicas_and_sparse_output(window):
+    page = window.project_page
+    page.duration_unit.setCurrentIndex(page.duration_unit.findData("ps"))
+    page.duration_value.setValue(2)
+    page.trajectory_interval.setValue(10)
+    page.replicas.setValue(4)
+    assert "4 个独立重复" in page.duration_summary.text()
+    assert "可能只有初始帧" in page.duration_summary.text()
+    page.replicas.setValue(1)
+    page.estimate_trajectory_interval.click()
+    assert "合计采样" not in page.duration_summary.text()
+    assert "可能只有初始帧" not in page.duration_summary.text()
+
+
+def test_damaged_environment_records_allow_startup(tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "RUNTIME_PREFIX", tmp_path)
+    install = tmp_path / "install"
+    install.mkdir()
+    record = install / "installation.json"
+    record.write_text("[]")
+    assert "尚无可读取" in gui._installed_gromacs_summary()
+    assert not gui._installed_gromacs_has_cuda()
+    record.write_text('{"hardware_selection": true, "windows_gmx_proxy": "obsolete"}')
+    (install / "installation-report.json").write_text('{"checks": [null]}')
+    assert "版本未记录" in gui._installed_gromacs_summary()
+    assert not gui._installed_gromacs_has_cuda()

@@ -198,13 +198,14 @@ def test_p450_heme_mcpb_identity_survives_export_and_worker_link(tmp_path: Path)
             "is_metal_coordination": True, "is_covalent_crosslink": False,
         }],
         "state_confirmed": True, "axial_ligands_confirmed": True,
-        "mcpb": {"force_field": "ff14SB", "method": "B3LYP"},
+        "mcpb": {"force_field": "ff14SB", "method": "B3LYP", "basis": "6-31G*"},
     }}}
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     result = export_execution_bundle(config_path, tmp_path / "p450.tar.gz")
     projection = result.manifest["scientific_projection"]
     assert projection["p450"] == config["p450"]
     assert projection["heme"]["centers"]["HEM1"]["mcpb"]["force_field"] == "ff14SB"
+    assert projection["heme"]["centers"]["HEM1"]["mcpb"]["basis"] == "6-31G*"
     root = _extract(result.archive_path, tmp_path / "p450-extracted")
     loaded = yaml.safe_load((root / "config/project.yaml").read_text(encoding="utf-8"))
     assert loaded["p450"] == config["p450"]

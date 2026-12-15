@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import statistics
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -973,7 +974,20 @@ def _analyze_replica(
     )
     if recovered is not None:
         boundary.source_identity()
+        if publication_callback is not None:
+            publication_callback()
         return recovered
+
+    # A published generation must stay verifiable until its replacement commits.
+    # Keep the stable publication root, but isolate new trajectories and measurements.
+    data_root = analysis_root
+    if (analysis_root / "manifest" / "artifact_manifest.json").exists():
+        previous = load_snapshot_or_legacy(analysis_root)
+        if previous.status is not AnalysisStatus.SUCCESS or previous.snapshot is None:
+            raise ValidationError(f"Existing analysis trust snapshot is invalid: {previous.failure}")
+        data_root = Path(tempfile.mkdtemp(prefix="reanalysis-", dir=analysis_root))
+        plots_root = plots_root / data_root.name
+
     start_ps = max(0.0, start_ns * 1000.0)
     end_ps = None if end_ns is None else end_ns * 1000.0
 
@@ -992,12 +1006,8 @@ def _analyze_replica(
         selected_start_ps=start_ps, selected_end_ps=end_ps,
     )
     sampling["trajectory_capability_preflight"] = preflight_profile.as_dict()
-    sampling_path = analysis_root / "analysis_sampling.json"
+    sampling_path = data_root / "analysis_sampling.json"
     sampling_path.parent.mkdir(parents=True, exist_ok=True)
-    sampling_path.write_text(
-        json.dumps(sampling, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
     if sampling.get("warning"):
         LOG.warning("%s", sampling["warning"])
     elif int(sampling.get("frame_stride", 1)) > 1:
@@ -1133,7 +1143,7 @@ def _analyze_replica(
     analysis_plan["input_content_identity"] = _input_content_identity(analysis_inputs)
     plan_path = analysis_root / "analysis_plan.json"
     processed = preprocess_trajectory(
-        gmx, tpr, xtc, index, analysis_root / "processed", groups, runner,  # type: ignore[arg-type]
+        gmx, tpr, xtc, index, data_root / "processed", groups, runner,  # type: ignore[arg-type]
         frame_stride=int(sampling.get("frame_stride", 1)),
         start_ps=start_ps,
         end_ps=end_ps,
@@ -1164,7 +1174,7 @@ def _analyze_replica(
         tpr,
         processed["fitted"],
         index,
-        analysis_root / "processed" / "heavy",
+        data_root / "processed" / "heavy",
         groups,
         runner,
         estimated_frames=sampling.get("source_interval_frame_count", sampling.get("selected_interval_frames")),
@@ -1228,10 +1238,6 @@ def _analyze_replica(
         },
     })
     plan_path = analysis_root / "analysis_plan.json"
-    sampling_path.write_text(
-        json.dumps(sampling, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
     analysis_options["trajectory_preprocessed_time_range"] = True
     analysis_options["analysis_reference_structure"] = str(
         processed["reference"]
@@ -1263,7 +1269,7 @@ def _analyze_replica(
         spatial_analysis = prepare_v10_spatial_analysis_trajectories(
             gmx, Path(processed["geometry_reference"]), Path(processed["geometry"]),
             Path(processed["geometry_reference"]), index,
-            analysis_root / "processed" / "spatial", groups, runner,
+            data_root / "processed" / "spatial", groups, runner,
             system_type=_configured_system_type(config),
             sasa_assembly_policy=str(analysis_options.get("sasa_assembly_policy") or "auto"),
             prepare_sasa="sasa" in selected_analyses,
@@ -1337,9 +1343,9 @@ def _analyze_replica(
     analysis_plan["not_applicable_analyses"] = blocked_selection
     plan_path = analysis_root / "analysis_plan.json"
     sampling["trajectory_capability_realized"] = capability_profile.as_dict()
-    sampling_path.write_text(json.dumps(sampling, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_bytes(sampling_path, json.dumps(sampling, indent=2, ensure_ascii=False).encode("utf-8"))
     standard = run_standard_analyses(
-        gmx, tpr, processed["fitted"], edr, index, analysis_root, groups,
+        gmx, tpr, processed["fitted"], edr, index, data_root, groups,
         analysis_options, runner,  # type: ignore[arg-type]
     )
     apply_capability_to_standard_outcomes(standard, capability_profile)
@@ -1434,7 +1440,7 @@ def _analyze_replica(
         animation = generate_trajectory_animation(
             tpr,
             processed["fitted"],
-            analysis_root / "animation",
+            data_root / "animation",
             max_frames=int(
                 config.get("analysis", {}).get("animation_max_frames", 180)
             ),
@@ -1470,7 +1476,7 @@ def _analyze_replica(
         path = Path(raw_path)
         if path.suffix.lower() != ".xvg":
             continue
-        relative = path.relative_to(analysis_root).with_suffix("")
+        relative = path.relative_to(data_root).with_suffix("")
         base = plots_root / relative
         try:
             insight = derive_figure_insight(path)
@@ -1516,7 +1522,7 @@ def _analyze_replica(
         except Exception as exc:  # Plotting should not erase valid numerical analysis.
             plot_warnings.append(f"{path}: {exc}")
     landscape: list[str] = []
-    pc12 = analysis_root / "pca" / "pc1_pc2.xvg"
+    pc12 = data_root / "pca" / "pc1_pc2.xvg"
     simulation_temperature = (config.get("simulation", {}) or {}).get("temperature_K")
     try:
         simulation_temperature = (
@@ -1569,7 +1575,7 @@ def _analyze_replica(
         try:
             landscape = [
                 str(item) for item in free_energy_landscape(
-                    pc12, analysis_root / "free_energy_landscape" / "pc1_pc2_fes",
+                    pc12, data_root / "free_energy_landscape" / "pc1_pc2_fes",
                     simulation_temperature,
                 )
             ]
@@ -1598,7 +1604,7 @@ def _analyze_replica(
             from analysis.energy_landscape import analyze_energy_landscape
             basin_analysis = analyze_energy_landscape(
                 pc12,
-                analysis_root / "free_energy_landscape" / "pc1_pc2_basins",
+                data_root / "free_energy_landscape" / "pc1_pc2_basins",
                 temperature_K=simulation_temperature,
                 coordinate_names=("PC1", "PC2"),
                 pca_confidence=pca_confidence_assessment,
@@ -1671,7 +1677,7 @@ def _analyze_replica(
         runner.raise_if_cancelled()
         endpoint = run_mmpbsa(
             gmx, tpr, processed["fitted"], project_root / "02_topology" / "topol.top", index,
-            groups, config, analysis_root / "free_energy", runner,  # type: ignore[arg-type]
+            groups, config, data_root / "free_energy", runner,  # type: ignore[arg-type]
         )
     qm_summary: dict[str, Any] | None = None
     qm_path = project_root / "analysis" / "qm" / "initial_substrate" / "qm_summary.json"
@@ -1682,7 +1688,7 @@ def _analyze_replica(
         qm_summary = json.loads(qm_path.read_text(encoding="utf-8"))
     runner.raise_if_cancelled()
     analysis_qc = append_analysis_quality(
-        project_root, config, analysis_root=analysis_root,
+        project_root, config, analysis_root=data_root,
     )
     from .standalone import discover_inputs
 
@@ -1821,7 +1827,7 @@ def _analyze_replica(
         standard.get("analysis_outcomes", []),
         processed.get("trajectory_roles") or {},
         sampling.get("heavy_analyses") or {},
-        projection_source=analysis_root / "pca" / "pc1_pc2.xvg",
+        projection_source=data_root / "pca" / "pc1_pc2.xvg",
     )
     report_evidence = build_bound_report_evidence(
         standard=standard,
@@ -1908,7 +1914,7 @@ def _analyze_replica(
             analysis_root, runner, standard,
         )
         window_recommendation = _analysis_window_recommendation(
-            analysis_root, replica=replica,
+            analysis_root, replica=replica, data_root=data_root,
         )
         summary = {
             "execution_binding": boundary.as_dict(),
@@ -2019,10 +2025,10 @@ def _analyze_replica(
 
 
 def _analysis_window_recommendation(
-    analysis_root: Path, *, replica: int,
+    analysis_root: Path, *, replica: int, data_root: Path | None = None,
 ) -> dict[str, Any]:
     """Suggest, but never silently apply, a production-only RMSD window."""
-    path = analysis_root / "rmsd" / "receptor_backbone.xvg"
+    path = (data_root or analysis_root) / "rmsd" / "receptor_backbone.xvg"
     times: list[float] = []
     values: list[float] = []
     if path.is_file():
@@ -2118,6 +2124,8 @@ def _replica_scalar_metrics(
             relative = path.relative_to(analysis_root)
         except ValueError:
             continue
+        if relative.parts and relative.parts[0].startswith("reanalysis-"):
+            relative = Path(*relative.parts[1:])
         if not relative.parts or relative.parts[0] not in accepted:
             continue
         values: list[float] = []

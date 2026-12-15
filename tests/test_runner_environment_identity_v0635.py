@@ -229,7 +229,12 @@ def test_invalid_environment_evidence_preserves_marker_until_recompute(tmp_path,
 @pytest.mark.skipif(os.name != "nt", reason="Windows CreateProcess launch semantics")
 @pytest.mark.parametrize("exact_scope", [False, True])
 @pytest.mark.parametrize("relative", [False, True])
-def test_windows_ambiguous_launch_executes_unchanged_without_reusable_marker(tmp_path, exact_scope, relative):
+def test_windows_ambiguous_launch_executes_unchanged_without_reusable_marker(
+    tmp_path, exact_scope, relative, monkeypatch,
+):
+    # Windows cannot express an executable on another drive as a relative path.
+    if relative and Path(sys.executable).drive != Path.cwd().drive:
+        monkeypatch.chdir(Path(sys.executable).parent.parent)
     output = tmp_path / "observable.txt"
     argv0 = os.path.relpath(sys.executable, Path.cwd()) if relative else Path(sys.executable).name
     command = [argv0, "-B", "-c",
@@ -301,3 +306,16 @@ def test_posix_actual_backend_and_preflight_agree(tmp_path, exact_scope, relativ
     assert output.read_text() == "backend-B"
     assert runner.external_command_launches == 2
     assert runner.command_checkpoint_hits == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows GROMACS runtime default")
+def test_gromacs_blas_default_preserves_inherited_and_explicit_threads(monkeypatch):
+    command = [r"D:\tools\gmx.exe", "trjconv"]
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    assert CommandRunner._effective_environment(None, command)["OPENBLAS_NUM_THREADS"] == "1"
+    assert "OPENBLAS_NUM_THREADS" not in CommandRunner._effective_environment(None, ["python"])
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "4")
+    assert CommandRunner._effective_environment(None, command)["OPENBLAS_NUM_THREADS"] == "4"
+    effective = CommandRunner._effective_environment({"openblas_num_threads": "3"}, command)
+    assert effective["openblas_num_threads"] == "3"
+    assert "OPENBLAS_NUM_THREADS" not in effective

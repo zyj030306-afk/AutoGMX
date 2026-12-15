@@ -193,6 +193,17 @@ def build_stylesheet() -> str:
     return f"""
     QMainWindow, QDialog, QWizard {{ background-color: {p['bg']}; }}
     QLabel {{ background: transparent; }}
+    QListWidget#WorkspaceMatches {{
+        background: {p['surface']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 4px;
+        outline: none;
+    }}
+    QListWidget#WorkspaceMatches::item {{ padding: 7px 10px; border-radius: 5px; }}
+    QListWidget#WorkspaceMatches::item:selected {{
+        background: {p['accent_soft']}; color: {p['accent_dk']}; font-weight: 600;
+    }}
     QFrame#WorkspaceNavigation {{
         background: {p['surface_alt']};
         border-right: 1px solid {p['border']};

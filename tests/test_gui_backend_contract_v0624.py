@@ -338,17 +338,11 @@ def test_batch_empty_output_is_blocked_before_worker_creation(
     tmp_path: Path, monkeypatch,
 ) -> None:
     page = make_analysis_page(monkeypatch)
-    warnings = []
     started = []
     try:
         _install_batch_discovery(page, monkeypatch, tmp_path)
         page._analysis_env_ready = True
         monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
-        monkeypatch.setattr(
-            QMessageBox,
-            "warning",
-            lambda *_args: warnings.append(_args[2]),
-        )
         monkeypatch.setattr(
             page, "_start_batch", lambda *_args: started.append(True),
         )
@@ -356,7 +350,8 @@ def test_batch_empty_output_is_blocked_before_worker_creation(
         page._run()
 
         assert started == []
-        assert warnings == ["请选择批量分析的总输出目录。"]
+        assert not page.run_button.isEnabled()
+        assert "请选择批量分析的总输出目录。" in page.stage_label.text()
     finally:
         page.deleteLater()
 
@@ -836,6 +831,7 @@ def test_standalone_reference_mode_rejects_invalid_single_selection(
         page._analysis_env_ready = True
         monkeypatch.setattr(page, "_current_analysis_environment", lambda: True)
         page._inputs = SimpleNamespace(runnable=lambda: (True, []))
+        page.output.setText(str(tmp_path / "analysis_standalone"))
         page._checks["rmsd"].setChecked(True)
         page.rmsd_reference_mode.addItem("invalid", "invalid")
         page.rmsd_reference_mode.setCurrentIndex(

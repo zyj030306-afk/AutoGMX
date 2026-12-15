@@ -179,11 +179,19 @@ def gyrate_backend_from_capabilities(
 
 
 def _help_option_line(help_text: str, option: str) -> str:
-    pattern = re.compile(rf"^\s*-{re.escape(option)}(?:\s|$)(.*)$", re.IGNORECASE)
-    for line in str(help_text or "").splitlines():
-        match = pattern.match(line)
-        if match is not None:
-            return line.strip()
+    # GROMACS can mention a flag in prose before its typed option table.
+    # Only take defaults from a declaration, never from parentheses in prose.
+    pattern = re.compile(rf"^\s*-(?:\[no\])?{re.escape(option)}\s+(?:<[^>]+>|\()", re.IGNORECASE)
+    lines = str(help_text or "").splitlines()
+    for index, line in enumerate(lines):
+        if not pattern.match(line):
+            continue
+        declaration = line.strip()
+        if option in {"a", "hba"} and index + 1 < len(lines):
+            description = lines[index + 1]
+            if description.startswith((" ", "\t")) and not description.lstrip().startswith("-"):
+                declaration = f"{declaration} {description.strip()}".strip()
+        return declaration
     return ""
 
 
@@ -317,8 +325,8 @@ def hbond_geometry_command_flags(geometry: Mapping[str, Any]) -> list[str]:
             "-cutoff", f"{float(geometry['neighbor_search_cutoff_nm']):g}",
             "-hbr", f"{float(geometry['distance_cutoff_nm']):g}",
             "-hba", f"{float(geometry['angle_cutoff_degrees']):g}",
-            "-de", " ".join(str(item) for item in geometry["donor_elements"]),
-            "-ae", " ".join(str(item) for item in geometry["acceptor_elements"]),
+            "-de", *geometry["donor_elements"],
+            "-ae", *geometry["acceptor_elements"],
         ]
         merge_capability = dict(bools.get("m") or {})
         if merge_capability.get("toggle_supported"):
@@ -492,7 +500,7 @@ def probe_analysis_features(
     if (
         ok_version
         and isinstance(cached, Mapping)
-        and cached.get("schema_version") == 4
+        and cached.get("schema_version") == 5
         and cached.get("identity") == identity
         and isinstance(cached.get("features"), Mapping)
     ):
@@ -614,7 +622,7 @@ def probe_analysis_features(
         "boolean_options": boolean_options,
     }
     payload = {
-        "schema_version": 4,
+        "schema_version": 5,
         "identity": identity,
         "gromacs_version": gromacs_version,
         "version_command_ok": ok_version,

@@ -109,3 +109,27 @@ def test_missing_hbond_help_semantics_are_unresolved() -> None:
         modern_help="-r <selection> -t <selection>",
     )
     assert geometry["resolved"] is False
+
+
+def test_hbond_help_prefers_typed_defaults_and_reads_wrapped_angle():
+    help_text = """
+-hbr Sets the cutoff that is used when calculating hydrogen bond distances.
+-hba Sets the cutoff that is used when calculating hydrogen bond angles.
+-de Specifies the atomic elements (see below).
+ -[no]m                     (no)
+ -cutoff <real>             (0.38)
+ -hbr    <real>             (0.34)
+ -hba    <real>             (28)
+           A-D-H hydrogen bond cutoff angle (degrees). Must be > 0.
+ -de     <string>           (N O)
+ -ae     <string>           (O)
+"""
+    geometry = hbond_geometry_from_help(backend="modern-selection", modern_help=help_text)
+    assert geometry["resolved"] is True
+    assert geometry["distance_cutoff_nm"] == 0.34
+    assert geometry["angle_cutoff_degrees"] == 28
+    assert geometry["angle_convention"] == "A-D-H"
+    assert geometry["donor_elements"] == ["N", "O"]
+    assert geometry["acceptor_elements"] == ["O"]
+    incomplete = help_text.replace("A-D-H", "")
+    assert not hbond_geometry_from_help(backend="modern-selection", modern_help=incomplete)["resolved"]

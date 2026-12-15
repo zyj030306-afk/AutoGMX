@@ -27,7 +27,7 @@ from workflow.research_wsl import run_in_wsl
 from .research_catalog import ResearchCatalogDialog
 from .research_cv_editor import ResearchCvEditor
 from .research_graph import ResearchGraphView
-from .safe_inputs import StructurePathEdit
+from .safe_inputs import StructurePathEdit, WheelSafeComboBox
 from .workspace import PageHeader, WorkspaceTabs
 
 
@@ -129,14 +129,14 @@ class ResearchPage(QWidget):
         graph.addLayout(graph_actions)
 
         find = QHBoxLayout()
-        self.category = QComboBox()
+        self.category = WheelSafeComboBox()
         self.category.addItem("全部类别")
         for category in Category:
             if any(category in (method.category, *method.additional_categories) for method in METHODS.values()):
                 self.category.addItem(category.value, category)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索方法或缩写")
-        self.method = QComboBox()
+        self.method = WheelSafeComboBox()
         for field in (self.category, self.search, self.method):
             find.addWidget(field)
         edit.addLayout(find)
@@ -224,7 +224,7 @@ class ResearchPage(QWidget):
         self.spatial_result_bar = QWidget()
         view_layout = QHBoxLayout(self.spatial_result_bar)
         view_layout.setContentsMargins(0, 0, 0, 0)
-        self.spatial_results = QComboBox()
+        self.spatial_results = WheelSafeComboBox()
         self.spatial_results.setAccessibleName("三维图任务")
         self.spatial_vmd = QPushButton("用 VMD 打开")
         self.spatial_vmd.clicked.connect(lambda: self._start_spatial_vmd())
@@ -351,7 +351,7 @@ class ResearchPage(QWidget):
                 }
                 field.setPlaceholderText(samples.get(name, "[]"))
             elif spec.choices:
-                field = QComboBox()
+                field = WheelSafeComboBox()
                 field.addItems(list(spec.choices))
             else:
                 field = QLineEdit()

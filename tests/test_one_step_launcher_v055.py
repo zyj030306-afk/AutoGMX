@@ -65,7 +65,7 @@ def test_powershell_51_safe_checksum_and_exit_syntax():
     # function's success pipeline and corrupt the returned python.exe path.
     assert ") | Out-Host" in script
     assert 'install.py") @Arguments | Out-Host' in script
-    assert "$bootstrapResults = @(Get-AutoGMXBootstrapPython)" in script
+    assert "$bootstrapResults = @(Get-AutoGMXBootstrapPython $RuntimePrefix)" in script
     assert "$bootstrapResults | Select-Object -Last 1" in script
     assert "Test-AutoGMXPython $Python $true" in script
     assert "Test-AutoGMXScientificPython" in script
