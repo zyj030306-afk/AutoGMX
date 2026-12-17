@@ -26,6 +26,13 @@ def test_legacy_pause_is_recovered_from_project_outputs(tmp_path):
     assert prepared_md.read_status(tmp_path)['status'] == 'failed'
 
 
+def test_checkpoint_step_can_reuse_the_already_read_log_tail(tmp_path, monkeypatch):
+    log = 'Writing checkpoint, step 100 at 00:00:01\nWriting checkpoint, step 250 at 00:00:02\n'
+    monkeypatch.setattr(prepared_md, 'read_tail', lambda *_args: pytest.fail('log tail was read twice'))
+
+    assert prepared_md.checkpoint_step_from_log(log) == 250
+
+
 @pytest.mark.parametrize('output, expect_pause', [
     (prepared_md.TERM_MESSAGE, True),
     ('Fatal error: Invalid input', False),

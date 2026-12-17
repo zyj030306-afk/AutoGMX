@@ -132,10 +132,13 @@ def wsl_path(path: Path) -> str:
     return '/mnt/' + drive + '/' + '/'.join(path.parts[1:])
 
 
-def checkpoint_step(run: Path, stage: str) -> int:
-    log = read_tail(run / f'{stage}.log')
+def checkpoint_step_from_log(log: str) -> int:
     records = re.findall(r'Writing checkpoint, step (\d+)', log)
     return int(records[-1]) if records else 0
+
+
+def checkpoint_step(run: Path, stage: str) -> int:
+    return checkpoint_step_from_log(read_tail(run / f'{stage}.log'))
 
 
 def gmx(root: Path, stage: str, args: list[str], *, input_text: str | None = None) -> bool:

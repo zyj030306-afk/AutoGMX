@@ -14,7 +14,7 @@ from app.paths import is_frozen, program_dir
 from config.version_policy import extract_gromacs_version, is_supported_gromacs_version
 from workflow.task_readiness import TaskReadiness, file_stamp
 from workflow.prepared_md import (ACTIVE, BINARY, LIBRARIES, STAGES, STOP, TOOL,
-                                  checkpoint_step, last_step, load_project,
+                                  checkpoint_step_from_log, last_step, load_project,
                                   read_settings, read_status, read_tail, runner_active)
 
 LABELS = {'ready': '等待开始', 'preprocessing': '生成阶段输入', 'running': '运行中',
@@ -264,7 +264,7 @@ class PreparedMdPage(QWidget):
             self.stop.setEnabled(owns_runner and status in ACTIVE and not stop_requested)
             self.stage.setText(f'{label} · {shown_status}')
             rows = read_tail(run / f'{key}.log')
-            step = max(last_step(rows), checkpoint_step(run, key))
+            step = max(last_step(rows), checkpoint_step_from_log(rows))
             settings = read_settings(run, key)
             target = int(settings['nsteps'])
             if 'dt' in settings:
